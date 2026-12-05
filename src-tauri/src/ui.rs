@@ -1010,6 +1010,9 @@ impl UiState {
                 (None, 0.0)
             };
 
+        // Sync real-time DWM GPU Gaussian-blurred backdrop strictly to our morphing capsule!
+        r.sync_backdrop(cx, cy, cw, ch, cr, 1.0);
+
         r.draw_liquid_capsule(
             cx,
             cy,
@@ -1020,6 +1023,7 @@ impl UiState {
             self.config.glass_opacity,
             self.config.specular_intensity,
             self.config.shadow_intensity,
+            self.show_studio(),
             ambient_art,
             ambient_opacity,
         );

@@ -1,3 +1,4 @@
+use crate::backdrop::CompositionBackdrop;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -127,9 +128,8 @@ pub struct NativeRenderer {
     d2d_factory: ID2D1Factory1,
     pub dc: ID2D1DeviceContext,
     swap_chain: IDXGISwapChain1,
-    dcomp_device: IDCompositionDevice,
-    _dcomp_target: IDCompositionTarget,
-    _dcomp_visual: IDCompositionVisual,
+    backdrop: Option<CompositionBackdrop>,
+    dcomp_fallback: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
     dwrite: IDWriteFactory,
     _font_loader: Option<IDWriteInMemoryFontFileLoader>,
     custom_fonts: Option<IDWriteFontCollection>,
@@ -215,23 +215,33 @@ impl NativeRenderer {
                 .CreateSwapChainForComposition(&d3d_device, &sc_desc, None)
                 .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?;
 
-            let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
-                .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
-            let dcomp_target = dcomp_device
-                .CreateTargetForHwnd(hwnd, true)
-                .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
-            let dcomp_visual = dcomp_device
-                .CreateVisual()
-                .map_err(|e| format!("CreateVisual failed: {e}"))?;
-            dcomp_visual
-                .SetContent(&swap_chain)
-                .map_err(|e| format!("SetContent failed: {e}"))?;
-            dcomp_target
-                .SetRoot(&dcomp_visual)
-                .map_err(|e| format!("SetRoot failed: {e}"))?;
-            dcomp_device
-                .Commit()
-                .map_err(|e| format!("DComp Commit failed: {e}"))?;
+            // Prefer Windows.UI.Composition for REAL-TIME 240Hz GPU Gaussian-blurred rounded backdrop!
+            // Fall back cleanly to classic IDCompositionDevice if unavailable on legacy Windows builds.
+            let (backdrop, dcomp_fallback) =
+                match CompositionBackdrop::new(hwnd, &swap_chain, phys_w, phys_h) {
+                    Ok(b) => (Some(b), None),
+                    Err(_) => {
+                        let dcomp_device: IDCompositionDevice =
+                            DCompositionCreateDevice(&dxgi_device)
+                                .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
+                        let dcomp_target = dcomp_device
+                            .CreateTargetForHwnd(hwnd, true)
+                            .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
+                        let dcomp_visual = dcomp_device
+                            .CreateVisual()
+                            .map_err(|e| format!("CreateVisual failed: {e}"))?;
+                        dcomp_visual
+                            .SetContent(&swap_chain)
+                            .map_err(|e| format!("SetContent failed: {e}"))?;
+                        dcomp_target
+                            .SetRoot(&dcomp_visual)
+                            .map_err(|e| format!("SetRoot failed: {e}"))?;
+                        dcomp_device
+                            .Commit()
+                            .map_err(|e| format!("DComp Commit failed: {e}"))?;
+                        (None, Some((dcomp_device, dcomp_target, dcomp_visual)))
+                    }
+                };
 
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
@@ -264,9 +274,8 @@ impl NativeRenderer {
                 d2d_factory,
                 dc,
                 swap_chain,
-                dcomp_device,
-                _dcomp_target: dcomp_target,
-                _dcomp_visual: dcomp_visual,
+                backdrop,
+                dcomp_fallback,
                 dwrite,
                 _font_loader,
                 custom_fonts,
@@ -326,8 +335,20 @@ impl NativeRenderer {
                 .is_ok()
             {
                 let _ = self.bind_swapchain_target();
-                let _ = self.dcomp_device.Commit();
+                if let Some(ref b) = self.backdrop {
+                    b.resize_surface(w, h);
+                }
+                if let Some((ref dcomp, _, _)) = self.dcomp_fallback {
+                    let _ = dcomp.Commit();
+                }
             }
+        }
+    }
+
+    pub fn sync_backdrop(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, opacity: f32) {
+        let scale = (self.dpi / 96.0).max(1.0);
+        if let Some(ref mut b) = self.backdrop {
+            b.update_capsule(x, y, w, h, r, scale, opacity);
         }
     }
 
@@ -507,6 +528,7 @@ impl NativeRenderer {
         glass_alpha: f32,
         specular: f32,
         shadow_intensity: f32,
+        is_studio: bool,
         ambient_art: Option<&DecodedArt>,
         ambient_opacity: f32,
     ) {
@@ -547,31 +569,43 @@ impl NativeRenderer {
             radiusY: rad,
         };
 
+        let has_live_blur = self.backdrop.is_some();
         let alpha = glass_alpha.clamp(0.20, 0.92);
         let spec = specular.clamp(0.0, 1.0);
+        // Ensure crisp light/dark separation when reading Settings Studio over any wallpaper/text
+        let studio_floor = if is_studio { 0.16 } else { 0.0 };
 
         let (c_top, c_mid, c_bot) = match preset {
             "frosted" => (
-                Rgba::u8(54, 66, 86, (alpha + 0.28).min(0.95)),
-                Rgba::u8(32, 40, 56, (alpha + 0.34).min(0.96)),
-                Rgba::u8(22, 28, 40, (alpha + 0.38).min(0.97)),
+                Rgba::u8(46, 58, 78, (alpha * 0.72 + 0.16 + studio_floor).min(0.92)),
+                Rgba::u8(26, 34, 48, (alpha * 0.78 + 0.18 + studio_floor).min(0.94)),
+                Rgba::u8(18, 24, 36, (alpha * 0.82 + 0.20 + studio_floor).min(0.95)),
             ),
             "smoked" => (
-                Rgba::u8(22, 24, 32, (alpha + 0.42).min(0.97)),
-                Rgba::u8(11, 13, 19, (alpha + 0.46).min(0.98)),
-                Rgba::u8(6, 8, 12, (alpha + 0.48).min(0.99)),
+                Rgba::u8(18, 20, 28, (alpha * 0.78 + 0.28 + studio_floor * 0.5).min(0.96)),
+                Rgba::u8(10, 12, 18, (alpha * 0.84 + 0.30 + studio_floor * 0.5).min(0.97)),
+                Rgba::u8(6, 8, 12, (alpha * 0.88 + 0.32 + studio_floor * 0.5).min(0.98)),
             ),
             "crystal" => (
-                Rgba::u8(48, 72, 104, (alpha + 0.12).min(0.88)),
-                Rgba::u8(22, 34, 56, (alpha + 0.18).min(0.91)),
-                Rgba::u8(14, 24, 42, (alpha + 0.22).min(0.93)),
+                Rgba::u8(42, 64, 96, (alpha * 0.50 + 0.08 + studio_floor).min(0.84)),
+                Rgba::u8(18, 28, 46, (alpha * 0.62 + 0.10 + studio_floor).min(0.88)),
+                Rgba::u8(14, 24, 40, (alpha * 0.58 + 0.12 + studio_floor).min(0.88)),
             ),
-            _ => (
-                // "liquid": Luminous clear refractive water-glass lens
-                Rgba::u8(190, 224, 255, (alpha * 0.36).clamp(0.10, 0.40)),
-                Rgba::u8(24, 38, 60, (alpha * 0.78).clamp(0.18, 0.72)),
-                Rgba::u8(140, 206, 255, (alpha * 0.40).clamp(0.12, 0.44)),
-            ),
+            _ => {
+                // "liquid": Authentic translucent refractive glass over DWM 22px Gaussian blur!
+                // Balanced dark-cool core keeps white typography effortless to read while blurred
+                // background colors & luminous light glow smoothly through the curved glass lens.
+                let base_a = if has_live_blur {
+                    (alpha * 0.74 + studio_floor).clamp(0.18, 0.84)
+                } else {
+                    (alpha * 0.88 + 0.14 + studio_floor).clamp(0.32, 0.90)
+                };
+                (
+                    Rgba::u8(34, 48, 72, (base_a * 0.78).clamp(0.16, 0.78)),
+                    Rgba::u8(14, 20, 34, (base_a * 0.96).clamp(0.24, 0.84)),
+                    Rgba::u8(28, 46, 72, (base_a * 0.82).clamp(0.18, 0.78)),
+                )
+            }
         };
         let is_liquid = preset != "frosted" && preset != "smoked" && preset != "crystal";
 
