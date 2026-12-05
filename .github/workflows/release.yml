@@ -20,7 +20,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build native Windows executable
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+        shell: pwsh
+        run: |
+          $sep = [char]0x1f
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $flags = @(
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$($env:USERPROFILE)=/user",
+            "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src",
+            "-C", "link-arg=/PDBALTPATH:dynamic-rust.pdb"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join $sep)
+          cargo build --release --manifest-path src-tauri/Cargo.toml
 
       - name: Rename portable binary
         shell: pwsh

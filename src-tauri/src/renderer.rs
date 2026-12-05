@@ -837,16 +837,19 @@ impl NativeRenderer {
             let mut w = 0u32;
             let mut h = 0u32;
             let _ = converter.GetSize(&mut w, &mut h);
+            if w == 0 || h == 0 || w > 2048 || h > 2048 {
+                return None;
+            }
             let mut content_rect = D2D_RECT_F {
                 left: 0.0,
                 top: 0.0,
-                right: w.max(1) as f32,
-                bottom: h.max(1) as f32,
+                right: w as f32,
+                bottom: h as f32,
             };
             let mut tint = Rgba::u8(56, 189, 248, 1.0);
             let mut backdrop: Option<ID2D1Bitmap> = None;
 
-            if w > 0 && h > 0 && w <= 2048 && h <= 2048 {
+            {
                 let stride = w * 4;
                 let mut pixels = vec![0u8; (stride * h) as usize];
                 if converter.CopyPixels(std::ptr::null(), stride, &mut pixels).is_ok() {
