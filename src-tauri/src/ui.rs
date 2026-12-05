@@ -1,5 +1,6 @@
 use crate::audio::VolumeState;
 use crate::config::AppConfig;
+use crate::i18n::{self, Lang};
 use crate::media::{MediaCommand, MediaInfo};
 use crate::perf::HardwareProfile;
 use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
@@ -35,11 +36,11 @@ pub enum FieldId {
     TargetFps,
     HitTestHz,
     AnimSpeed,
-    FontFamily,
     FontScale,
     FontWeight,
     GlassOpacity,
     Specular,
+    Shadow,
     HoverDelay,
     AutoCollapse,
     TopOffset,
@@ -56,6 +57,7 @@ pub enum SliderId {
     FontWeight,
     GlassOpacity,
     Specular,
+    Shadow,
     HoverDelay,
     AutoCollapse,
     IslandScale,
@@ -91,6 +93,7 @@ pub enum WidgetAction {
     ToggleClock,
     ToggleClock24h,
     ToggleSysStats,
+    SetLanguage(&'static str),
     FocusField(FieldId),
     DragSlider {
         id: SliderId,
@@ -647,6 +650,10 @@ impl UiState {
                     self.config.show_sys_stats = !self.config.show_sys_stats;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::SetLanguage(code) => {
+                    self.config.language = code.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
                     self.edit_buffer = self.read_field_text(field);
@@ -681,6 +688,7 @@ impl UiState {
                     | SliderId::FontWeight
                     | SliderId::GlassOpacity
                     | SliderId::Specular
+                    | SliderId::Shadow
                     | SliderId::HoverDelay
                     | SliderId::AutoCollapse
                     | SliderId::IslandScale
@@ -733,7 +741,6 @@ impl UiState {
             return effects;
         }
         let allowed = match field {
-            FieldId::FontFamily => self.edit_buffer.len() < 42,
             FieldId::AnimSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -800,6 +807,9 @@ impl UiState {
             SliderId::Specular => {
                 self.config.specular_intensity = (val.round() / 100.0).clamp(0.0, 1.0);
             }
+            SliderId::Shadow => {
+                self.config.shadow_intensity = (val.round() / 100.0).clamp(0.0, 1.0);
+            }
             SliderId::HoverDelay => {
                 self.config.hover_open_delay_ms =
                     (((val / 10.0).round() * 10.0).clamp(0.0, 800.0)) as u32;
@@ -831,7 +841,6 @@ impl UiState {
                 }
             }
             FieldId::AnimSpeed => format!("{:.2}", self.config.animation_speed),
-            FieldId::FontFamily => self.config.font_family.clone(),
             FieldId::FontScale => format!("{}", (self.config.font_scale * 100.0).round() as u32),
             FieldId::FontWeight => self.config.font_weight.to_string(),
             FieldId::GlassOpacity => {
@@ -839,6 +848,9 @@ impl UiState {
             }
             FieldId::Specular => {
                 format!("{}", (self.config.specular_intensity * 100.0).round() as u32)
+            }
+            FieldId::Shadow => {
+                format!("{}", (self.config.shadow_intensity * 100.0).round() as u32)
             }
             FieldId::HoverDelay => self.config.hover_open_delay_ms.to_string(),
             FieldId::AutoCollapse => self.config.auto_collapse_ms.to_string(),
@@ -878,13 +890,6 @@ impl UiState {
                     changed = false;
                 }
             }
-            FieldId::FontFamily => {
-                if !raw.is_empty() {
-                    self.config.font_family = raw;
-                } else {
-                    changed = false;
-                }
-            }
             FieldId::FontScale => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.font_scale = (v / 100.0).clamp(0.85, 1.35);
@@ -909,6 +914,13 @@ impl UiState {
             FieldId::Specular => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.specular_intensity = (v / 100.0).clamp(0.0, 1.0);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::Shadow => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.shadow_intensity = (v / 100.0).clamp(0.0, 1.0);
                 } else {
                     changed = false;
                 }
@@ -1007,6 +1019,7 @@ impl UiState {
             &self.config.glass_preset,
             self.config.glass_opacity,
             self.config.specular_intensity,
+            self.config.shadow_intensity,
             ambient_art,
             ambient_opacity,
         );
@@ -1336,8 +1349,9 @@ impl UiState {
                 );
             }
         } else {
+            let s_tr = i18n::tr(Lang::from_code(&self.config.language));
             r.draw_text(
-                "Dynamic Rust",
+                s_tr.app_name,
                 cx,
                 cy,
                 cw,
@@ -1414,19 +1428,20 @@ impl UiState {
             },
         });
 
+        let tr = i18n::tr(Lang::from_code(&self.config.language));
         let lbl = if self.volume.muted {
-            "Mute".to_string()
+            tr.mute.to_string()
         } else {
             format!("{}%", self.volume.level)
         };
         r.draw_text(
             &lbl,
-            cx + cw - 52.0,
+            cx + cw - 62.0,
             cy,
-            40.0,
+            50.0,
             ch,
             family,
-            12.5 * fscale,
+            12.0 * fscale,
             600,
             Rgba::new(1.0, 1.0, 1.0, 0.96),
             TextAlign::Right,
@@ -1483,15 +1498,16 @@ impl UiState {
         let meta_x = art_x + art_sz + 14.0;
         let meta_w = (cw - pad_x * 2.0 - art_sz - 14.0).max(120.0);
 
+        let tr = i18n::tr(Lang::from_code(&self.config.language));
         // Source badge + session switch + Settings gear button
         let source_txt = if self.media.has_session {
             if self.media.app_name.is_empty() {
-                "MEDIA".to_string()
+                tr.source_media.to_string()
             } else {
                 self.media.app_name.to_uppercase()
             }
         } else {
-            "YOUTUBE / MEDIA".to_string()
+            tr.source_fallback.to_string()
         };
         let badge_w = (r.measure_text_width(&source_txt, family, 10.5 * fscale, 700) + 16.0).min(150.0);
         r.fill_rounded_rect(
@@ -1579,12 +1595,12 @@ impl UiState {
 
         let title = if self.media.has_session {
             if self.media.title.is_empty() {
-                "Now Playing"
+                tr.now_playing
             } else {
                 &self.media.title
             }
         } else {
-            "Ready for Music"
+            tr.ready_title
         };
         let artist = if self.media.has_session {
             if !self.media.artist.is_empty() {
@@ -1592,10 +1608,10 @@ impl UiState {
             } else if !self.media.album.is_empty() {
                 self.media.album.as_str()
             } else {
-                "Playing on Windows"
+                tr.playing_windows
             }
         } else {
-            "Open YouTube, Spotify, or Edge to auto-connect"
+            tr.ready_sub
         };
 
         r.draw_text(
@@ -1818,8 +1834,10 @@ impl UiState {
         let pad = 16.0;
         let inner_x = cx + pad;
         let inner_w = cw - pad * 2.0;
+        let lang = Lang::from_code(&self.config.language);
+        let tr = i18n::tr(lang);
 
-        // Top Row: Back + Title + Close X
+        // Top Row: Back + Title + [EN | VI | 中文] + Close X
         let back_rect = RectF {
             x: inner_x,
             y: cy + 14.0,
@@ -1848,10 +1866,10 @@ impl UiState {
         });
 
         r.draw_text(
-            "Dynamic Rust Studio · Native GPU",
+            tr.studio_title,
             inner_x + 36.0,
             cy + 14.0,
-            inner_w - 72.0,
+            inner_w - 190.0,
             28.0,
             family,
             13.5 * fscale,
@@ -1860,6 +1878,63 @@ impl UiState {
             TextAlign::Left,
             crisp,
         );
+
+        // Compact 1-click language switcher (EN | VI | 中文) in Studio header
+        let lang_box_w = 114.0;
+        let lang_box_h = 24.0;
+        let lang_box_x = inner_x + inner_w - 28.0 - 8.0 - lang_box_w;
+        let lang_box_y = cy + 16.0;
+        r.fill_rounded_rect(
+            lang_box_x,
+            lang_box_y,
+            lang_box_w,
+            lang_box_h,
+            12.0,
+            Rgba::new(1.0, 1.0, 1.0, 0.10),
+        );
+        let lang_items = [("EN", "en", Lang::En), ("VI", "vi", Lang::Vi), ("中文", "zh", Lang::Zh)];
+        let seg_w = (lang_box_w - 4.0) / 3.0;
+        for (i, (lbl, code, l)) in lang_items.iter().enumerate() {
+            let lr = RectF {
+                x: lang_box_x + 2.0 + i as f32 * seg_w,
+                y: lang_box_y + 2.0,
+                w: seg_w,
+                h: lang_box_h - 4.0,
+            };
+            let active = lang == *l;
+            let hov = lr.contains(self.mouse_x, self.mouse_y);
+            if active || hov {
+                r.fill_rounded_rect(
+                    lr.x,
+                    lr.y,
+                    lr.w,
+                    lr.h,
+                    10.0,
+                    if active {
+                        accent.with_alpha(0.38)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.14)
+                    },
+                );
+            }
+            r.draw_text(
+                lbl,
+                lr.x,
+                lr.y,
+                lr.w,
+                lr.h,
+                family,
+                10.5 * fscale,
+                if active { 700 } else { 600 },
+                Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.78 }),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: lr,
+                action: WidgetAction::SetLanguage(code),
+            });
+        }
 
         let close_rect = RectF {
             x: inner_x + inner_w - 28.0,
@@ -1898,9 +1973,9 @@ impl UiState {
         let nav_h = 30.0;
         r.fill_rounded_rect(inner_x, nav_y, inner_w, nav_h, 15.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
         let tabs = [
-            (StudioTab::Engine, "Engine & Font"),
-            (StudioTab::Glass, "Liquid Glass"),
-            (StudioTab::Island, "Island Behavior"),
+            (StudioTab::Engine, tr.tab_engine),
+            (StudioTab::Glass, tr.tab_glass),
+            (StudioTab::Island, tr.tab_island),
         ];
         let tab_w = (inner_w - 8.0) / 3.0;
         for (i, (tab, label)) in tabs.iter().enumerate() {
@@ -2007,7 +2082,7 @@ impl UiState {
                     Rgba::u8(52, 211, 153, 0.5),
                 );
                 r.draw_text(
-                    "Trim RAM",
+                    tr.trim_ram,
                     trim_btn.x,
                     trim_btn.y,
                     trim_btn.w,
@@ -2029,11 +2104,7 @@ impl UiState {
 
                 // Target Refresh Rate (Hz)
                 let det = self.hardware.detected_refresh_hz;
-                let fps_sub = if self.config.target_fps == 0 {
-                    format!("Auto-matched to {det}Hz monitor")
-                } else {
-                    format!("Custom target: {}Hz (0 = Auto)", self.config.target_fps)
-                };
+                let fps_sub = i18n::target_fps_sub(lang, self.config.target_fps, det);
                 let fps_auto = self.config.target_fps == 0;
                 y = self.draw_auto_num_row(
                     r,
@@ -2042,8 +2113,9 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Target Refresh Rate",
+                    tr.target_fps_title,
                     &fps_sub,
+                    tr.auto,
                     fps_auto,
                     WidgetAction::SetTargetFpsAuto,
                     FieldId::TargetFps,
@@ -2057,11 +2129,7 @@ impl UiState {
 
                 // Hit-Test Polling Rate (Hz)
                 let eff_hit = self.hardware.effective_hit_test_hz;
-                let hit_sub = if self.config.hit_test_hz == 0 {
-                    format!("Adaptive up to {eff_hit}Hz near edge (0% idle CPU)")
-                } else {
-                    format!("Custom active rate: {}Hz (0 = Auto)", self.config.hit_test_hz)
-                };
+                let hit_sub = i18n::hit_test_sub(lang, self.config.hit_test_hz, eff_hit);
                 let hit_auto = self.config.hit_test_hz == 0;
                 y = self.draw_auto_num_row(
                     r,
@@ -2070,8 +2138,9 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Hit-Test Polling Rate",
+                    tr.hit_test_title,
                     &hit_sub,
+                    tr.auto,
                     hit_auto,
                     WidgetAction::SetHitTestAuto,
                     FieldId::HitTestHz,
@@ -2092,12 +2161,12 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "RAM Mode",
-                    "Auto idle working-set trim",
+                    tr.ram_mode_title,
+                    tr.ram_mode_sub,
                     &[
-                        ("Ultra-Low", mem_mode == "ultra-low", WidgetAction::SetMemoryMode("ultra-low")),
-                        ("Balanced", mem_mode == "balanced", WidgetAction::SetMemoryMode("balanced")),
-                        ("Perf", mem_mode == "performance", WidgetAction::SetMemoryMode("performance")),
+                        (tr.ram_ultra, mem_mode == "ultra-low", WidgetAction::SetMemoryMode("ultra-low")),
+                        (tr.ram_balanced, mem_mode == "balanced", WidgetAction::SetMemoryMode("balanced")),
+                        (tr.ram_perf, mem_mode == "performance", WidgetAction::SetMemoryMode("performance")),
                     ],
                     accent,
                     family,
@@ -2107,7 +2176,7 @@ impl UiState {
                 );
 
                 // Animation Speed
-                let anim_sub = format!("Spring snappiness ({:.2}x)", self.config.animation_speed);
+                let anim_sub = i18n::anim_speed_sub(lang, self.config.animation_speed);
                 let anim_val = self.config.animation_speed;
                 y = self.draw_slider_num_row(
                     r,
@@ -2116,7 +2185,7 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Animation Speed",
+                    tr.anim_speed_title,
                     &anim_sub,
                     SliderId::AnimSpeed,
                     anim_val,
@@ -2142,20 +2211,20 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "VSync & Motion",
-                    "VSync locks tear-free native monitor Hz",
+                    tr.vsync_title,
+                    tr.vsync_sub,
                     &[
                         (
-                            if uncap { "Uncap" } else { "VSync" },
+                            if uncap { tr.pill_uncap } else { tr.pill_vsync },
                             uncap,
                             WidgetAction::ToggleUncap,
                         ),
                         (
-                            if red { "No Anim" } else { "Smooth" },
+                            if red { tr.pill_no_anim } else { tr.pill_smooth },
                             red,
                             WidgetAction::ToggleReduceMotion,
                         ),
-                        ("FPS", show_fps, WidgetAction::ToggleShowFps),
+                        (tr.pill_fps, show_fps, WidgetAction::ToggleShowFps),
                     ],
                     accent,
                     family,
@@ -2173,12 +2242,12 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Font Rendering",
-                    "Native DirectWrite anti-aliasing",
+                    tr.font_render_title,
+                    tr.font_render_sub,
                     &[
-                        ("Crisp", sharp == "crisp", WidgetAction::SetFontSharpness("crisp")),
-                        ("Smooth", sharp == "smooth", WidgetAction::SetFontSharpness("smooth")),
-                        ("Native", sharp == "native", WidgetAction::SetFontSharpness("native")),
+                        (tr.sharp_crisp, sharp == "crisp", WidgetAction::SetFontSharpness("crisp")),
+                        (tr.sharp_smooth, sharp == "smooth", WidgetAction::SetFontSharpness("smooth")),
+                        (tr.sharp_native, sharp == "native", WidgetAction::SetFontSharpness("native")),
                     ],
                     accent,
                     family,
@@ -2196,6 +2265,8 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
+                    tr.font_family_title,
+                    tr.font_family_sub,
                     &cur_font,
                     accent,
                     family,
@@ -2206,7 +2277,7 @@ impl UiState {
 
                 // Font Scale
                 let fs_pct = (self.config.font_scale * 100.0).round();
-                let fs_sub = format!("DirectWrite vector scale ({:.0}%)", fs_pct);
+                let fs_sub = i18n::font_scale_sub(lang, fs_pct);
                 y = self.draw_slider_num_row(
                     r,
                     inner_x,
@@ -2214,7 +2285,7 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Font Size Scale",
+                    tr.font_scale_title,
                     &fs_sub,
                     SliderId::FontScale,
                     fs_pct,
@@ -2231,7 +2302,7 @@ impl UiState {
 
                 // Font Weight
                 let fw = self.config.font_weight as f32;
-                let fw_sub = format!("Stroke weight ({})", self.config.font_weight);
+                let fw_sub = i18n::font_weight_sub(lang, self.config.font_weight);
                 y = self.draw_slider_num_row(
                     r,
                     inner_x,
@@ -2239,7 +2310,7 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Font Weight",
+                    tr.font_weight_title,
                     &fw_sub,
                     SliderId::FontWeight,
                     fw,
@@ -2258,10 +2329,10 @@ impl UiState {
             StudioTab::Glass => {
                 // 4 Glass Preset Cards
                 let presets = [
-                    ("liquid", "Liquid iOS"),
-                    ("crystal", "Crystal"),
-                    ("frosted", "Frosted"),
-                    ("smoked", "Smoked"),
+                    ("liquid", tr.preset_liquid),
+                    ("crystal", tr.preset_crystal),
+                    ("frosted", tr.preset_frosted),
+                    ("smoked", tr.preset_smoked),
                 ];
                 let pw = (row_w - 18.0) / 4.0;
                 for (i, (id, lbl)) in presets.iter().enumerate() {
@@ -2321,6 +2392,7 @@ impl UiState {
                 y += 42.0;
 
                 let op_pct = (self.config.glass_opacity * 100.0).round();
+                let op_sub = i18n::glass_opacity_sub(lang, op_pct);
                 y = self.draw_slider_num_row(
                     r,
                     inner_x,
@@ -2328,8 +2400,8 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Glass Tint Opacity",
-                    &format!("Translucency balance ({:.0}%)", op_pct),
+                    tr.glass_opacity_title,
+                    &op_sub,
                     SliderId::GlassOpacity,
                     op_pct,
                     20.0,
@@ -2344,6 +2416,7 @@ impl UiState {
                 );
 
                 let sp_pct = (self.config.specular_intensity * 100.0).round();
+                let sp_sub = i18n::specular_sub(lang, sp_pct);
                 y = self.draw_slider_num_row(
                     r,
                     inner_x,
@@ -2351,13 +2424,37 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Specular Rim & Sheen",
-                    &format!("Glass border highlight ({:.0}%)", sp_pct),
+                    tr.specular_title,
+                    &sp_sub,
                     SliderId::Specular,
                     sp_pct,
                     0.0,
                     100.0,
                     FieldId::Specular,
+                    "%",
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let sh_pct = (self.config.shadow_intensity * 100.0).round();
+                let sh_sub = i18n::shadow_sub(lang, sh_pct);
+                y = self.draw_slider_num_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.shadow_title,
+                    &sh_sub,
+                    SliderId::Shadow,
+                    sh_pct,
+                    0.0,
+                    100.0,
+                    FieldId::Shadow,
                     "%",
                     accent,
                     family,
@@ -2374,8 +2471,8 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Ambient Album Glow",
-                    "Tint glass subtly from active media artwork",
+                    tr.ambient_title,
+                    tr.ambient_sub,
                     amb,
                     WidgetAction::ToggleAmbientGlow,
                     accent,
@@ -2389,7 +2486,7 @@ impl UiState {
                 let rh = 48.0;
                 r.fill_rounded_rect(inner_x, y, row_w, rh, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
                 r.draw_text(
-                    "Accent Color",
+                    tr.accent_title,
                     inner_x + 12.0,
                     y + 7.0,
                     180.0,
@@ -2402,7 +2499,7 @@ impl UiState {
                     crisp,
                 );
                 r.draw_text(
-                    "Visualizer, slider & highlights",
+                    tr.accent_sub,
                     inner_x + 12.0,
                     y + 24.0,
                     200.0,
@@ -2445,6 +2542,28 @@ impl UiState {
             }
 
             StudioTab::Island => {
+                // Language selector (English / Tiếng Việt / 中文)
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.language_title,
+                    tr.language_sub,
+                    &[
+                        ("English", lang == Lang::En, WidgetAction::SetLanguage("en")),
+                        ("Tiếng Việt", lang == Lang::Vi, WidgetAction::SetLanguage("vi")),
+                        ("中文", lang == Lang::Zh, WidgetAction::SetLanguage("zh")),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 let pos = self.config.dock_position.clone();
                 y = self.draw_pills_row(
                     r,
@@ -2453,12 +2572,12 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Island Alignment",
-                    "Top screen edge placement",
+                    tr.align_title,
+                    tr.align_sub,
                     &[
-                        ("Left", pos == "top-left", WidgetAction::SetDockPosition("top-left")),
-                        ("Center", pos == "top-center", WidgetAction::SetDockPosition("top-center")),
-                        ("Right", pos == "top-right", WidgetAction::SetDockPosition("top-right")),
+                        (tr.align_left, pos == "top-left", WidgetAction::SetDockPosition("top-left")),
+                        (tr.align_center, pos == "top-center", WidgetAction::SetDockPosition("top-center")),
+                        (tr.align_right, pos == "top-right", WidgetAction::SetDockPosition("top-right")),
                     ],
                     accent,
                     family,
@@ -2475,8 +2594,8 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Hover to Auto-Open",
-                    "Expand smoothly when cursor enters pill",
+                    tr.hover_open_title,
+                    tr.hover_open_sub,
                     hover_open,
                     WidgetAction::ToggleHoverOpen,
                     accent,
@@ -2487,6 +2606,7 @@ impl UiState {
                 );
 
                 let hd = self.config.hover_open_delay_ms as f32;
+                let hd_sub = i18n::hover_delay_sub(lang, self.config.hover_open_delay_ms);
                 y = self.draw_slider_num_row(
                     r,
                     inner_x,
@@ -2494,8 +2614,8 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Hover Open Delay",
-                    &format!("Wait before expanding ({}ms)", self.config.hover_open_delay_ms),
+                    tr.hover_delay_title,
+                    &hd_sub,
                     SliderId::HoverDelay,
                     hd,
                     0.0,
@@ -2517,8 +2637,8 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Instant Collapse on Leave",
-                    "Collapse immediately (0ms) when cursor leaves Island",
+                    tr.instant_collapse_title,
+                    tr.instant_collapse_sub,
                     inst,
                     WidgetAction::ToggleInstantCollapse,
                     accent,
@@ -2537,11 +2657,11 @@ impl UiState {
                         row_w,
                         view_y,
                         view_h,
-                        "Auto-Collapse Delay",
+                        tr.auto_collapse_title,
                         if self.config.auto_collapse_ms == 0 {
-                            "Manual collapse only"
+                            tr.auto_collapse_manual
                         } else {
-                            "Delay after leaving Island"
+                            tr.auto_collapse_sub
                         },
                         SliderId::AutoCollapse,
                         ac,
@@ -2561,7 +2681,7 @@ impl UiState {
                 let rh = 48.0;
                 r.fill_rounded_rect(inner_x, y, row_w, rh, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
                 r.draw_text(
-                    "Position Offset (Y / X)",
+                    tr.pos_offset_title,
                     inner_x + 12.0,
                     y + 7.0,
                     220.0,
@@ -2574,7 +2694,7 @@ impl UiState {
                     crisp,
                 );
                 r.draw_text(
-                    "Fine-tune top & horizontal pixels",
+                    tr.pos_offset_sub,
                     inner_x + 12.0,
                     y + 24.0,
                     220.0,
@@ -2623,6 +2743,7 @@ impl UiState {
                 y += rh + 8.0;
 
                 let sc_pct = (self.config.scale * 100.0).round();
+                let sc_sub = i18n::island_scale_sub(lang, sc_pct);
                 y = self.draw_slider_num_row(
                     r,
                     inner_x,
@@ -2630,8 +2751,8 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Island Scale",
-                    &format!("Crisp Direct2D vector zoom ({:.0}%)", sc_pct),
+                    tr.scale_title,
+                    &sc_sub,
                     SliderId::IslandScale,
                     sc_pct,
                     85.0,
@@ -2655,8 +2776,8 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "Idle Clock",
-                    "Live clock inside collapsed pill",
+                    tr.clock_title,
+                    tr.clock_sub,
                     &[
                         (
                             if c24 { "24h" } else { "12h" },
@@ -2664,7 +2785,7 @@ impl UiState {
                             WidgetAction::ToggleClock24h,
                         ),
                         (
-                            if show_clk { "Shown" } else { "Hidden" },
+                            if show_clk { tr.clock_shown } else { tr.clock_hidden },
                             show_clk,
                             WidgetAction::ToggleClock,
                         ),
@@ -2684,8 +2805,8 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    "CPU & RAM Telemetry",
-                    "Zero-alloc Win32 load inside collapsed pill",
+                    tr.sys_stats_title,
+                    tr.sys_stats_sub,
                     sys_on,
                     WidgetAction::ToggleSysStats,
                     accent,
@@ -2699,7 +2820,7 @@ impl UiState {
                 let rrow_h = 46.0;
                 r.fill_rounded_rect(inner_x, y, row_w, rrow_h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
                 r.draw_text(
-                    "Reset All Settings",
+                    tr.reset_title,
                     inner_x + 12.0,
                     y + 7.0,
                     240.0,
@@ -2712,10 +2833,10 @@ impl UiState {
                     crisp,
                 );
                 r.draw_text(
-                    "Restore default Dynamic Rust configuration",
+                    tr.reset_sub,
                     inner_x + 12.0,
                     y + 23.0,
-                    260.0,
+                    280.0,
                     16.0,
                     family,
                     11.0 * fscale,
@@ -2740,7 +2861,7 @@ impl UiState {
                     Rgba::u8(248, 113, 113, if rhov { 0.34 } else { 0.22 }),
                 );
                 r.draw_text(
-                    "Reset",
+                    tr.reset_btn,
                     reset_btn.x,
                     reset_btn.y,
                     reset_btn.w,
@@ -2782,6 +2903,7 @@ impl UiState {
         view_h: f32,
         title: &str,
         sub: &str,
+        auto_label: &str,
         is_auto: bool,
         auto_action: WidgetAction,
         field: FieldId,
@@ -2794,11 +2916,13 @@ impl UiState {
     ) -> f32 {
         let h = 48.0;
         r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        let auto_w = (r.measure_text_width(auto_label, family, 11.0 * fscale, 600) + 18.0).max(48.0);
+        let right_reserved = 86.0 + auto_w + 18.0;
         r.draw_text(
             title,
             x + 12.0,
             y + 7.0,
-            w - 165.0,
+            (w - right_reserved).max(120.0),
             17.0,
             family,
             12.0 * fscale,
@@ -2811,7 +2935,7 @@ impl UiState {
             sub,
             x + 12.0,
             y + 24.0,
-            w - 165.0,
+            (w - right_reserved).max(120.0),
             16.0,
             family,
             11.0 * fscale,
@@ -2822,9 +2946,9 @@ impl UiState {
         );
 
         let auto_btn = RectF {
-            x: x + w - 134.0,
+            x: x + w - 86.0 - auto_w,
             y: y + 12.0,
-            w: 48.0,
+            w: auto_w,
             h: 24.0,
         };
         let hov = auto_btn.contains(self.mouse_x, self.mouse_y);
@@ -2852,7 +2976,7 @@ impl UiState {
             );
         }
         r.draw_text(
-            "Auto",
+            auto_label,
             auto_btn.x,
             auto_btn.y,
             auto_btn.w,
@@ -3017,6 +3141,8 @@ impl UiState {
         w: f32,
         view_y: f32,
         view_h: f32,
+        title: &str,
+        sub: &str,
         cur_font: &str,
         accent: Rgba,
         family: &str,
@@ -3024,14 +3150,29 @@ impl UiState {
         base_w: u16,
         crisp: bool,
     ) -> f32 {
-        let h = 80.0;
+        let h = 48.0;
         r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
 
+        // 3 clean presets rendered in their own font: native Segoe Var + embedded Inter & Plus Jakarta Sans (SIL OFL)
+        let presets = [
+            ("Segoe Var", "Segoe UI Variable Text"),
+            ("Inter", "Inter"),
+            ("Jakarta", "Plus Jakarta Sans"),
+        ];
+        let mut widths = [0.0f32; 3];
+        let mut total = 0.0f32;
+        for (i, (lbl, font_id)) in presets.iter().enumerate() {
+            widths[i] = (r.measure_text_width(lbl, font_id, 11.5 * fscale, 600) + 20.0).max(56.0);
+            total += widths[i];
+        }
+        total += 10.0;
+
+        let label_w = (w - total - 26.0).max(120.0);
         r.draw_text(
-            "Font Family",
+            title,
             x + 12.0,
             y + 7.0,
-            160.0,
+            label_w,
             17.0,
             family,
             12.0 * fscale,
@@ -3041,38 +3182,24 @@ impl UiState {
             crisp,
         );
         r.draw_text(
-            "Click preset or type font + Enter",
+            sub,
             x + 12.0,
-            y + 23.0,
-            205.0,
-            15.0,
+            y + 24.0,
+            label_w,
+            16.0,
             family,
-            10.5 * fscale,
+            11.0 * fscale,
             base_w,
             Rgba::new(1.0, 1.0, 1.0, 0.65),
             TextAlign::Left,
             crisp,
         );
 
-        // Render each preset pill label IN ITS OWN FONT FAMILY for instant visual preview!
-        let presets = [
-            ("Segoe Var", "Segoe UI Variable Text"),
-            ("Bahnschrift", "Bahnschrift"),
-            ("Georgia", "Georgia"),
-            ("Consolas", "Consolas"),
-        ];
-        let mut widths = [0.0f32; 4];
-        let mut total = 0.0f32;
-        for (i, (lbl, font_id)) in presets.iter().enumerate() {
-            widths[i] = (r.measure_text_width(lbl, font_id, 11.0 * fscale, 600) + 14.0).max(46.0);
-            total += widths[i];
-        }
-        total += 15.0;
         let mut px = x + w - 10.0 - total;
         for (i, (lbl, font_id)) in presets.iter().enumerate() {
             let pr = RectF {
                 x: px,
-                y: y + 10.0,
+                y: y + 12.0,
                 w: widths[i],
                 h: 24.0,
             };
@@ -3108,7 +3235,7 @@ impl UiState {
                 pr.w,
                 pr.h,
                 font_id,
-                11.0 * fscale,
+                11.5 * fscale,
                 600,
                 Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.86 }),
                 TextAlign::Center,
@@ -3122,25 +3249,6 @@ impl UiState {
             }
             px += widths[i] + 5.0;
         }
-
-        // Row 2: Full-width editable custom font name box (with clear right-side hint!)
-        self.draw_field_box(
-            r,
-            RectF {
-                x: x + 12.0,
-                y: y + 44.0,
-                w: w - 24.0,
-                h: 26.0,
-            },
-            FieldId::FontFamily,
-            "Enter",
-            view_y,
-            view_h,
-            accent,
-            family,
-            fscale,
-            crisp,
-        );
 
         y + h + 8.0
     }
@@ -3371,14 +3479,7 @@ impl UiState {
             self.read_field_text(field)
         };
 
-        let is_text = field == FieldId::FontFamily;
-        let unit_w = if unit.is_empty() {
-            0.0
-        } else if is_text {
-            36.0
-        } else {
-            20.0
-        };
+        let unit_w = if unit.is_empty() { 0.0 } else { 20.0 };
         r.draw_text(
             &text,
             rect.x + 8.0,
@@ -3389,11 +3490,7 @@ impl UiState {
             12.0 * fscale,
             600,
             Rgba::new(1.0, 1.0, 1.0, 0.98),
-            if is_text {
-                TextAlign::Left
-            } else {
-                TextAlign::Right
-            },
+            TextAlign::Right,
             crisp,
         );
         if !unit.is_empty() {

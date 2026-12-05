@@ -2,6 +2,7 @@
 
 mod audio;
 mod config;
+mod i18n;
 mod media;
 mod perf;
 mod renderer;
@@ -460,7 +461,8 @@ unsafe extern "system" fn wnd_proc(
             if event == WM_RBUTTONUP {
                 APP_CTX.with(|cell| {
                     if let Some(ctx) = cell.borrow().as_ref() {
-                        ctx.tray.show_menu();
+                        let lang = i18n::Lang::from_code(&ctx.ui.config.language);
+                        ctx.tray.show_menu(lang);
                     }
                 });
             } else if event == WM_LBUTTONUP {
@@ -585,7 +587,7 @@ fn main() {
         CreateWindowExW(
             ex_style,
             class_name,
-            PCWSTR(w!("Dynamic Rust").as_ptr()),
+            PCWSTR(w!("Rustamic").as_ptr()),
             WS_POPUP,
             0,
             0,

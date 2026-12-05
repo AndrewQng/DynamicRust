@@ -18,6 +18,7 @@ pub struct AppConfig {
     pub glass_preset: String,       // "liquid" | "frosted" | "smoked" | "crystal"
     pub glass_opacity: f32,         // 0.20..0.88
     pub specular_intensity: f32,    // 0.0..1.0
+    pub shadow_intensity: f32,      // 0.0..1.0 (0.0 = Off)
     pub accent_color: String,       // hex color
     pub dock_position: String,      // "top-center" | "top-left" | "top-right"
     pub top_offset: i32,            // 0..60
@@ -54,6 +55,7 @@ pub struct AppConfig {
     pub font_weight: u16,           // 400..700
     pub font_sharpness: String,     // "crisp" | "smooth" | "native"
     pub show_fps_overlay: bool,     // live FPS readout in Studio / idle
+    pub language: String,           // "en" | "vi" | "zh"
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -64,6 +66,7 @@ impl Default for AppConfig {
             glass_preset: "liquid".to_string(),
             glass_opacity: 0.46,
             specular_intensity: 0.86,
+            shadow_intensity: 0.45,
             accent_color: "#38bdf8".to_string(),
             dock_position: "top-center".to_string(),
             top_offset: 10,
@@ -99,6 +102,7 @@ impl Default for AppConfig {
             font_weight: 500,
             font_sharpness: "crisp".to_string(),
             show_fps_overlay: false,
+            language: "en".to_string(),
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),

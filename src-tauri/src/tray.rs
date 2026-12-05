@@ -1,4 +1,5 @@
-use windows::core::w;
+use crate::i18n::{self, Lang};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -96,7 +97,7 @@ impl TrayIcon {
             hIcon: hicon,
             ..Default::default()
         };
-        let tip = "Dynamic Rust — Native 240Hz Liquid Island";
+        let tip = "Rustamic — Native 240Hz Liquid Island";
         for (i, ch) in tip.encode_utf16().take(127).enumerate() {
             nid.szTip[i] = ch;
         }
@@ -109,16 +110,24 @@ impl TrayIcon {
         }
     }
 
-    pub fn show_menu(&self) {
+    pub fn show_menu(&self, lang: Lang) {
+        let s = i18n::tr(lang);
+        let to_w = |txt: &str| -> Vec<u16> {
+            txt.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+        let w_toggle = to_w(s.tray_toggle);
+        let w_studio = to_w(s.tray_studio);
+        let w_trim = to_w(s.tray_trim);
+        let w_quit = to_w(s.tray_quit);
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBLE as usize, w!("Show / Hide Island"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_STUDIO as usize, w!("Dynamic Rust Studio"));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_TRIM_RAM as usize, w!("Trim RAM Now"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBLE as usize, PCWSTR(w_toggle.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_STUDIO as usize, PCWSTR(w_studio.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_TRIM_RAM as usize, PCWSTR(w_trim.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("Quit Dynamic Rust"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, PCWSTR(w_quit.as_ptr()));
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
