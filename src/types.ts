@@ -128,7 +128,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   showVolumeHud: true,
   ambientGlow: true,
   enableIsland: true,
-  enableDock: true,
+  enableDock: false,
   dockBottomOffset: 10,
   dockIconSize: 44,
   dockMagnification: 1.34,

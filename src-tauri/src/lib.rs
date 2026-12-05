@@ -40,7 +40,7 @@ fn apply_config_to_windows(app: &AppHandle, cfg: &AppConfig) {
             let _ = dock_win.hide();
         }
     }
-    let _ = dock::set_taskbar_autohide(cfg.auto_hide_win_taskbar);
+    let _ = dock::set_taskbar_autohide(cfg.enable_dock && cfg.auto_hide_win_taskbar);
 }
 
 #[tauri::command]
@@ -281,20 +281,20 @@ pub fn run() {
             if let Some(island) = app.get_webview_window("island") {
                 backdrop::configure_overlay_window(&island);
                 backdrop::position_island_window(&island, &initial_config);
-                if !initial_config.enable_island {
-                    let _ = island.hide();
+                if initial_config.enable_island {
+                    let _ = island.show();
                 }
             }
 
             if let Some(dock_win) = app.get_webview_window("dock") {
                 backdrop::configure_overlay_window(&dock_win);
                 backdrop::position_dock_window(&dock_win, &initial_config);
-                if !initial_config.enable_dock {
-                    let _ = dock_win.hide();
+                if initial_config.enable_dock {
+                    let _ = dock_win.show();
                 }
             }
 
-            if initial_config.auto_hide_win_taskbar {
+            if initial_config.enable_dock && initial_config.auto_hide_win_taskbar {
                 let _ = dock::set_taskbar_autohide(true);
             }
 

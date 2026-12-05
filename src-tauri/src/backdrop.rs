@@ -7,22 +7,37 @@ use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow};
 pub fn configure_overlay_window(window: &WebviewWindow) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, SetWindowDisplayAffinity, SetWindowLongW, GWL_EXSTYLE, WDA_NONE,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        GetWindowLongW, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, GWL_EXSTYLE,
+        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WDA_NONE,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
+
+    let _ = window.set_skip_taskbar(true);
 
     if let Ok(raw_hwnd) = window.hwnd() {
         let hwnd = HWND(raw_hwnd.0);
         unsafe {
-            // Explicitly allow screen capture (Discord livestream, OBS, Snipping Tool, PrintScreen)
+            // Allow Discord livestream, OBS & screenshots
             let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
 
+            // Explicitly CLEAR WS_EX_APPWINDOW and SET WS_EX_TOOLWINDOW so Windows Taskbar
+            // and Alt+Tab NEVER show a ghost icon for Dynamic Rust!
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            let next_style = ex_style
+            let next_style = (ex_style & !(WS_EX_APPWINDOW.0 as i32))
                 | (WS_EX_TOOLWINDOW.0 as i32)
                 | (WS_EX_TOPMOST.0 as i32)
                 | (WS_EX_NOACTIVATE.0 as i32);
             SetWindowLongW(hwnd, GWL_EXSTYLE, next_style);
+
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 }
