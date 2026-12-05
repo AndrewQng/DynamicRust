@@ -6,7 +6,7 @@ A lightweight (~3.6 MB), 60fps **iPhone Liquid Glass Dynamic Island** + **macOS 
 
 No Rust or Node.js required — download the standalone portable executable from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**:
 
-1. Download **`DynamicRust-v0.7.1-windows-x64.exe`** from the latest release.
+1. Download **`DynamicRust-v0.7.2-windows-x64.exe`** from the latest release.
 2. Double-click to run immediately (Windows 10 / 11 x64).
 3. By default, **Top Liquid Glass Dynamic Island** launches cleanly out-of-the-box (hover the top pill to expand).
 4. Want the **macOS Liquid Glass Taskbar** too? Hover the Island -> click **⚙ Studio -> Taskbar Dock -> Enable macOS Liquid Glass Taskbar** (and optionally hide the native Windows Taskbar — automatically restored whenever you turn it off or quit).

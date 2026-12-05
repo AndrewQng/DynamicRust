@@ -124,7 +124,7 @@ pub fn start_hit_test_loop(
                 let should_ignore = !hit;
                 let prev = ignore_state.get(label).copied().unwrap_or(false);
                 if should_ignore != prev {
-                    if window.set_ignore_cursor_events(should_ignore).is_ok() {
+                    if crate::backdrop::set_click_through(&window, should_ignore) {
                         ignore_state.insert(label.to_string(), should_ignore);
                         // Guarantee reliable auto-collapse even on fast mouse flicks
                         if label == "island" && should_ignore {

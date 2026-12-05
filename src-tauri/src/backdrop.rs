@@ -1,8 +1,8 @@
 use crate::config::AppConfig;
 use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow};
 
-/// Configures overlay windows so they float cleanly on top, stay hidden from Alt+Tab/Taskbar,
-/// never steal focus on hover, AND remain 100% VISIBLE to Discord screen share, OBS, & screenshots!
+/// Forces Win32 overlay styles (`WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE`)
+/// and explicitly strips `WS_EX_APPWINDOW` + calls `DeleteTab` via `set_skip_taskbar(true)`.
 #[cfg(windows)]
 pub fn configure_overlay_window(window: &WebviewWindow) {
     use windows::Win32::Foundation::HWND;
@@ -12,16 +12,12 @@ pub fn configure_overlay_window(window: &WebviewWindow) {
         WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
 
-    let _ = window.set_skip_taskbar(true);
-
     if let Ok(raw_hwnd) = window.hwnd() {
         let hwnd = HWND(raw_hwnd.0);
         unsafe {
             // Allow Discord livestream, OBS & screenshots
             let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
 
-            // Explicitly CLEAR WS_EX_APPWINDOW and SET WS_EX_TOOLWINDOW so Windows Taskbar
-            // and Alt+Tab NEVER show a ghost icon for Dynamic Rust!
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
             let next_style = (ex_style & !(WS_EX_APPWINDOW.0 as i32))
                 | (WS_EX_TOOLWINDOW.0 as i32)
@@ -40,26 +36,78 @@ pub fn configure_overlay_window(window: &WebviewWindow) {
             );
         }
     }
+
+    let _ = window.set_skip_taskbar(true);
 }
 
 #[cfg(not(windows))]
 pub fn configure_overlay_window(_window: &WebviewWindow) {}
 
+/// Shows an overlay window and immediately re-applies `WS_EX_TOOLWINDOW` + `DeleteTab`
+/// because `tao`'s `show()` rebuilds `GWL_EXSTYLE` with `WS_EX_APPWINDOW`.
+pub fn show_overlay_window(window: &WebviewWindow) {
+    let _ = window.show();
+    configure_overlay_window(window);
+
+    let win_clone = window.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        configure_overlay_window(&win_clone);
+    });
+}
+
+/// Directly toggles Win32 click-through (`WS_EX_TRANSPARENT | WS_EX_LAYERED`) WITHOUT
+/// calling `tao::Window::set_ignore_cursor_events`, which overwrites `GWL_EXSTYLE` and
+/// re-adds `WS_EX_APPWINDOW` (causing the ghost Windows Taskbar icon!).
+#[cfg(windows)]
+pub fn set_click_through(window: &WebviewWindow, ignore: bool) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    };
+
+    if let Ok(raw_hwnd) = window.hwnd() {
+        let hwnd = HWND(raw_hwnd.0);
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let base = (ex & !(WS_EX_APPWINDOW.0 as i32))
+                | (WS_EX_TOOLWINDOW.0 as i32)
+                | (WS_EX_TOPMOST.0 as i32);
+            let next = if ignore {
+                base | (WS_EX_TRANSPARENT.0 as i32) | (WS_EX_LAYERED.0 as i32)
+            } else {
+                base & !((WS_EX_TRANSPARENT.0 as i32) | (WS_EX_LAYERED.0 as i32))
+            };
+            SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_click_through(window: &WebviewWindow, ignore: bool) -> bool {
+    window.set_ignore_cursor_events(ignore).is_ok()
+}
+
 #[cfg(windows)]
 pub fn set_window_focusable(window: &WebviewWindow, focusable: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+        GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
     };
 
     if let Ok(raw_hwnd) = window.hwnd() {
         let hwnd = HWND(raw_hwnd.0);
         unsafe {
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let cleaned = (ex_style & !(WS_EX_APPWINDOW.0 as i32)) | (WS_EX_TOOLWINDOW.0 as i32);
             let next_style = if focusable {
-                ex_style & !(WS_EX_NOACTIVATE.0 as i32)
+                cleaned & !(WS_EX_NOACTIVATE.0 as i32)
             } else {
-                ex_style | (WS_EX_NOACTIVATE.0 as i32)
+                cleaned | (WS_EX_NOACTIVATE.0 as i32)
             };
             SetWindowLongW(hwnd, GWL_EXSTYLE, next_style);
         }

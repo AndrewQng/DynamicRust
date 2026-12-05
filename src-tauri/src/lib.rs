@@ -27,7 +27,7 @@ fn apply_config_to_windows(app: &AppHandle, cfg: &AppConfig) {
     if let Some(island) = app.get_webview_window("island") {
         backdrop::position_island_window(&island, cfg);
         if cfg.enable_island {
-            let _ = island.show();
+            backdrop::show_overlay_window(&island);
         } else {
             let _ = island.hide();
         }
@@ -35,7 +35,7 @@ fn apply_config_to_windows(app: &AppHandle, cfg: &AppConfig) {
     if let Some(dock_win) = app.get_webview_window("dock") {
         backdrop::position_dock_window(&dock_win, cfg);
         if cfg.enable_dock {
-            let _ = dock_win.show();
+            backdrop::show_overlay_window(&dock_win);
         } else {
             let _ = dock_win.hide();
         }
@@ -206,7 +206,7 @@ fn shell_action(sys_ctrl: State<SystemController>, action: String) -> Result<(),
 #[tauri::command]
 fn open_studio(app: AppHandle) {
     if let Some(win) = app.get_webview_window("island") {
-        let _ = win.show();
+        backdrop::show_overlay_window(&win);
     }
     let _ = app.emit("open-settings", ());
 }
@@ -279,18 +279,16 @@ pub fn run() {
             hit_test::start_hit_test_loop(handle.clone(), hit_map_ref, hit_dirty_ref);
 
             if let Some(island) = app.get_webview_window("island") {
-                backdrop::configure_overlay_window(&island);
                 backdrop::position_island_window(&island, &initial_config);
                 if initial_config.enable_island {
-                    let _ = island.show();
+                    backdrop::show_overlay_window(&island);
                 }
             }
 
             if let Some(dock_win) = app.get_webview_window("dock") {
-                backdrop::configure_overlay_window(&dock_win);
                 backdrop::position_dock_window(&dock_win, &initial_config);
                 if initial_config.enable_dock {
-                    let _ = dock_win.show();
+                    backdrop::show_overlay_window(&dock_win);
                 }
             }
 
@@ -329,7 +327,7 @@ pub fn run() {
                             if win.is_visible().unwrap_or(true) {
                                 let _ = win.hide();
                             } else {
-                                let _ = win.show();
+                                backdrop::show_overlay_window(&win);
                             }
                         }
                     }
@@ -338,7 +336,7 @@ pub fn run() {
                             if win.is_visible().unwrap_or(true) {
                                 let _ = win.hide();
                             } else {
-                                let _ = win.show();
+                                backdrop::show_overlay_window(&win);
                             }
                         }
                     }
@@ -354,7 +352,7 @@ pub fn run() {
                     }
                     "settings" => {
                         if let Some(win) = app.get_webview_window("island") {
-                            let _ = win.show();
+                            backdrop::show_overlay_window(&win);
                             let _ = app.emit("open-settings", ());
                         }
                     }
@@ -373,7 +371,7 @@ pub fn run() {
                     {
                         let app = tray.app_handle();
                         if let Some(win) = app.get_webview_window("island") {
-                            let _ = win.show();
+                            backdrop::show_overlay_window(&win);
                             let _ = app.emit("toggle-expand", ());
                         }
                     }
