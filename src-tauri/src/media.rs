@@ -14,6 +14,7 @@ pub struct MediaInfo {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub thumbnail: Option<String>,
+    pub thumbnail_id: u64,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -193,6 +194,7 @@ mod win_media {
             position_secs: 0.0,
             duration_secs: 0.0,
             thumbnail: None,
+            thumbnail_id: 0,
             session_index: 0,
             session_count: 1,
         })
@@ -203,7 +205,7 @@ mod win_media {
         let thumb_ref = props.Thumbnail().ok()?;
         let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
         let size = stream.Size().ok()?;
-        if size == 0 || size > 3_500_000 {
+        if size == 0 || size > 1_500_000 {
             return None;
         }
         let reader = DataReader::CreateDataReader(&stream).ok()?;
@@ -355,6 +357,8 @@ mod win_media {
             let mut pinned_index: Option<usize> = None;
             let mut cached_track_key = String::new();
             let mut cached_thumb: Option<String> = None;
+            let mut cached_thumb_id: u64 = 0;
+            let mut last_emitted_thumb_id: u64 = 0;
             let mut thumb_retries: u8 = 0;
             let mut pending_cmd: Option<MediaCommand> = None;
 
@@ -450,16 +454,26 @@ mod win_media {
                             if key != cached_track_key {
                                 cached_track_key = key;
                                 cached_thumb = read_thumbnail(&session);
+                                cached_thumb_id = if cached_thumb.is_some() {
+                                    cached_thumb_id.wrapping_add(1).max(1)
+                                } else {
+                                    0
+                                };
                                 thumb_retries = 0;
-                            } else if cached_thumb.is_none() && thumb_retries < 6 {
+                            } else if cached_thumb.is_none() && thumb_retries < 4 {
                                 thumb_retries += 1;
                                 cached_thumb = read_thumbnail(&session);
+                                if cached_thumb.is_some() {
+                                    cached_thumb_id = cached_thumb_id.wrapping_add(1).max(1);
+                                }
                             }
                             next_info.thumbnail = cached_thumb.clone();
+                            next_info.thumbnail_id = cached_thumb_id;
                         }
                         Ok((None, _, _)) => {
                             cached_track_key.clear();
                             cached_thumb = None;
+                            cached_thumb_id = 0;
                             thumb_retries = 0;
                             if let Some(yt) = detect_youtube_window_fallback() {
                                 next_info = yt;
@@ -483,11 +497,21 @@ mod win_media {
                     }
                 }
                 if changed {
-                    let _ = app.emit("media-updated", next_info);
+                    // Zero-bloat IPC: omit repeating massive base64 album art every second when thumbnail_id is unchanged
+                    let mut emit_payload = next_info.clone();
+                    if emit_payload.thumbnail_id != 0
+                        && emit_payload.thumbnail_id == last_emitted_thumb_id
+                    {
+                        emit_payload.thumbnail = None;
+                    } else {
+                        last_emitted_thumb_id = emit_payload.thumbnail_id;
+                    }
+                    let _ = app.emit("media-updated", emit_payload);
                 }
 
-                // Wait up to 600ms, saving ANY arriving command into pending_cmd so it's NEVER dropped!
-                if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(600)) {
+                // Adaptive polling: 750ms while playing, 1500ms while paused/idle; wakes immediately on commands
+                let wait_ms = if next_info.is_playing { 750 } else { 1500 };
+                if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(wait_ms)) {
                     pending_cmd = Some(cmd);
                 }
             }

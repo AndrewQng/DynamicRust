@@ -101,7 +101,7 @@ fn collect_shortcuts(dir: &Path, depth: u8, out: &mut Vec<InstalledApp>, seen: &
                 .unwrap_or("Application")
                 .to_string();
             let target_str = path.to_string_lossy().to_string();
-            let icon = dock::extract_file_icon(&target_str, 64);
+            let icon = dock::extract_file_icon(&target_str, 48);
             out.push(InstalledApp {
                 name: stem.to_string(),
                 target: target_str,
@@ -128,7 +128,7 @@ pub fn scan_installed_apps() -> Vec<InstalledApp> {
     for (name, target, cat) in builtins {
         seen.insert(name.to_lowercase());
         let icon = if target.contains('\\') {
-            dock::extract_file_icon(target, 64)
+            dock::extract_file_icon(target, 48)
         } else {
             None
         };

@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-rust"
-version = "0.7.2"
+version = "0.8.0"
 description = "Dynamic Rust — Liquid Glass Dynamic Island & macOS Dock for Windows"
 authors = ["Dynamic Rust"]
 edition = "2021"
@@ -18,9 +18,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 png = "0.17"
-sysinfo = "0.33"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
 windows = { version = "0.58", features = [
     "Foundation",
     "Foundation_Collections",
@@ -32,12 +33,15 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Networking_WinInet",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Power",
+    "Win32_System_ProcessStatus",
     "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

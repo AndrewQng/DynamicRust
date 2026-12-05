@@ -16,42 +16,44 @@ interface LiquidSurfaceProps {
 }
 
 /**
- * Calm, zero-overhead GPU Liquid Glass surface (no cursor-following glow, no GDI capture).
+ * Zero-overhead GPU Liquid Glass surface (memoized, no permanent layer promotion on text).
  */
-export const LiquidSurface: React.FC<LiquidSurfaceProps> = ({
-  preset,
-  ambientImage,
-  ambientGlow = false,
-  className = "",
-  style,
-  containerRef,
-  onMouseEnter,
-  onMouseLeave,
-  onWheel,
-  onClick,
-  children,
-}) => {
-  return (
-    <div
-      ref={containerRef}
-      className={`glass-surface ${className}`}
-      data-preset={preset}
-      style={style}
-      onMouseEnter={onMouseEnter}
-      onMouseLeave={onMouseLeave}
-      onWheel={onWheel}
-      onClick={onClick}
-    >
-      {ambientGlow && ambientImage && (
-        <div
-          className="glass-ambient"
-          style={{ backgroundImage: `url(${ambientImage})` }}
-        />
-      )}
+export const LiquidSurface: React.FC<LiquidSurfaceProps> = React.memo(
+  ({
+    preset,
+    ambientImage,
+    ambientGlow = false,
+    className = "",
+    style,
+    containerRef,
+    onMouseEnter,
+    onMouseLeave,
+    onWheel,
+    onClick,
+    children,
+  }) => {
+    return (
+      <div
+        ref={containerRef}
+        className={`glass-surface ${className}`}
+        data-preset={preset}
+        style={style}
+        onMouseEnter={onMouseEnter}
+        onMouseLeave={onMouseLeave}
+        onWheel={onWheel}
+        onClick={onClick}
+      >
+        {ambientGlow && ambientImage && (
+          <div
+            className="glass-ambient"
+            style={{ backgroundImage: `url(${ambientImage})` }}
+          />
+        )}
 
-      <div className="glass-sheen" />
-      <div className="glass-rim" />
-      <div className="glass-content">{children}</div>
-    </div>
-  );
-};
+        <div className="glass-sheen" />
+        <div className="glass-rim" />
+        <div className="glass-content">{children}</div>
+      </div>
+    );
+  }
+);

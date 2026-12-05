@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import {
   AppConfig,
+  applyVisualThemeVars,
   DEFAULT_CONFIG,
   DockWindowItem,
   HitRect,
@@ -103,12 +104,31 @@ export const DockBar: React.FC = () => {
 
   const dockRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const iconCacheRef = useRef<Map<string, string>>(new Map());
+  const configRef = useRef<AppConfig>(DEFAULT_CONFIG);
+
+  const mergeWindowIcons = useCallback((items: DockWindowItem[]): DockWindowItem[] => {
+    const cache = iconCacheRef.current;
+    // Keep cache bounded to 48 entries in JS heap
+    if (cache.size > 48) {
+      cache.clear();
+    }
+    return items.map((item) => {
+      const key = item.exePath.toLowerCase();
+      if (item.icon && key) {
+        cache.set(key, item.icon);
+        return item;
+      }
+      if (!item.icon && key && cache.has(key)) {
+        return { ...item, icon: cache.get(key) ?? null };
+      }
+      return item;
+    });
+  }, []);
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.style.setProperty("--accent", config.accentColor);
-    root.style.setProperty("--glass-alpha", String(config.glassOpacity));
-    root.style.setProperty("--specular", String(config.specularIntensity));
+    configRef.current = config;
+    applyVisualThemeVars(config);
   }, [config]);
 
   useEffect(() => {
@@ -131,19 +151,17 @@ export const DockBar: React.FC = () => {
     let mounted = true;
     (async () => {
       try {
-        const [cfg, wins, vol, sys, apps] = await Promise.all([
+        const [cfg, wins, vol, sys] = await Promise.all([
           invoke<AppConfig>("get_config"),
           invoke<DockWindowItem[]>("get_dock_windows"),
           invoke<VolumeState>("get_volume"),
           invoke<SystemStats>("get_system_stats"),
-          invoke<InstalledApp[]>("get_installed_apps"),
         ]);
         if (!mounted) return;
         setConfig(cfg);
-        setRunningWindows(wins);
+        setRunningWindows(mergeWindowIcons(wins));
         setVolume(vol);
         setStats(sys);
-        setInstalledApps(apps);
       } catch (err) {
         console.error("Dock init error:", err);
       }
@@ -151,8 +169,9 @@ export const DockBar: React.FC = () => {
 
     const unlisteners = [
       listen<AppConfig>("config-synced", (e) => setConfig(e.payload)),
-      listen<DockWindowItem[]>("dock-windows-updated", (e) => setRunningWindows(e.payload)),
-      listen<InstalledApp[]>("installed-apps-ready", (e) => setInstalledApps(e.payload)),
+      listen<DockWindowItem[]>("dock-windows-updated", (e) =>
+        setRunningWindows(mergeWindowIcons(e.payload))
+      ),
       listen<VolumeState>("volume-changed", (e) => setVolume(e.payload)),
       listen<SystemStats>("system-stats", (e) => setStats(e.payload)),
     ];
@@ -161,7 +180,19 @@ export const DockBar: React.FC = () => {
       mounted = false;
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
-  }, []);
+  }, [mergeWindowIcons]);
+
+  // Lazy-load Spotlight apps ONLY when Spotlight opens, and free icon RAM when closed!
+  useEffect(() => {
+    if (activePopover === "spotlight") {
+      invoke<InstalledApp[]>("get_installed_apps")
+        .then(setInstalledApps)
+        .catch(() => {});
+    } else if (installedApps.length > 0 && configRef.current.memoryMode === "ultra-low") {
+      setInstalledApps([]);
+      invoke("release_installed_apps_cache").catch(() => {});
+    }
+  }, [activePopover, installedApps.length]);
 
   const syncHitRects = useCallback(() => {
     const rects: HitRect[] = [];

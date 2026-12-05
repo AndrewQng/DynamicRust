@@ -20,6 +20,60 @@ mod win_audio {
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
 
+    pub struct CachedAudioMonitor {
+        enumerator: Option<IMMDeviceEnumerator>,
+        endpoint: Option<IAudioEndpointVolume>,
+        ticks: u32,
+    }
+
+    impl CachedAudioMonitor {
+        pub fn new() -> Self {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            Self {
+                enumerator: None,
+                endpoint: None,
+                ticks: 0,
+            }
+        }
+
+        fn ensure_endpoint(&mut self) -> Option<&IAudioEndpointVolume> {
+            self.ticks = self.ticks.wrapping_add(1);
+            // Refresh default audio endpoint every ~6s to pick up headphone/speaker switches
+            if self.endpoint.is_none() || self.ticks % 18 == 0 {
+                unsafe {
+                    if self.enumerator.is_none() {
+                        self.enumerator =
+                            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+                    }
+                    self.endpoint = self
+                        .enumerator
+                        .as_ref()
+                        .and_then(|en| en.GetDefaultAudioEndpoint(eRender, eMultimedia).ok())
+                        .and_then(|dev| dev.Activate(CLSCTX_ALL, None).ok());
+                }
+            }
+            self.endpoint.as_ref()
+        }
+
+        pub fn poll_volume(&mut self) -> Option<VolumeState> {
+            let ep = self.ensure_endpoint()?;
+            unsafe {
+                match (ep.GetMasterVolumeLevelScalar(), ep.GetMute()) {
+                    (Ok(scalar), Ok(muted)) => Some(VolumeState {
+                        level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
+                        muted: muted.as_bool(),
+                    }),
+                    _ => {
+                        self.endpoint = None;
+                        None
+                    }
+                }
+            }
+        }
+    }
+
     fn with_endpoint<F, R>(f: F) -> Result<R, String>
     where
         F: FnOnce(&IAudioEndpointVolume) -> Result<R, String>,
@@ -150,15 +204,23 @@ pub fn toggle_mute() -> Result<VolumeState, String> {
 
 pub fn start_volume_monitor(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut last: Option<VolumeState> = get_volume().ok();
-        loop {
-            std::thread::sleep(Duration::from_millis(220));
-            if let Ok(curr) = get_volume() {
-                if last.as_ref() != Some(&curr) {
-                    last = Some(curr.clone());
-                    let _ = app.emit("volume-changed", curr);
+        #[cfg(windows)]
+        {
+            let mut monitor = win_audio::CachedAudioMonitor::new();
+            let mut last: Option<VolumeState> = monitor.poll_volume();
+            loop {
+                std::thread::sleep(Duration::from_millis(320));
+                if let Some(curr) = monitor.poll_volume() {
+                    if last.as_ref() != Some(&curr) {
+                        last = Some(curr.clone());
+                        let _ = app.emit("volume-changed", curr);
+                    }
                 }
             }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = app;
         }
     });
 }

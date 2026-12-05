@@ -1,11 +1,33 @@
 import React, { useState } from "react";
-import { ArrowLeft, Plus, RotateCcw, Sliders, Trash2, X } from "lucide-react";
-import { AppConfig, DockPosition, GlassPreset, QuickApp } from "../types";
+import {
+  ArrowLeft,
+  Cpu,
+  Gauge,
+  MemoryStick,
+  Plus,
+  RotateCcw,
+  Sliders,
+  Trash2,
+  Type,
+  X,
+} from "lucide-react";
+import {
+  AppConfig,
+  DockPosition,
+  FontSharpness,
+  GlassPreset,
+  HardwareProfile,
+  MemoryMode,
+  QuickApp,
+} from "../types";
 
 interface SettingsPanelProps {
   config: AppConfig;
+  hardware: HardwareProfile | null;
+  liveFps: number;
   onUpdate: (patch: Partial<AppConfig>) => void;
   onReset: () => void;
+  onTrimMemory: () => void;
   onBack: () => void;
   onCloseAll: () => void;
   onFocusInput: (focusable: boolean) => void;
@@ -29,17 +51,100 @@ const GLASS_PRESETS: { id: GlassPreset; label: string }[] = [
   { id: "smoked", label: "Smoked" },
 ];
 
+const FONT_PRESETS = [
+  { id: "Segoe UI Variable Text", label: "Segoe Var" },
+  { id: "Inter", label: "Inter" },
+  { id: "SF Pro Display", label: "SF Pro" },
+  { id: "Consolas", label: "Mono" },
+];
+
+interface NumericSliderProps {
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  unit?: string;
+  onChange: (val: number) => void;
+  onFocusInput: (focusable: boolean) => void;
+  sliderWidth?: number;
+}
+
+const NumericSlider: React.FC<NumericSliderProps> = ({
+  value,
+  min,
+  max,
+  step = 1,
+  unit = "",
+  onChange,
+  onFocusInput,
+  sliderWidth = 104,
+}) => {
+  const clampCommit = (raw: string) => {
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return;
+    const clamped = Math.min(max, Math.max(min, parsed));
+    onChange(clamped);
+  };
+
+  return (
+    <div className="setting-control numeric-slider-control">
+      <input
+        type="range"
+        className="glass-slider"
+        style={{ width: sliderWidth }}
+        min={min}
+        max={max}
+        step={step}
+        value={Math.min(max, Math.max(min, value))}
+        onChange={(e) => onChange(Number(e.target.value))}
+      />
+      <div className="num-input-wrap">
+        <input
+          type="number"
+          className="glass-num-input"
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          onFocus={() => onFocusInput(true)}
+          onBlur={(e) => {
+            clampCommit(e.target.value);
+            onFocusInput(false);
+          }}
+          onChange={(e) => {
+            const parsed = Number(e.target.value);
+            if (Number.isFinite(parsed)) onChange(parsed);
+          }}
+        />
+        {unit && <span className="num-unit">{unit}</span>}
+      </div>
+    </div>
+  );
+};
+
 export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
   config,
+  hardware,
+  liveFps,
   onUpdate,
   onReset,
+  onTrimMemory,
   onBack,
   onCloseAll,
   onFocusInput,
 }) => {
-  const [section, setSection] = useState<"glass" | "dock" | "island" | "apps">("glass");
+  const [section, setSection] = useState<"engine" | "glass" | "dock" | "island" | "apps">(
+    "engine"
+  );
   const [appName, setAppName] = useState("");
   const [appTarget, setAppTarget] = useState("");
+
+  const detectedHz = hardware?.detectedRefreshHz ?? 60;
+  const effectiveFps = config.targetFps > 0 ? config.targetFps : detectedHz;
+  const effectiveHitHz =
+    config.hitTestHz > 0
+      ? config.hitTestHz
+      : hardware?.effectiveHitTestHz ?? Math.min(360, detectedHz);
 
   const handleAddApp = () => {
     const name = appName.trim();
@@ -63,7 +168,7 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
 
   return (
     <div className="studio-layout">
-      {/* Row 1: Clean Title + Actions (zero overlap!) */}
+      {/* Row 1: Clean Title + Actions */}
       <div className="studio-top-row">
         <div className="studio-title-group">
           <button className="icon-glass-btn" onClick={onBack} title="Back to Island">
@@ -79,14 +184,15 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
         </button>
       </div>
 
-      {/* Row 2: Dedicated Full-Width Section Switcher */}
-      <div className="studio-nav-bar">
+      {/* Row 2: 5-Tab Section Switcher */}
+      <div className="studio-nav-bar five-tabs">
         {(
           [
+            { id: "engine", label: "Engine" },
             { id: "glass", label: "Glass" },
-            { id: "dock", label: "Taskbar Dock" },
             { id: "island", label: "Island" },
-            { id: "apps", label: "Pinned Apps" },
+            { id: "dock", label: "Dock" },
+            { id: "apps", label: "Apps" },
           ] as const
         ).map((tab) => (
           <button
@@ -101,6 +207,290 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
 
       {/* Scrollable Content */}
       <div className="settings-scroll">
+        {section === "engine" && (
+          <>
+            {/* Hardware Auto-Detected Banner */}
+            <div className="hw-telemetry-strip">
+              <div className="hw-stat-chip">
+                <Gauge size={12} style={{ color: "var(--accent)" }} />
+                <span>
+                  {detectedHz}Hz · <strong>{liveFps || effectiveFps} FPS</strong>
+                </span>
+              </div>
+              <div className="hw-stat-chip">
+                <MemoryStick size={12} style={{ color: "#34d399" }} />
+                <span>
+                  Host <strong>{hardware ? `${hardware.appRamMb} MB` : "..."}</strong>
+                </span>
+              </div>
+              <div className="hw-stat-chip">
+                <Cpu size={12} style={{ color: "#a78bfa" }} />
+                <span>
+                  {hardware ? `${hardware.cpuCores}C · ${hardware.totalRamGb}GB` : "..."}
+                </span>
+              </div>
+              <button className="hw-trim-btn" onClick={onTrimMemory} title="Release unused RAM">
+                Trim RAM
+              </button>
+            </div>
+
+            {/* Refresh Rate / FPS Target */}
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>Target Refresh Rate (Hz)</strong>
+                <span>
+                  {config.targetFps === 0
+                    ? `Auto-matched to ${detectedHz}Hz monitor`
+                    : `Custom target: ${config.targetFps}Hz (0 = Auto)`}
+                </span>
+              </div>
+              <div className="setting-control">
+                <button
+                  className={`settings-nav-btn ${config.targetFps === 0 ? "active" : ""}`}
+                  onClick={() => onUpdate({ targetFps: 0 })}
+                >
+                  Auto
+                </button>
+                <div className="num-input-wrap">
+                  <input
+                    type="number"
+                    className="glass-num-input"
+                    min={0}
+                    max={500}
+                    step={10}
+                    value={config.targetFps === 0 ? detectedHz : config.targetFps}
+                    onFocus={() => onFocusInput(true)}
+                    onBlur={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v)) {
+                        onUpdate({
+                          targetFps: v <= 0 ? 0 : Math.min(500, Math.max(30, Math.round(v))),
+                        });
+                      }
+                      onFocusInput(false);
+                    }}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 0 && v <= 500) {
+                        onUpdate({ targetFps: Math.round(v) });
+                      }
+                    }}
+                  />
+                  <span className="num-unit">Hz</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Adaptive Hit-Test Polling Rate */}
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>Hit-Test Polling Rate</strong>
+                <span>
+                  {config.hitTestHz === 0
+                    ? `Adaptive up to ${effectiveHitHz}Hz near overlay (0% idle CPU)`
+                    : `Custom active rate: ${config.hitTestHz}Hz (0 = Auto)`}
+                </span>
+              </div>
+              <div className="setting-control">
+                <button
+                  className={`settings-nav-btn ${config.hitTestHz === 0 ? "active" : ""}`}
+                  onClick={() => onUpdate({ hitTestHz: 0 })}
+                >
+                  Auto
+                </button>
+                <div className="num-input-wrap">
+                  <input
+                    type="number"
+                    className="glass-num-input"
+                    min={0}
+                    max={500}
+                    step={10}
+                    value={config.hitTestHz === 0 ? effectiveHitHz : config.hitTestHz}
+                    onFocus={() => onFocusInput(true)}
+                    onBlur={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v)) {
+                        onUpdate({
+                          hitTestHz: v <= 0 ? 0 : Math.min(500, Math.max(30, Math.round(v))),
+                        });
+                      }
+                      onFocusInput(false);
+                    }}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v) && v >= 0 && v <= 500) {
+                        onUpdate({ hitTestHz: Math.round(v) });
+                      }
+                    }}
+                  />
+                  <span className="num-unit">Hz</span>
+                </div>
+              </div>
+            </div>
+
+            {/* RAM Optimization Profile */}
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>RAM Optimization Mode</strong>
+                <span>
+                  WebView2 low-memory target, lazy Dock & working-set trim
+                </span>
+              </div>
+              <div className="settings-nav">
+                {(
+                  [
+                    { id: "ultra-low", label: "Ultra-Low" },
+                    { id: "balanced", label: "Balanced" },
+                    { id: "performance", label: "Perf" },
+                  ] as { id: MemoryMode; label: string }[]
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    className={`settings-nav-btn ${config.memoryMode === m.id ? "active" : ""}`}
+                    onClick={() => onUpdate({ memoryMode: m.id })}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Animation Speed & Reduce Motion */}
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>Animation Speed</strong>
+                <span>Higher = snappier 240Hz morphs ({config.animationSpeed.toFixed(2)}x)</span>
+              </div>
+              <NumericSlider
+                value={Number(config.animationSpeed.toFixed(2))}
+                min={0.3}
+                max={2.0}
+                step={0.05}
+                unit="x"
+                onChange={(val) => onUpdate({ animationSpeed: val })}
+                onFocusInput={onFocusInput}
+              />
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>Uncap Frame Limit / Live FPS Badge</strong>
+                <span>Uncap disables VSync on restart · Badge shows live FPS</span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button
+                  className={`settings-nav-btn ${config.uncapFps ? "active" : ""}`}
+                  onClick={() => onUpdate({ uncapFps: !config.uncapFps })}
+                  title="Requires app restart to toggle WebView2 VSync flag"
+                >
+                  {config.uncapFps ? "Uncap ON" : "VSync"}
+                </button>
+                <button
+                  className={`settings-nav-btn ${config.reduceMotion ? "active" : ""}`}
+                  onClick={() => onUpdate({ reduceMotion: !config.reduceMotion })}
+                >
+                  {config.reduceMotion ? "No Anim" : "Smooth"}
+                </button>
+                <button
+                  className={`settings-nav-btn ${config.showFpsOverlay ? "active" : ""}`}
+                  onClick={() => onUpdate({ showFpsOverlay: !config.showFpsOverlay })}
+                >
+                  FPS
+                </button>
+              </div>
+            </div>
+
+            {/* Typography & Anti-Pixelation */}
+            <div className="setting-section-divider">
+              <Type size={12} style={{ color: "var(--accent)" }} />
+              <span>Typography & Anti-Pixelation</span>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>Font Rendering</strong>
+                <span>Crisp adds subpixel contrast for transparent glass</span>
+              </div>
+              <div className="settings-nav">
+                {(
+                  [
+                    { id: "crisp", label: "Crisp" },
+                    { id: "smooth", label: "Smooth" },
+                    { id: "native", label: "Native" },
+                  ] as { id: FontSharpness; label: string }[]
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    className={`settings-nav-btn ${config.fontSharpness === mode.id ? "active" : ""}`}
+                    onClick={() => onUpdate({ fontSharpness: mode.id })}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>Font Family</strong>
+                <span>Pick a preset or type any installed Windows font</span>
+              </div>
+              <div className="font-picker-col">
+                <div className="settings-nav">
+                  {FONT_PRESETS.map((f) => (
+                    <button
+                      key={f.id}
+                      className={`settings-nav-btn ${config.fontFamily === f.id ? "active" : ""}`}
+                      onClick={() => onUpdate({ fontFamily: f.id })}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  className="glass-input compact"
+                  placeholder="Custom font name..."
+                  value={config.fontFamily}
+                  onFocus={() => onFocusInput(true)}
+                  onBlur={() => onFocusInput(false)}
+                  onChange={(e) => onUpdate({ fontFamily: e.target.value })}
+                />
+              </div>
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>Font Size Scale</strong>
+                <span>Crisp integer scaling ({Math.round(config.fontScale * 100)}%)</span>
+              </div>
+              <NumericSlider
+                value={Math.round(config.fontScale * 100)}
+                min={85}
+                max={135}
+                step={1}
+                unit="%"
+                onChange={(val) => onUpdate({ fontScale: val / 100 })}
+                onFocusInput={onFocusInput}
+              />
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>Font Weight</strong>
+                <span>Boost stroke weight to eliminate thin pixel jaggedness</span>
+              </div>
+              <NumericSlider
+                value={config.fontWeight}
+                min={400}
+                max={700}
+                step={50}
+                onChange={(val) => onUpdate({ fontWeight: val })}
+                onFocusInput={onFocusInput}
+              />
+            </div>
+          </>
+        )}
+
         {section === "glass" && (
           <>
             <div className="preset-grid">
@@ -120,18 +510,14 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
                 <strong>Glass Tint Opacity</strong>
                 <span>Translucency balance ({Math.round(config.glassOpacity * 100)}%)</span>
               </div>
-              <div className="setting-control" style={{ width: 150 }}>
-                <input
-                  type="range"
-                  className="glass-slider"
-                  min={20}
-                  max={85}
-                  value={Math.round(config.glassOpacity * 100)}
-                  onChange={(e) =>
-                    onUpdate({ glassOpacity: Number(e.target.value) / 100 })
-                  }
-                />
-              </div>
+              <NumericSlider
+                value={Math.round(config.glassOpacity * 100)}
+                min={20}
+                max={88}
+                unit="%"
+                onChange={(val) => onUpdate({ glassOpacity: val / 100 })}
+                onFocusInput={onFocusInput}
+              />
             </div>
 
             <div className="setting-row">
@@ -139,18 +525,14 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
                 <strong>Specular Rim & Sheen</strong>
                 <span>Glass border highlight ({Math.round(config.specularIntensity * 100)}%)</span>
               </div>
-              <div className="setting-control" style={{ width: 150 }}>
-                <input
-                  type="range"
-                  className="glass-slider"
-                  min={0}
-                  max={100}
-                  value={Math.round(config.specularIntensity * 100)}
-                  onChange={(e) =>
-                    onUpdate({ specularIntensity: Number(e.target.value) / 100 })
-                  }
-                />
-              </div>
+              <NumericSlider
+                value={Math.round(config.specularIntensity * 100)}
+                min={0}
+                max={100}
+                unit="%"
+                onChange={(val) => onUpdate({ specularIntensity: val / 100 })}
+                onFocusInput={onFocusInput}
+              />
             </div>
 
             <div className="setting-row">
@@ -188,7 +570,7 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
             <div className="setting-row">
               <div className="setting-label">
                 <strong>Enable macOS Liquid Glass Taskbar</strong>
-                <span>Floating bottom taskbar with Start, Search & System Tray</span>
+                <span>Lazy-loaded (uses 0 MB RAM when turned off)</span>
               </div>
               <button
                 className={`toggle-switch ${config.enableDock ? "on" : ""}`}
@@ -224,7 +606,7 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
 
             <div className="setting-row">
               <div className="setting-label">
-                <strong>System Tray & Mini-Media on Dock</strong>
+                <strong>System Tray on Dock</strong>
                 <span>Hidden icons (^), VIE/ENG, Network, Volume, Battery & Clock</span>
               </div>
               <button
@@ -240,16 +622,14 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
                 <strong>Dock Icon Size</strong>
                 <span>Adjust app tile size ({config.dockIconSize}px)</span>
               </div>
-              <div className="setting-control" style={{ width: 150 }}>
-                <input
-                  type="range"
-                  className="glass-slider"
-                  min={36}
-                  max={56}
-                  value={config.dockIconSize}
-                  onChange={(e) => onUpdate({ dockIconSize: Number(e.target.value) })}
-                />
-              </div>
+              <NumericSlider
+                value={config.dockIconSize}
+                min={32}
+                max={64}
+                unit="px"
+                onChange={(val) => onUpdate({ dockIconSize: val })}
+                onFocusInput={onFocusInput}
+              />
             </div>
 
             <div className="setting-row">
@@ -257,18 +637,15 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
                 <strong>Hover Magnification</strong>
                 <span>Smooth wave zoom ({config.dockMagnification.toFixed(2)}x)</span>
               </div>
-              <div className="setting-control" style={{ width: 150 }}>
-                <input
-                  type="range"
-                  className="glass-slider"
-                  min={100}
-                  max={155}
-                  value={Math.round(config.dockMagnification * 100)}
-                  onChange={(e) =>
-                    onUpdate({ dockMagnification: Number(e.target.value) / 100 })
-                  }
-                />
-              </div>
+              <NumericSlider
+                value={Number(config.dockMagnification.toFixed(2))}
+                min={1.0}
+                max={1.55}
+                step={0.02}
+                unit="x"
+                onChange={(val) => onUpdate({ dockMagnification: val })}
+                onFocusInput={onFocusInput}
+              />
             </div>
 
             <div className="setting-row">
@@ -276,18 +653,14 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
                 <strong>Bottom Margin Offset</strong>
                 <span>Distance from bottom edge ({config.dockBottomOffset}px)</span>
               </div>
-              <div className="setting-control" style={{ width: 150 }}>
-                <input
-                  type="range"
-                  className="glass-slider"
-                  min={4}
-                  max={64}
-                  value={config.dockBottomOffset}
-                  onChange={(e) =>
-                    onUpdate({ dockBottomOffset: Number(e.target.value) })
-                  }
-                />
-              </div>
+              <NumericSlider
+                value={config.dockBottomOffset}
+                min={4}
+                max={64}
+                unit="px"
+                onChange={(val) => onUpdate({ dockBottomOffset: val })}
+                onFocusInput={onFocusInput}
+              />
             </div>
           </>
         )}
@@ -331,58 +704,108 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
 
             <div className="setting-row">
               <div className="setting-label">
-                <strong>Auto-Collapse Delay</strong>
-                <span>
-                  {config.autoCollapseMs === 0
-                    ? "Manual collapse only"
-                    : `${(config.autoCollapseMs / 1000).toFixed(1)}s after mouse leaves`}
-                </span>
+                <strong>Hover Open Delay</strong>
+                <span>Wait time before expanding ({config.hoverOpenDelayMs}ms)</span>
               </div>
-              <div className="setting-control" style={{ width: 150 }}>
-                <input
-                  type="range"
-                  className="glass-slider"
-                  min={0}
-                  max={6000}
-                  step={200}
-                  value={config.autoCollapseMs}
-                  onChange={(e) => onUpdate({ autoCollapseMs: Number(e.target.value) })}
-                />
-              </div>
+              <NumericSlider
+                value={config.hoverOpenDelayMs}
+                min={0}
+                max={800}
+                step={20}
+                unit="ms"
+                onChange={(val) => onUpdate({ hoverOpenDelayMs: val })}
+                onFocusInput={onFocusInput}
+              />
             </div>
 
             <div className="setting-row">
               <div className="setting-label">
-                <strong>Top Edge Offset</strong>
-                <span>Distance from top bezel ({config.topOffset}px)</span>
+                <strong>Auto-Collapse Delay</strong>
+                <span>
+                  {config.autoCollapseMs === 0
+                    ? "Manual collapse only"
+                    : `${config.autoCollapseMs}ms after mouse leaves`}
+                </span>
               </div>
-              <div className="setting-control" style={{ width: 150 }}>
-                <input
-                  type="range"
-                  className="glass-slider"
-                  min={0}
-                  max={60}
-                  value={config.topOffset}
-                  onChange={(e) => onUpdate({ topOffset: Number(e.target.value) })}
-                />
+              <NumericSlider
+                value={config.autoCollapseMs}
+                min={0}
+                max={6000}
+                step={50}
+                unit="ms"
+                onChange={(val) => onUpdate({ autoCollapseMs: val })}
+                onFocusInput={onFocusInput}
+              />
+            </div>
+
+            <div className="setting-row">
+              <div className="setting-label">
+                <strong>Top / Horizontal Offset</strong>
+                <span>Position fine-tuning in pixels</span>
+              </div>
+              <div className="setting-control">
+                <div className="num-input-wrap">
+                  <span className="num-unit">Y</span>
+                  <input
+                    type="number"
+                    className="glass-num-input"
+                    min={0}
+                    max={80}
+                    value={config.topOffset}
+                    onFocus={() => onFocusInput(true)}
+                    onBlur={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v)) {
+                        onUpdate({ topOffset: Math.min(80, Math.max(0, Math.round(v))) });
+                      }
+                      onFocusInput(false);
+                    }}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v)) onUpdate({ topOffset: Math.round(v) });
+                    }}
+                  />
+                </div>
+                <div className="num-input-wrap">
+                  <span className="num-unit">X</span>
+                  <input
+                    type="number"
+                    className="glass-num-input"
+                    min={-300}
+                    max={300}
+                    value={config.horizontalOffset}
+                    onFocus={() => onFocusInput(true)}
+                    onBlur={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v)) {
+                        onUpdate({
+                          horizontalOffset: Math.min(300, Math.max(-300, Math.round(v))),
+                        });
+                      }
+                      onFocusInput(false);
+                    }}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      if (Number.isFinite(v)) onUpdate({ horizontalOffset: Math.round(v) });
+                    }}
+                  />
+                </div>
               </div>
             </div>
 
             <div className="setting-row">
               <div className="setting-label">
                 <strong>Island Scale</strong>
-                <span>Resize capsule ({Math.round(config.scale * 100)}%)</span>
+                <span>Native DPI-crisp zoom ({Math.round(config.scale * 100)}%)</span>
               </div>
-              <div className="setting-control" style={{ width: 150 }}>
-                <input
-                  type="range"
-                  className="glass-slider"
-                  min={85}
-                  max={115}
-                  value={Math.round(config.scale * 100)}
-                  onChange={(e) => onUpdate({ scale: Number(e.target.value) / 100 })}
-                />
-              </div>
+              <NumericSlider
+                value={Math.round(config.scale * 100)}
+                min={85}
+                max={125}
+                unit="%"
+                onChange={(val) => onUpdate({ scale: val / 100 })}
+                onFocusInput={onFocusInput}
+              />
             </div>
 
             <div className="setting-row">
@@ -407,7 +830,7 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
             <div className="setting-row">
               <div className="setting-label">
                 <strong>CPU & RAM Telemetry</strong>
-                <span>Show live load inside collapsed pill</span>
+                <span>Zero-alloc Win32 stats inside collapsed pill</span>
               </div>
               <button
                 className={`toggle-switch ${config.showSysStats ? "on" : ""}`}

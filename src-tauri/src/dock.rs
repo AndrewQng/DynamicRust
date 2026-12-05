@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +21,8 @@ pub struct DockWindowItem {
 pub struct DockState {
     pub windows: Arc<Mutex<Vec<DockWindowItem>>>,
     pub refresh_tx: Sender<()>,
+    pub active_flag: Arc<AtomicBool>,
+    pub reset_sent_icons: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
@@ -55,11 +58,12 @@ mod win_dock {
     };
 
     fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Option<String> {
-        let mut png_bytes = Vec::new();
+        let mut png_bytes = Vec::with_capacity((width * height) as usize);
         {
             let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Best);
             let mut writer = encoder.write_header().ok()?;
             writer.write_image_data(rgba).ok()?;
         }
@@ -298,9 +302,16 @@ mod win_dock {
             }
         }
 
-        let extracted = extract_icon_once(exe_path, 128);
+        // 64px is razor-sharp for 36-56px dock icons while using 4x less RAM than 128px
+        let extracted = extract_icon_once(exe_path, 64);
 
         if let Ok(mut guard) = cache.lock() {
+            // Bounded cache (max 40 entries) prevents unbounded RAM growth over long sessions
+            if guard.len() >= 40 {
+                if let Some(evict_key) = guard.keys().next().cloned() {
+                    guard.remove(&evict_key);
+                }
+            }
             guard.insert(key, extracted.clone());
         }
         extracted
@@ -711,43 +722,88 @@ pub fn trigger_shell_action(action: &str) -> Result<(), String> {
     }
 }
 
-pub fn start_dock_monitor(app: AppHandle) -> DockState {
+pub fn start_dock_monitor(app: AppHandle, initially_active: bool) -> DockState {
     let windows: Arc<Mutex<Vec<DockWindowItem>>> = Arc::new(Mutex::new(Vec::new()));
     let icon_cache: Arc<Mutex<HashMap<String, Option<String>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let (refresh_tx, refresh_rx) = std::sync::mpsc::channel::<()>();
+    let active_flag = Arc::new(AtomicBool::new(initially_active));
+    let reset_sent_icons = Arc::new(AtomicBool::new(true));
 
     let win_ref = windows.clone();
     let cache_ref = icon_cache.clone();
+    let active_ref = active_flag.clone();
+    let reset_ref = reset_sent_icons.clone();
 
     #[cfg(windows)]
     std::thread::spawn(move || {
         win_dock::init_com_for_dock_thread();
         let mut last: Vec<DockWindowItem> = Vec::new();
         let mut stable_order: Vec<isize> = Vec::new();
+        let mut sent_icon_keys: HashSet<String> = HashSet::new();
 
         loop {
+            if !active_ref.load(Ordering::Relaxed) {
+                // Dock disabled: free cached windows & icon PNGs completely!
+                if !last.is_empty() || !sent_icon_keys.is_empty() {
+                    last.clear();
+                    last.shrink_to_fit();
+                    stable_order.clear();
+                    stable_order.shrink_to_fit();
+                    sent_icon_keys.clear();
+                    sent_icon_keys.shrink_to_fit();
+                    if let Ok(mut guard) = win_ref.lock() {
+                        guard.clear();
+                        guard.shrink_to_fit();
+                    }
+                    if let Ok(mut guard) = cache_ref.lock() {
+                        guard.clear();
+                        guard.shrink_to_fit();
+                    }
+                }
+                let _ = refresh_rx.recv_timeout(Duration::from_secs(5));
+                while refresh_rx.try_recv().is_ok() {}
+                continue;
+            }
+
+            if reset_ref.swap(false, Ordering::Relaxed) {
+                sent_icon_keys.clear();
+            }
+
             let current = win_dock::enumerate_windows_stable(&cache_ref, &mut stable_order);
             if current != last {
                 last = current.clone();
                 if let Ok(mut guard) = win_ref.lock() {
                     *guard = current.clone();
                 }
-                let _ = app.emit("dock-windows-updated", current);
+
+                // Delta icon IPC: send base64 icon ONLY once per exe_path; frontend caches it in a Map
+                let mut emit_items = current;
+                for item in &mut emit_items {
+                    if !item.exe_path.is_empty() && item.icon.is_some() {
+                        let key = item.exe_path.to_lowercase();
+                        if !sent_icon_keys.insert(key) {
+                            item.icon = None;
+                        }
+                    }
+                }
+                let _ = app.emit("dock-windows-updated", emit_items);
             }
-            // Wait up to 450ms OR wake immediately when user clicks a dock icon!
-            let _ = refresh_rx.recv_timeout(Duration::from_millis(450));
+            // Wait up to 550ms OR wake immediately when user clicks a dock icon!
+            let _ = refresh_rx.recv_timeout(Duration::from_millis(550));
             while refresh_rx.try_recv().is_ok() {}
         }
     });
 
     #[cfg(not(windows))]
     {
-        let _ = (app, refresh_rx);
+        let _ = (app, refresh_rx, win_ref, cache_ref, active_ref, reset_ref);
     }
 
     DockState {
         windows,
         refresh_tx,
+        active_flag,
+        reset_sent_icons,
     }
 }

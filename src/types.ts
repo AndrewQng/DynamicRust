@@ -1,6 +1,8 @@
 export type GlassPreset = "liquid" | "frosted" | "smoked" | "crystal";
 export type DockPosition = "top-center" | "top-left" | "top-right";
 export type IslandTabId = "media" | "timer" | "apps" | "clipboard";
+export type MemoryMode = "ultra-low" | "balanced" | "performance";
+export type FontSharpness = "crisp" | "smooth" | "native";
 
 export interface QuickApp {
   id: string;
@@ -8,6 +10,17 @@ export interface QuickApp {
   target: string;
   icon: string;
   color: string;
+}
+
+export interface HardwareProfile {
+  detectedRefreshHz: number;
+  effectiveFpsTarget: number;
+  effectiveHitTestHz: number;
+  cpuCores: number;
+  totalRamGb: number;
+  appRamMb: number;
+  recommendedMemoryMode: MemoryMode;
+  webviewArgsActive: string;
 }
 
 export interface AppConfig {
@@ -37,6 +50,18 @@ export interface AppConfig {
   dockShowRunningApps: boolean;
   dockShowDynamicPill: boolean;
   autoHideWinTaskbar: boolean;
+  // Performance, Refresh Rate, Memory & Typography
+  targetFps: number;
+  hitTestHz: number;
+  uncapFps: boolean;
+  animationSpeed: number;
+  reduceMotion: boolean;
+  memoryMode: MemoryMode;
+  fontFamily: string;
+  fontScale: number;
+  fontWeight: number;
+  fontSharpness: FontSharpness;
+  showFpsOverlay: boolean;
   enabledTabs: IslandTabId[];
   quickApps: QuickApp[];
 }
@@ -51,6 +76,7 @@ export interface MediaInfo {
   positionSecs: number;
   durationSecs: number;
   thumbnail: string | null;
+  thumbnailId: number;
   sessionIndex: number;
   sessionCount: number;
 }
@@ -118,8 +144,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   horizontalOffset: 0,
   scale: 1.0,
   hoverToOpen: true,
-  hoverOpenDelayMs: 220,
-  autoCollapseMs: 1100,
+  hoverOpenDelayMs: 140,
+  autoCollapseMs: 220,
   clock24h: true,
   showClock: true,
   showBattery: true,
@@ -130,11 +156,39 @@ export const DEFAULT_CONFIG: AppConfig = {
   enableIsland: true,
   enableDock: false,
   dockBottomOffset: 10,
-  dockIconSize: 44,
-  dockMagnification: 1.34,
+  dockIconSize: 46,
+  dockMagnification: 1.36,
   dockShowRunningApps: true,
   dockShowDynamicPill: true,
   autoHideWinTaskbar: false,
+  targetFps: 0,
+  hitTestHz: 0,
+  uncapFps: false,
+  animationSpeed: 1.0,
+  reduceMotion: false,
+  memoryMode: "ultra-low",
+  fontFamily: "Segoe UI Variable Text",
+  fontScale: 1.0,
+  fontWeight: 500,
+  fontSharpness: "crisp",
+  showFpsOverlay: false,
   enabledTabs: ["media", "timer", "apps", "clipboard"],
   quickApps: [],
 };
+
+export function applyVisualThemeVars(config: AppConfig) {
+  const root = document.documentElement;
+  root.style.setProperty("--accent", config.accentColor);
+  root.style.setProperty("--glass-alpha", String(config.glassOpacity));
+  root.style.setProperty("--specular", String(config.specularIntensity));
+  root.style.setProperty("--font-scale", String(config.fontScale || 1));
+  root.style.setProperty("--font-weight-base", String(config.fontWeight || 500));
+  root.style.setProperty("--anim-scale", String(Math.max(0.3, config.animationSpeed || 1)));
+  const family = (config.fontFamily || "Segoe UI Variable Text").trim();
+  root.style.setProperty(
+    "--font-ui",
+    `"${family}", "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif`
+  );
+  root.dataset.fontSharpness = config.fontSharpness || "crisp";
+  root.dataset.reduceMotion = config.reduceMotion ? "true" : "false";
+}

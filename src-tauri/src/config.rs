@@ -23,9 +23,9 @@ pub struct AppConfig {
     pub dock_position: String,      // "top-center" | "top-left" | "top-right"
     pub top_offset: i32,            // 0..60
     pub horizontal_offset: i32,     // -300..300
-    pub scale: f32,                 // 0.85..1.15
+    pub scale: f32,                 // 0.85..1.25
     pub hover_to_open: bool,        // auto-expand on hover
-    pub hover_open_delay_ms: u32,   // 100..600
+    pub hover_open_delay_ms: u32,   // 0..1000
     pub auto_collapse_ms: u32,      // 0..12000
     pub clock_24h: bool,
     pub show_clock: bool,
@@ -36,12 +36,24 @@ pub struct AppConfig {
     pub ambient_glow: bool,
     pub enable_island: bool,
     pub enable_dock: bool,
-    pub dock_bottom_offset: i32,    // 4..56
-    pub dock_icon_size: u32,        // 36..56
+    pub dock_bottom_offset: i32,    // 4..64
+    pub dock_icon_size: u32,        // 32..64
     pub dock_magnification: f32,    // 1.0..1.55
     pub dock_show_running_apps: bool,
     pub dock_show_dynamic_pill: bool,
     pub auto_hide_win_taskbar: bool,
+    // Performance, Refresh Rate (60Hz-360Hz+), Memory & Crisp Typography
+    pub target_fps: u32,            // 0 = Auto (monitor native Hz), or 30..500
+    pub hit_test_hz: u32,           // 0 = Auto (monitor native Hz up to 360), or 30..500
+    pub uncap_fps: bool,            // true = pass --disable-frame-rate-limit on launch
+    pub animation_speed: f32,       // 0.3..2.0 (1.0 = normal, >1 = snappier)
+    pub reduce_motion: bool,        // disable spring animations
+    pub memory_mode: String,        // "ultra-low" | "balanced" | "performance"
+    pub font_family: String,        // "Segoe UI Variable Text" | "Inter" | custom
+    pub font_scale: f32,            // 0.85..1.35
+    pub font_weight: u16,           // 400..700
+    pub font_sharpness: String,     // "crisp" | "smooth" | "native"
+    pub show_fps_overlay: bool,     // live FPS readout in Studio / idle
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -58,8 +70,8 @@ impl Default for AppConfig {
             horizontal_offset: 0,
             scale: 1.0,
             hover_to_open: true,
-            hover_open_delay_ms: 220,
-            auto_collapse_ms: 1100,
+            hover_open_delay_ms: 140,
+            auto_collapse_ms: 220,
             clock_24h: true,
             show_clock: true,
             show_battery: true,
@@ -75,6 +87,17 @@ impl Default for AppConfig {
             dock_show_running_apps: true,
             dock_show_dynamic_pill: true,
             auto_hide_win_taskbar: false,
+            target_fps: 0,
+            hit_test_hz: 0,
+            uncap_fps: false,
+            animation_speed: 1.0,
+            reduce_motion: false,
+            memory_mode: "ultra-low".to_string(),
+            font_family: "Segoe UI Variable Text".to_string(),
+            font_scale: 1.0,
+            font_weight: 500,
+            font_sharpness: "crisp".to_string(),
+            show_fps_overlay: false,
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),

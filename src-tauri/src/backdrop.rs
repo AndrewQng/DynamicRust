@@ -127,8 +127,8 @@ pub fn position_island_window(window: &WebviewWindow, cfg: &AppConfig) {
     let screen = monitor.size();
     let scale = monitor.scale_factor();
     let win_size = window.outer_size().unwrap_or(PhysicalSize {
-        width: (540.0 * scale) as u32,
-        height: (540.0 * scale) as u32,
+        width: (640.0 * scale) as u32,
+        height: (520.0 * scale) as u32,
     });
 
     let top_px = (cfg.top_offset as f64 * scale).round() as i32;
