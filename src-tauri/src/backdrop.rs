@@ -181,9 +181,45 @@ pub struct CompositionBackdrop {
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
     backdrop_visual: SpriteVisual,
+    clear_brush: windows::UI::Composition::CompositionEffectBrush,
+    frosted_brush: windows::UI::Composition::CompositionEffectBrush,
+    using_frosted: bool,
     clip_geom: CompositionRoundedRectangleGeometry,
     content_visual: SpriteVisual,
     last_rect: (f32, f32, f32, f32, f32, f32),
+}
+
+fn build_blur_brush(
+    compositor: &Compositor,
+    host_backdrop: &windows::UI::Composition::CompositionBackdropBrush,
+    blur_sigma: f32,
+    saturation: f32,
+) -> Result<windows::UI::Composition::CompositionEffectBrush, String> {
+    let src_param = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))
+        .map_err(|e| e.to_string())?;
+    let blur: IGraphicsEffectSource = GaussianBlurEffect {
+        name: Mutex::new(HSTRING::from("Blur")),
+        blur_amount: blur_sigma,
+        source: src_param.cast().map_err(|e| e.to_string())?,
+    }
+    .into();
+    let sat: IGraphicsEffect = SaturationEffect {
+        name: Mutex::new(HSTRING::from("Sat")),
+        saturation,
+        source: blur,
+    }
+    .into();
+
+    let effect_factory = compositor
+        .CreateEffectFactory(&sat)
+        .map_err(|e| format!("CreateEffectFactory failed: {e}"))?;
+    let effect_brush = effect_factory
+        .CreateBrush()
+        .map_err(|e| format!("CreateBrush failed: {e}"))?;
+    effect_brush
+        .SetSourceParameter(&HSTRING::from("backdrop"), host_backdrop)
+        .map_err(|e| e.to_string())?;
+    Ok(effect_brush)
 }
 
 impl CompositionBackdrop {
@@ -222,40 +258,20 @@ impl CompositionBackdrop {
             .map_err(|e| e.to_string())?;
             target.SetRoot(&root).map_err(|e| e.to_string())?;
 
-            // Layer 0 (Bottom): Real-time HostBackdrop -> GaussianBlur (22px) -> Saturation (1.42x)
-            let src_param = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))
-                .map_err(|e| e.to_string())?;
-            let blur: IGraphicsEffectSource = GaussianBlurEffect {
-                name: Mutex::new(HSTRING::from("Blur")),
-                blur_amount: 22.0,
-                source: src_param.cast().map_err(|e| e.to_string())?,
-            }
-            .into();
-            let sat: IGraphicsEffect = SaturationEffect {
-                name: Mutex::new(HSTRING::from("Sat")),
-                saturation: 1.42,
-                source: blur,
-            }
-            .into();
-
-            let effect_factory = compositor
-                .CreateEffectFactory(&sat)
-                .map_err(|e| format!("CreateEffectFactory failed: {e}"))?;
-            let effect_brush = effect_factory
-                .CreateBrush()
-                .map_err(|e| format!("CreateBrush failed: {e}"))?;
+            // Layer 0 (Bottom): Real-time HostBackdrop with 2 optical blur profiles:
+            // - clear_brush (8.5px blur + 1.55x saturation): crystal-clear see-through Liquid Glass!
+            // - frosted_brush (20px blur + 1.35x saturation): creamy Frosted / Smoked glass!
             let host_backdrop = compositor
                 .CreateHostBackdropBrush()
                 .map_err(|e| format!("CreateHostBackdropBrush failed: {e}"))?;
-            effect_brush
-                .SetSourceParameter(&HSTRING::from("backdrop"), &host_backdrop)
-                .map_err(|e| e.to_string())?;
+            let clear_brush = build_blur_brush(&compositor, &host_backdrop, 5.5, 1.55)?;
+            let frosted_brush = build_blur_brush(&compositor, &host_backdrop, 18.0, 1.35)?;
 
             let backdrop_visual = compositor
                 .CreateSpriteVisual()
                 .map_err(|e| e.to_string())?;
             backdrop_visual
-                .SetBrush(&effect_brush)
+                .SetBrush(&clear_brush)
                 .map_err(|e| e.to_string())?;
 
             let clip_geom = compositor
@@ -305,10 +321,25 @@ impl CompositionBackdrop {
                 _target: target,
                 _root: root,
                 backdrop_visual,
+                clear_brush,
+                frosted_brush,
+                using_frosted: false,
                 clip_geom,
                 content_visual,
                 last_rect: (-1.0, -1.0, -1.0, -1.0, -1.0, -1.0),
             })
+        }
+    }
+
+    pub fn set_frosted_mode(&mut self, frosted: bool) {
+        if self.using_frosted != frosted {
+            self.using_frosted = frosted;
+            let brush = if frosted {
+                &self.frosted_brush
+            } else {
+                &self.clear_brush
+            };
+            let _ = self.backdrop_visual.SetBrush(brush);
         }
     }
 

@@ -345,9 +345,20 @@ impl NativeRenderer {
         }
     }
 
-    pub fn sync_backdrop(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, opacity: f32) {
+    pub fn sync_backdrop(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        preset: &str,
+        opacity: f32,
+    ) {
         let scale = (self.dpi / 96.0).max(1.0);
         if let Some(ref mut b) = self.backdrop {
+            let frosted = preset == "frosted" || preset == "smoked";
+            b.set_frosted_mode(frosted);
             b.update_capsule(x, y, w, h, r, scale, opacity);
         }
     }
@@ -572,38 +583,38 @@ impl NativeRenderer {
         let has_live_blur = self.backdrop.is_some();
         let alpha = glass_alpha.clamp(0.20, 0.92);
         let spec = specular.clamp(0.0, 1.0);
-        // Ensure crisp light/dark separation when reading Settings Studio over any wallpaper/text
-        let studio_floor = if is_studio { 0.16 } else { 0.0 };
+        // Subtle extra contrast floor only in Studio so clear glass stays truly see-through!
+        let studio_floor = if is_studio { 0.05 } else { 0.0 };
 
         let (c_top, c_mid, c_bot) = match preset {
             "frosted" => (
-                Rgba::u8(46, 58, 78, (alpha * 0.72 + 0.16 + studio_floor).min(0.92)),
-                Rgba::u8(26, 34, 48, (alpha * 0.78 + 0.18 + studio_floor).min(0.94)),
-                Rgba::u8(18, 24, 36, (alpha * 0.82 + 0.20 + studio_floor).min(0.95)),
+                Rgba::u8(48, 60, 80, (alpha * 0.62 + 0.14 + studio_floor).min(0.88)),
+                Rgba::u8(28, 36, 52, (alpha * 0.68 + 0.16 + studio_floor).min(0.90)),
+                Rgba::u8(20, 26, 38, (alpha * 0.72 + 0.18 + studio_floor).min(0.92)),
             ),
             "smoked" => (
-                Rgba::u8(18, 20, 28, (alpha * 0.78 + 0.28 + studio_floor * 0.5).min(0.96)),
-                Rgba::u8(10, 12, 18, (alpha * 0.84 + 0.30 + studio_floor * 0.5).min(0.97)),
-                Rgba::u8(6, 8, 12, (alpha * 0.88 + 0.32 + studio_floor * 0.5).min(0.98)),
+                Rgba::u8(16, 18, 26, (alpha * 0.76 + 0.28).min(0.95)),
+                Rgba::u8(9, 11, 17, (alpha * 0.82 + 0.30).min(0.96)),
+                Rgba::u8(5, 7, 11, (alpha * 0.86 + 0.32).min(0.97)),
             ),
             "crystal" => (
-                Rgba::u8(42, 64, 96, (alpha * 0.50 + 0.08 + studio_floor).min(0.84)),
-                Rgba::u8(18, 28, 46, (alpha * 0.62 + 0.10 + studio_floor).min(0.88)),
-                Rgba::u8(14, 24, 40, (alpha * 0.58 + 0.12 + studio_floor).min(0.88)),
+                Rgba::u8(190, 224, 255, (alpha * 0.22 + studio_floor * 0.6).clamp(0.05, 0.34)),
+                Rgba::u8(24, 38, 60, (alpha * 0.30 + studio_floor).clamp(0.08, 0.48)),
+                Rgba::u8(160, 220, 255, (alpha * 0.24 + studio_floor * 0.6).clamp(0.06, 0.36)),
             ),
             _ => {
-                // "liquid": Authentic translucent refractive glass over DWM 22px Gaussian blur!
-                // Balanced dark-cool core keeps white typography effortless to read while blurred
-                // background colors & luminous light glow smoothly through the curved glass lens.
-                let base_a = if has_live_blur {
-                    (alpha * 0.74 + studio_floor).clamp(0.18, 0.84)
+                // "liquid": Truly see-through crystal Liquid Glass over 8.5px saturated DWM blur!
+                // You clearly see blurred wallpaper colors & environment passing through the lens.
+                let t = ((alpha - 0.20) / 0.68).clamp(0.0, 1.0);
+                let mid_a = if has_live_blur {
+                    (0.10 + t * 0.44 + studio_floor).clamp(0.10, 0.62)
                 } else {
-                    (alpha * 0.88 + 0.14 + studio_floor).clamp(0.32, 0.90)
+                    (0.32 + t * 0.48 + studio_floor).clamp(0.32, 0.86)
                 };
                 (
-                    Rgba::u8(34, 48, 72, (base_a * 0.78).clamp(0.16, 0.78)),
-                    Rgba::u8(14, 20, 34, (base_a * 0.96).clamp(0.24, 0.84)),
-                    Rgba::u8(28, 46, 72, (base_a * 0.82).clamp(0.18, 0.78)),
+                    Rgba::u8(185, 224, 255, (mid_a * 0.46).clamp(0.06, 0.32)),
+                    Rgba::u8(14, 22, 36, mid_a),
+                    Rgba::u8(145, 212, 255, (mid_a * 0.50).clamp(0.07, 0.34)),
                 )
             }
         };
@@ -660,10 +671,16 @@ impl NativeRenderer {
                 }
             }
 
-            // 3. Blurred full-bleed music video / album artwork backdrop inside the glass capsule!
+            // 3. Subtle translucent music video / album artwork sheen inside the glass capsule
+            // (keeps live blurred desktop visible right through the Liquid Glass!)
             if let Some(art) = ambient_art {
                 if ambient_opacity > 0.01 {
                     if let Some(ref bg) = art.backdrop {
+                        let bg_op = if is_liquid || preset == "crystal" {
+                            (ambient_opacity * 0.45).clamp(0.0, 0.34)
+                        } else {
+                            ambient_opacity.clamp(0.0, 0.65)
+                        };
                         self.draw_rounded_bitmap_raw(
                             bg,
                             x,
@@ -672,17 +689,19 @@ impl NativeRenderer {
                             h,
                             rad,
                             None,
-                            ambient_opacity.clamp(0.0, 0.85),
+                            bg_op,
                         );
-                        // Subtle dark vignette scrim so white typography always pops with crisp contrast
+                        // Gentle contrast scrim so white typography pops without blocking see-through glass
+                        let scrim_top = if is_liquid || preset == "crystal" { 0.08 } else { 0.22 };
+                        let scrim_bot = if is_liquid || preset == "crystal" { 0.22 } else { 0.44 };
                         let scrim_stops = [
                             D2D1_GRADIENT_STOP {
                                 position: 0.0,
-                                color: Rgba::u8(8, 12, 22, 0.28).to_d2d(),
+                                color: Rgba::u8(8, 12, 22, scrim_top).to_d2d(),
                             },
                             D2D1_GRADIENT_STOP {
                                 position: 1.0,
-                                color: Rgba::u8(6, 10, 18, 0.56).to_d2d(),
+                                color: Rgba::u8(6, 10, 18, scrim_bot).to_d2d(),
                             },
                         ];
                         if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
@@ -1256,7 +1275,7 @@ impl NativeRenderer {
             let sx = x.round();
             let sy = y.round();
             if crisp_shadow {
-                self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.38 * color.a));
+                self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.54 * color.a));
                 let shadow_rect = D2D_RECT_F {
                     left: sx,
                     top: sy + 0.85,

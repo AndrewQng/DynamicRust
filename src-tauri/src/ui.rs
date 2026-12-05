@@ -1011,7 +1011,7 @@ impl UiState {
             };
 
         // Sync real-time DWM GPU Gaussian-blurred backdrop strictly to our morphing capsule!
-        r.sync_backdrop(cx, cy, cw, ch, cr, 1.0);
+        r.sync_backdrop(cx, cy, cw, ch, cr, &self.config.glass_preset, 1.0);
 
         r.draw_liquid_capsule(
             cx,
@@ -1513,7 +1513,7 @@ impl UiState {
         } else {
             tr.source_fallback.to_string()
         };
-        let badge_w = (r.measure_text_width(&source_txt, family, 10.5 * fscale, 700) + 16.0).min(150.0);
+        let badge_w = (r.measure_text_width(&source_txt, family, 10.5 * fscale, 700) + 22.0).min(160.0);
         r.fill_rounded_rect(
             meta_x,
             art_y + 1.0,
