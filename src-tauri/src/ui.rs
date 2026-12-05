@@ -242,20 +242,29 @@ impl UiState {
 
     pub fn target_size(&self) -> (f32, f32, f32) {
         let scale = self.config.scale.clamp(0.85, 1.25);
-        let (w, h, r) = if self.show_studio() {
+        if self.show_studio() {
+            // Keep Studio at crisp 1.0x so controls never shrink or clip
             (536.0, 412.0, 26.0)
         } else if self.show_now_playing() {
-            (448.0, 192.0, 28.0)
+            (
+                (448.0 * scale).min(CANVAS_W - 16.0),
+                (192.0 * scale).min(CANVAS_H - 16.0),
+                28.0 * scale,
+            )
         } else if self.show_vol_hud() {
-            (288.0, 46.0, 23.0)
+            (
+                (288.0 * scale).min(CANVAS_W - 16.0),
+                (46.0 * scale).min(CANVAS_H - 16.0),
+                23.0 * scale,
+            )
         } else {
-            (self.idle_measured_w.clamp(132.0, 420.0), 38.0, 19.0)
-        };
-        (
-            (w * scale).min(CANVAS_W - 16.0),
-            (h * scale).min(CANVAS_H - 16.0),
-            r * scale,
-        )
+            // idle_measured_w already includes exact `scale`!
+            (
+                self.idle_measured_w.clamp(92.0, 420.0),
+                (38.0 * scale).round(),
+                19.0 * scale,
+            )
+        }
     }
 
     fn target_x(&self, w: f32) -> f32 {
@@ -1021,47 +1030,42 @@ impl UiState {
     }
 
     fn update_idle_width(&mut self, r: &mut NativeRenderer) {
+        let s = self.config.scale.clamp(0.85, 1.25);
         let family = self.config.font_family.clone();
-        let fscale = self.config.font_scale.clamp(0.85, 1.35);
-        let base_w = self.config.font_weight.clamp(400, 700);
+        let fscale = self.config.font_scale.clamp(0.85, 1.35) * s;
 
-        let mut total = 30.0f32; // left+right padding
-        let mut pieces = 0;
+        let has_media = self.config.show_media_in_idle && self.media.has_session;
+        let has_right =
+            self.config.show_clock || self.config.show_sys_stats || self.config.show_fps_overlay;
 
-        if self.config.show_media_in_idle && self.media.has_session {
-            let title = if !self.media.title.is_empty() {
-                self.media.title.as_str()
-            } else if !self.media.app_name.is_empty() {
-                self.media.app_name.as_str()
-            } else {
-                "Now Playing"
-            };
-            let tw = r.measure_text_width(title, &family, 12.0 * fscale, base_w).min(125.0);
-            total += 22.0 + 7.0 + tw + 10.0 + 16.0; // thumb + gap + title + gap + eq
-            pieces += 1;
-        }
+        // Compact minimal media group: album art + equalizer bars (song title hidden!)
+        let thumb_sz = 22.0 * s;
+        let eq_w = 16.5 * s;
+        let media_gap = 8.0 * s;
+        let left_w = if has_media {
+            thumb_sz + media_gap + eq_w
+        } else {
+            0.0
+        };
 
+        let mut right_w = 0.0f32;
+        let mut r_items = 0;
         if self.config.show_clock {
-            if pieces > 0 {
-                total += 16.0; // divider + gaps
-            }
             let clk = format_clock_now(self.config.clock_24h);
-            total += r.measure_text_width(&clk, &family, 13.0 * fscale, 600) + 4.0;
-            pieces += 1;
+            right_w += r.measure_text_width(&clk, &family, 13.0 * fscale, 600).ceil() + 2.0 * s;
+            r_items += 1;
         }
-
         if self.config.show_sys_stats {
-            if pieces > 0 {
-                total += 10.0;
+            if r_items > 0 {
+                right_w += 8.0 * s;
             }
-            let txt = format!("{}% · {}%", self.stats.cpu_percent, self.stats.ram_percent);
-            total += r.measure_text_width(&txt, &family, 11.5 * fscale, 600) + 6.0;
-            pieces += 1;
+            let txt = format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent);
+            right_w += r.measure_text_width(&txt, &family, 11.5 * fscale, 600).ceil() + 2.0 * s;
+            r_items += 1;
         }
-
         if self.config.show_fps_overlay {
-            if pieces > 0 {
-                total += 10.0;
+            if r_items > 0 {
+                right_w += 8.0 * s;
             }
             let fps_val = if self.live_fps > 0 {
                 self.live_fps
@@ -1069,15 +1073,25 @@ impl UiState {
                 self.hardware.effective_fps_target
             };
             let txt = format!("{fps_val}Hz");
-            total += r.measure_text_width(&txt, &family, 11.5 * fscale, 600) + 6.0;
-            pieces += 1;
+            right_w += r.measure_text_width(&txt, &family, 11.5 * fscale, 700).ceil() + 2.0 * s;
         }
 
-        if pieces == 0 {
-            total = 136.0;
-        }
+        let side_pad = 14.0 * s;
+        let div_gap = 10.0 * s;
 
-        self.idle_measured_w = total.ceil().clamp(132.0, 410.0);
+        let total = if has_media && has_right {
+            // Symmetrical width so the vertical divider `|` sits at the EXACT 50% center of the Island!
+            let half = left_w.max(right_w) + div_gap + side_pad;
+            (half * 2.0).ceil()
+        } else if has_media {
+            (left_w + side_pad * 2.0).ceil()
+        } else if has_right {
+            (right_w + side_pad * 2.0).ceil()
+        } else {
+            (120.0 * s).ceil()
+        };
+
+        self.idle_measured_w = total.clamp(92.0, 410.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1091,137 +1105,237 @@ impl UiState {
         accent: Rgba,
         family: &str,
         fscale: f32,
-        base_w: u16,
+        _base_w: u16,
         crisp: bool,
     ) {
-        let mut cursor_x = cx + 14.0;
+        let s = self.config.scale.clamp(0.85, 1.25);
+        let eff_fscale = fscale * s;
         let mid_y = cy + ch * 0.5;
-        let mut pieces = 0;
+        let mid_x = cx + cw * 0.5;
 
-        if self.config.show_media_in_idle && self.media.has_session {
-            // Album mini thumb
-            let ty = mid_y - 11.0;
-            if let Some(ref art) = self.art {
-                r.draw_art_cover(art, cursor_x, ty, 22.0, 22.0, 6.0);
+        let has_media = self.config.show_media_in_idle && self.media.has_session;
+        let has_right =
+            self.config.show_clock || self.config.show_sys_stats || self.config.show_fps_overlay;
+
+        let thumb_sz = 22.0 * s;
+        let thumb_r = 6.0 * s;
+        let media_gap = 8.0 * s;
+        let eq_w = 16.5 * s;
+        let left_w = thumb_sz + media_gap + eq_w;
+        let div_gap = 10.0 * s;
+
+        let draw_media_group = |r: &mut NativeRenderer,
+                                start_x: f32,
+                                art: Option<&DecodedArt>,
+                                is_playing: bool,
+                                eq_phase: f32| {
+            let ty = mid_y - thumb_sz * 0.5;
+            if let Some(art) = art {
+                r.draw_art_cover(art, start_x, ty, thumb_sz, thumb_sz, thumb_r);
             } else {
-                r.fill_rounded_rect(cursor_x, ty, 22.0, 22.0, 6.0, Rgba::new(1.0, 1.0, 1.0, 0.14));
-                draw_music_icon(r, cursor_x + 11.0, mid_y, 5.5, accent);
-            }
-            cursor_x += 29.0;
-
-            let title = if !self.media.title.is_empty() {
-                self.media.title.clone()
-            } else if !self.media.app_name.is_empty() {
-                self.media.app_name.clone()
-            } else {
-                "Now Playing".to_string()
-            };
-            let tw = r
-                .measure_text_width(&title, family, 12.0 * fscale, base_w)
-                .min(125.0);
-            r.draw_text(
-                &title,
-                cursor_x,
-                cy,
-                tw + 4.0,
-                ch,
-                family,
-                12.0 * fscale,
-                base_w,
-                Rgba::new(1.0, 1.0, 1.0, 0.96),
-                TextAlign::Left,
-                crisp,
-            );
-            cursor_x += tw + 10.0;
-
-            draw_eq_bars(r, cursor_x, mid_y, self.media.is_playing, self.eq_phase, accent);
-            cursor_x += 20.0;
-            pieces += 1;
-        }
-
-        if self.config.show_clock {
-            if pieces > 0 {
                 r.fill_rounded_rect(
-                    cursor_x + 2.0,
-                    mid_y - 7.0,
-                    1.0,
-                    14.0,
-                    0.5,
-                    Rgba::new(1.0, 1.0, 1.0, 0.24),
+                    start_x,
+                    ty,
+                    thumb_sz,
+                    thumb_sz,
+                    thumb_r,
+                    Rgba::new(1.0, 1.0, 1.0, 0.14),
                 );
-                cursor_x += 12.0;
+                draw_music_icon(r, start_x + thumb_sz * 0.5, mid_y, 5.5 * s, accent);
             }
-            let clk = format_clock_now(self.config.clock_24h);
-            let w = r.measure_text_width(&clk, family, 13.0 * fscale, 600) + 4.0;
-            // Center clock if it's the only item
-            let draw_x = if pieces == 0 && !self.config.show_sys_stats && !self.config.show_fps_overlay
-            {
-                cx + (cw - w) * 0.5
-            } else {
-                cursor_x
-            };
-            r.draw_text(
-                &clk,
-                draw_x,
-                cy,
-                w,
-                ch,
-                family,
-                13.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.96),
-                TextAlign::Left,
-                crisp,
+            draw_eq_bars_scaled(
+                r,
+                start_x + thumb_sz + media_gap,
+                mid_y,
+                s,
+                is_playing,
+                eq_phase,
+                accent,
             );
-            cursor_x = draw_x + w + 8.0;
-            pieces += 1;
-        }
+        };
 
-        if self.config.show_sys_stats {
-            let txt = format!("{}% · {}%", self.stats.cpu_percent, self.stats.ram_percent);
-            let w = r.measure_text_width(&txt, family, 11.5 * fscale, 600) + 4.0;
-            r.draw_text(
-                &txt,
-                cursor_x,
-                cy,
-                w,
-                ch,
-                family,
-                11.5 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.85),
-                TextAlign::Left,
-                crisp,
-            );
-            cursor_x += w + 8.0;
-            pieces += 1;
-        }
+        let clk_str = if self.config.show_clock {
+            Some(format_clock_now(self.config.clock_24h))
+        } else {
+            None
+        };
+        let clk_w = clk_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, family, 13.0 * eff_fscale, 600).ceil() + 2.0 * s)
+            .unwrap_or(0.0);
 
-        if self.config.show_fps_overlay {
+        let sys_str = if self.config.show_sys_stats {
+            Some(format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent))
+        } else {
+            None
+        };
+        let sys_w = sys_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, family, 11.5 * eff_fscale, 600).ceil() + 2.0 * s)
+            .unwrap_or(0.0);
+
+        let fps_str = if self.config.show_fps_overlay {
             let fps_val = if self.live_fps > 0 {
                 self.live_fps
             } else {
                 self.hardware.effective_fps_target
             };
-            let txt = format!("{fps_val}Hz");
-            let w = r.measure_text_width(&txt, family, 11.5 * fscale, 700) + 4.0;
-            r.draw_text(
-                &txt,
-                cursor_x,
-                cy,
-                w,
-                ch,
-                family,
-                11.5 * fscale,
-                700,
-                accent,
-                TextAlign::Left,
-                crisp,
-            );
-            pieces += 1;
+            Some(format!("{fps_val}Hz"))
+        } else {
+            None
+        };
+        let fps_w = fps_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, family, 11.5 * eff_fscale, 700).ceil() + 2.0 * s)
+            .unwrap_or(0.0);
+
+        let mut right_total = 0.0f32;
+        let mut r_cnt = 0;
+        if clk_w > 0.0 {
+            right_total += clk_w;
+            r_cnt += 1;
+        }
+        if sys_w > 0.0 {
+            if r_cnt > 0 {
+                right_total += 8.0 * s;
+            }
+            right_total += sys_w;
+            r_cnt += 1;
+        }
+        if fps_w > 0.0 {
+            if r_cnt > 0 {
+                right_total += 8.0 * s;
+            }
+            right_total += fps_w;
         }
 
-        if pieces == 0 {
+        if has_media && has_right {
+            // Vertical divider dead-center horizontally & vertically inside the Dynamic Island!
+            let div_h = 14.0 * s;
+            r.fill_rounded_rect(
+                (mid_x - 0.5).round(),
+                mid_y - div_h * 0.5,
+                1.0,
+                div_h,
+                0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.28),
+            );
+
+            let left_start = (mid_x - div_gap - left_w).max(cx + 8.0 * s);
+            draw_media_group(
+                r,
+                left_start,
+                self.art.as_ref(),
+                self.media.is_playing,
+                self.eq_phase,
+            );
+
+            let mut rx = mid_x + div_gap;
+            if let Some(ref clk) = clk_str {
+                r.draw_text(
+                    clk,
+                    rx,
+                    cy,
+                    clk_w + 4.0,
+                    ch,
+                    family,
+                    13.0 * eff_fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    TextAlign::Left,
+                    crisp,
+                );
+                rx += clk_w + 8.0 * s;
+            }
+            if let Some(ref sys) = sys_str {
+                r.draw_text(
+                    sys,
+                    rx,
+                    cy,
+                    sys_w + 4.0,
+                    ch,
+                    family,
+                    11.5 * eff_fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.85),
+                    TextAlign::Left,
+                    crisp,
+                );
+                rx += sys_w + 8.0 * s;
+            }
+            if let Some(ref fps) = fps_str {
+                r.draw_text(
+                    fps,
+                    rx,
+                    cy,
+                    fps_w + 4.0,
+                    ch,
+                    family,
+                    11.5 * eff_fscale,
+                    700,
+                    accent,
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
+        } else if has_media {
+            draw_media_group(
+                r,
+                mid_x - left_w * 0.5,
+                self.art.as_ref(),
+                self.media.is_playing,
+                self.eq_phase,
+            );
+        } else if has_right {
+            let mut rx = mid_x - right_total * 0.5;
+            if let Some(ref clk) = clk_str {
+                r.draw_text(
+                    clk,
+                    rx,
+                    cy,
+                    clk_w + 4.0,
+                    ch,
+                    family,
+                    13.0 * eff_fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    TextAlign::Left,
+                    crisp,
+                );
+                rx += clk_w + 8.0 * s;
+            }
+            if let Some(ref sys) = sys_str {
+                r.draw_text(
+                    sys,
+                    rx,
+                    cy,
+                    sys_w + 4.0,
+                    ch,
+                    family,
+                    11.5 * eff_fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.85),
+                    TextAlign::Left,
+                    crisp,
+                );
+                rx += sys_w + 8.0 * s;
+            }
+            if let Some(ref fps) = fps_str {
+                r.draw_text(
+                    fps,
+                    rx,
+                    cy,
+                    fps_w + 4.0,
+                    ch,
+                    family,
+                    11.5 * eff_fscale,
+                    700,
+                    accent,
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
+        } else {
             r.draw_text(
                 "Dynamic Rust",
                 cx,
@@ -1229,7 +1343,7 @@ impl UiState {
                 cw,
                 ch,
                 family,
-                13.0 * fscale,
+                13.0 * eff_fscale,
                 600,
                 accent,
                 TextAlign::Center,
@@ -1334,20 +1448,22 @@ impl UiState {
         base_w: u16,
         crisp: bool,
     ) {
-        let pad_x = 18.0;
-        let pad_y = 16.0;
-        let art_sz = 64.0;
+        let s = self.config.scale.clamp(0.85, 1.0);
+        let pad_x = 18.0 * s;
+        let pad_y = 14.0 * s;
+        let art_sz = (64.0 * s).round();
         let art_x = cx + pad_x;
         let art_y = cy + pad_y;
+        let art_r = 14.0 * s;
 
         if let Some(ref art) = self.art {
-            r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, 16.0);
+            r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, art_r);
             r.draw_rounded_rect(
                 art_x,
                 art_y,
                 art_sz,
                 art_sz,
-                16.0,
+                art_r,
                 1.0,
                 Rgba::new(1.0, 1.0, 1.0, 0.22),
             );
@@ -1357,10 +1473,10 @@ impl UiState {
                 art_y,
                 art_sz,
                 art_sz,
-                16.0,
+                art_r,
                 Rgba::new(1.0, 1.0, 1.0, 0.12),
             );
-            draw_music_icon(r, art_x + 32.0, art_y + 32.0, 13.0, accent);
+            draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 13.0 * s, accent);
         }
 
         // Metadata column
@@ -1510,7 +1626,7 @@ impl UiState {
         );
 
         // Seekbar row
-        let seek_y = cy + ch - 82.0;
+        let seek_y = cy + ch - 76.0 * s;
         let pos_txt = format_duration(self.display_pos_secs);
         let dur_txt = format_duration(self.media.duration_secs);
         r.draw_text(
@@ -1563,7 +1679,7 @@ impl UiState {
         );
 
         // Bottom controls row: Prev, Play/Pause, Next, EQ, and inline volume
-        let ctrl_y = cy + ch - 34.0;
+        let ctrl_y = cy + ch - 31.0 * s;
         let prev_rect = RectF {
             x: cx + pad_x,
             y: ctrl_y - 16.0,
@@ -1832,7 +1948,7 @@ impl UiState {
 
         let mut y = view_y - self.scroll_y;
         let start_y = y;
-        let row_w = inner_w - 6.0;
+        let row_w = inner_w;
 
         match self.studio_tab {
             StudioTab::Engine => {
@@ -2653,21 +2769,6 @@ impl UiState {
         }
 
         r.pop_rect_clip();
-
-        // Sleek vertical scrollbar thumb when scrollable
-        if self.max_scroll > 2.0 {
-            let ratio = view_h / content_h.max(1.0);
-            let thumb_h = (view_h * ratio).clamp(28.0, view_h);
-            let thumb_y = view_y + (self.scroll_y / self.max_scroll) * (view_h - thumb_h);
-            r.fill_rounded_rect(
-                inner_x + inner_w - 3.5,
-                thumb_y,
-                3.5,
-                thumb_h,
-                2.0,
-                Rgba::new(1.0, 1.0, 1.0, 0.28),
-            );
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2940,10 +3041,10 @@ impl UiState {
             crisp,
         );
         r.draw_text(
-            "Preset or custom Windows font",
+            "Click preset or type font + Enter",
             x + 12.0,
             y + 23.0,
-            190.0,
+            205.0,
             15.0,
             family,
             10.5 * fscale,
@@ -2953,16 +3054,17 @@ impl UiState {
             crisp,
         );
 
+        // Render each preset pill label IN ITS OWN FONT FAMILY for instant visual preview!
         let presets = [
             ("Segoe Var", "Segoe UI Variable Text"),
-            ("Inter", "Inter"),
-            ("SF Pro", "SF Pro Display"),
-            ("Mono", "Consolas"),
+            ("Bahnschrift", "Bahnschrift"),
+            ("Georgia", "Georgia"),
+            ("Consolas", "Consolas"),
         ];
         let mut widths = [0.0f32; 4];
         let mut total = 0.0f32;
-        for (i, (lbl, _)) in presets.iter().enumerate() {
-            widths[i] = (r.measure_text_width(lbl, family, 11.0 * fscale, 600) + 16.0).max(42.0);
+        for (i, (lbl, font_id)) in presets.iter().enumerate() {
+            widths[i] = (r.measure_text_width(lbl, font_id, 11.0 * fscale, 600) + 14.0).max(46.0);
             total += widths[i];
         }
         total += 15.0;
@@ -3005,10 +3107,10 @@ impl UiState {
                 pr.y,
                 pr.w,
                 pr.h,
-                family,
+                font_id,
                 11.0 * fscale,
                 600,
-                Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.82 }),
+                Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.86 }),
                 TextAlign::Center,
                 crisp,
             );
@@ -3021,7 +3123,7 @@ impl UiState {
             px += widths[i] + 5.0;
         }
 
-        // Row 2: Full-width editable font text box
+        // Row 2: Full-width editable custom font name box (with clear right-side hint!)
         self.draw_field_box(
             r,
             RectF {
@@ -3031,7 +3133,7 @@ impl UiState {
                 h: 26.0,
             },
             FieldId::FontFamily,
-            "",
+            "Enter",
             view_y,
             view_h,
             accent,
@@ -3270,12 +3372,18 @@ impl UiState {
         };
 
         let is_text = field == FieldId::FontFamily;
-        let unit_w = if unit.is_empty() { 0.0 } else { 20.0 };
+        let unit_w = if unit.is_empty() {
+            0.0
+        } else if is_text {
+            36.0
+        } else {
+            20.0
+        };
         r.draw_text(
             &text,
-            rect.x + 7.0,
+            rect.x + 8.0,
             rect.y,
-            (rect.w - 14.0 - unit_w).max(10.0),
+            (rect.w - 16.0 - unit_w).max(10.0),
             rect.h,
             family,
             12.0 * fscale,
@@ -3291,14 +3399,14 @@ impl UiState {
         if !unit.is_empty() {
             r.draw_text(
                 unit,
-                rect.x + rect.w - unit_w - 4.0,
+                rect.x + rect.w - unit_w - 6.0,
                 rect.y,
                 unit_w,
                 rect.h,
                 family,
                 10.5 * fscale,
                 600,
-                Rgba::new(1.0, 1.0, 1.0, 0.62),
+                Rgba::new(1.0, 1.0, 1.0, 0.56),
                 TextAlign::Right,
                 crisp,
             );
@@ -3340,21 +3448,36 @@ fn draw_eq_bars(
     phase: f32,
     accent: Rgba,
 ) {
+    draw_eq_bars_scaled(r, x, mid_y, 1.0, playing, phase, accent);
+}
+
+fn draw_eq_bars_scaled(
+    r: &NativeRenderer,
+    x: f32,
+    mid_y: f32,
+    scale: f32,
+    playing: bool,
+    phase: f32,
+    accent: Rgba,
+) {
     let freqs = [1.0f32, 1.35, 0.85, 1.18];
     let offsets = [0.0f32, 1.2, 2.4, 0.6];
+    let max_h = 13.0 * scale;
+    let bar_w = 2.4 * scale;
+    let step = 4.5 * scale;
     for i in 0..4 {
         let level = if playing {
             0.28 + 0.72 * ((phase * freqs[i] + offsets[i]).sin() * 0.5 + 0.5)
         } else {
             0.28
         };
-        let bh = 13.0 * level;
+        let bh = max_h * level;
         r.fill_rounded_rect(
-            x + i as f32 * 4.5,
-            mid_y + 6.5 - bh,
-            2.4,
+            x + i as f32 * step,
+            mid_y + max_h * 0.5 - bh,
+            bar_w,
             bh,
-            1.2,
+            bar_w * 0.5,
             accent.with_alpha(if playing { 0.95 } else { 0.65 }),
         );
     }
