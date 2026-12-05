@@ -1,10 +1,6 @@
-# Dependencies
-node_modules/
-dist/
-
-# Rust / Tauri build artifacts
+# Rust build artifacts
 src-tauri/target/
-src-tauri/gen/schemas/
+*.exe
 
 # OS & editor files
 .DS_Store
@@ -12,3 +8,4 @@ Thumbs.db
 *.log
 .vscode/
 .idea/
+node_modules/
