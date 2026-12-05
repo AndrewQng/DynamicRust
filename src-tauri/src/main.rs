@@ -24,16 +24,16 @@ use system::SystemController;
 use tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE, CMD_TRIM_RAM};
 use ui::{RectF, UiEffect, UiState, CANVAS_H, CANVAS_W};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -47,8 +47,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SW_HIDE, SW_SHOWNOACTIVATE, WDA_NONE, WM_APP, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_MEDIA: u32 = WM_APP + 1;
@@ -132,7 +132,8 @@ fn set_click_through(hwnd: HWND, ignore: bool) {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
         let base = (ex & !(WS_EX_APPWINDOW.0 as i32))
             | (WS_EX_TOOLWINDOW.0 as i32)
-            | (WS_EX_TOPMOST.0 as i32);
+            | (WS_EX_TOPMOST.0 as i32)
+            | (WS_EX_NOREDIRECTIONBITMAP.0 as i32);
         let next = if ignore {
             base | (WS_EX_TRANSPARENT.0 as i32) | (WS_EX_LAYERED.0 as i32)
         } else {
@@ -147,7 +148,9 @@ fn set_click_through(hwnd: HWND, ignore: bool) {
 fn set_window_focusable(hwnd: HWND, focusable: bool) {
     unsafe {
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let cleaned = (ex & !(WS_EX_APPWINDOW.0 as i32)) | (WS_EX_TOOLWINDOW.0 as i32);
+        let cleaned = (ex & !(WS_EX_APPWINDOW.0 as i32))
+            | (WS_EX_TOOLWINDOW.0 as i32)
+            | (WS_EX_NOREDIRECTIONBITMAP.0 as i32);
         let next = if focusable {
             cleaned & !(WS_EX_NOACTIVATE.0 as i32)
         } else {
@@ -583,7 +586,10 @@ fn main() {
         RegisterClassExW(&wc);
     }
 
-    let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    // WS_EX_NOREDIRECTIONBITMAP is REQUIRED on Windows 10/11 so Windows.UI.Composition
+    // HostBackdropBrush samples the real desktop wallpaper & windows underneath instead of black!
+    let ex_style =
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -607,18 +613,23 @@ fn main() {
         if d > 0 { d as f32 } else { 96.0 }
     };
 
-    // Enable clean DWM per-pixel alpha composition (compatible with dynamic WS_EX_TRANSPARENT click-through!)
+    // Enable native Windows 10/11 HostBackdropBrush sampling & glass frame composition!
     unsafe {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
-        let rgn = CreateRectRgn(0, 0, -1, -1);
-        let bb = DWM_BLURBEHIND {
-            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
-            fEnable: true.into(),
-            hRgnBlur: rgn,
-            fTransitionOnMaximized: false.into(),
+        let use_host_backdrop = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            &use_host_backdrop as *const _ as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
         };
-        let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
-        let _ = DeleteObject(rgn);
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
 
     let (phys_w, phys_h) = position_window(hwnd, &initial_cfg, dpi);
