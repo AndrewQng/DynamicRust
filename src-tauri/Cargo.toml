@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-rust"
-version = "1.0.0"
+version = "1.0.1"
 description = "Dynamic Rust — Native Rust Direct2D/DirectComposition Liquid Glass Dynamic Island for Windows"
 authors = ["Dynamic Rust"]
 edition = "2021"
