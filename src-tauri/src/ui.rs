@@ -43,8 +43,6 @@ pub enum FieldId {
     Shadow,
     HoverDelay,
     AutoCollapse,
-    TopOffset,
-    HorizOffset,
     IslandScale,
 }
 
@@ -140,6 +138,8 @@ pub struct UiState {
     pub cur_h: f32,
     pub cur_r: f32,
     pub cur_x: f32,
+    pub expand_up: bool,
+    pub anchor_align: u8, // 0 = left, 1 = center, 2 = right
     pub eq_phase: f32,
     pub idle_measured_w: f32,
 
@@ -196,6 +196,8 @@ impl UiState {
             cur_h: 38.0,
             cur_r: 19.0,
             cur_x: (CANVAS_W - 170.0) * 0.5,
+            expand_up: false,
+            anchor_align: 1,
             eq_phase: 0.0,
             idle_measured_w: 170.0,
             display_pos_secs: 0.0,
@@ -216,7 +218,7 @@ impl UiState {
             widgets: Vec::with_capacity(64),
             capsule_rect: RectF {
                 x: (CANVAS_W - 170.0) * 0.5,
-                y: 6.0,
+                y: 12.0,
                 w: 170.0,
                 h: 38.0,
             },
@@ -224,7 +226,37 @@ impl UiState {
         };
         s.cur_x = s.target_x(s.cur_w);
         s.capsule_rect.x = s.cur_x;
+        s.capsule_rect.y = s.capsule_y(s.cur_h);
         s
+    }
+
+    pub fn capsule_y(&self, h: f32) -> f32 {
+        if self.expand_up {
+            (CANVAS_H - 14.0 - h).max(12.0)
+        } else {
+            12.0
+        }
+    }
+
+    pub fn set_anchor(&mut self, expand_up: bool, anchor_align: u8) {
+        self.expand_up = expand_up;
+        self.anchor_align = anchor_align;
+        self.cur_x = self.target_x(self.cur_w);
+        self.capsule_rect = RectF {
+            x: self.cur_x,
+            y: self.capsule_y(self.cur_h),
+            w: self.cur_w,
+            h: self.cur_h,
+        };
+        self.dirty = true;
+    }
+
+    pub fn on_pill_click(&mut self) {
+        if !self.expanded {
+            self.volume_hud_until = None;
+            self.expanded = true;
+            self.dirty = true;
+        }
     }
 
     pub fn show_vol_hud(&self) -> bool {
@@ -270,10 +302,10 @@ impl UiState {
         }
     }
 
-    fn target_x(&self, w: f32) -> f32 {
-        match self.config.dock_position.as_str() {
-            "top-left" => 10.0,
-            "top-right" => (CANVAS_W - w - 10.0).max(8.0),
+    pub fn target_x(&self, w: f32) -> f32 {
+        match self.anchor_align {
+            0 => 12.0,
+            2 => (CANVAS_W - w - 12.0).max(10.0),
             _ => (CANVAS_W - w) * 0.5,
         }
     }
@@ -444,7 +476,7 @@ impl UiState {
 
         self.capsule_rect = RectF {
             x: self.cur_x,
-            y: 6.0,
+            y: self.capsule_y(self.cur_h),
             w: self.cur_w,
             h: self.cur_h,
         };
@@ -524,7 +556,8 @@ impl UiState {
         effects
     }
 
-    pub fn on_mouse_down(&mut self, x: f32, y: f32) -> Vec<UiEffect> {
+    /// Returns `(effects, can_start_drag)`.
+    pub fn on_mouse_down(&mut self, x: f32, y: f32) -> (Vec<UiEffect>, bool) {
         self.mouse_x = x;
         self.mouse_y = y;
         let mut effects = Vec::new();
@@ -665,16 +698,17 @@ impl UiState {
                 }
             }
             self.dirty = true;
-            return effects;
+            return (effects, false);
         }
 
-        // Clicking collapsed pill expands it
-        if !self.expanded && self.capsule_rect.contains(x, y) {
-            self.volume_hud_until = None;
-            self.expanded = true;
-            self.dirty = true;
-        }
-        effects
+        // Clicking empty surface inside capsule arms free drag-anywhere
+        // (short click without drag expands collapsed pill via on_pill_click on mouse-up!)
+        let in_capsule = self.capsule_rect.contains(x, y);
+        let drag_ok = in_capsule
+            && (!self.expanded
+                || self.show_now_playing()
+                || (self.show_studio() && y <= self.capsule_rect.y + 48.0));
+        (effects, drag_ok)
     }
 
     pub fn on_mouse_up(&mut self, x: f32) -> Vec<UiEffect> {
@@ -743,9 +777,6 @@ impl UiState {
         let allowed = match field {
             FieldId::AnimSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
-            }
-            FieldId::HorizOffset => {
-                (ch.is_ascii_digit() || ch == '-') && self.edit_buffer.len() < 5
             }
             _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
         };
@@ -854,8 +885,6 @@ impl UiState {
             }
             FieldId::HoverDelay => self.config.hover_open_delay_ms.to_string(),
             FieldId::AutoCollapse => self.config.auto_collapse_ms.to_string(),
-            FieldId::TopOffset => self.config.top_offset.to_string(),
-            FieldId::HorizOffset => self.config.horizontal_offset.to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
         }
     }
@@ -866,7 +895,6 @@ impl UiState {
         };
         let raw = self.edit_buffer.trim().to_string();
         let mut changed = true;
-        let mut reposition = false;
 
         match field {
             FieldId::TargetFps => {
@@ -939,22 +967,6 @@ impl UiState {
                     changed = false;
                 }
             }
-            FieldId::TopOffset => {
-                if let Ok(v) = raw.parse::<i32>() {
-                    self.config.top_offset = v.clamp(0, 80);
-                    reposition = true;
-                } else {
-                    changed = false;
-                }
-            }
-            FieldId::HorizOffset => {
-                if let Ok(v) = raw.parse::<i32>() {
-                    self.config.horizontal_offset = v.clamp(-300, 300);
-                    reposition = true;
-                } else {
-                    changed = false;
-                }
-            }
             FieldId::IslandScale => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.scale = (v / 100.0).clamp(0.85, 1.25);
@@ -965,9 +977,6 @@ impl UiState {
         }
         if changed {
             effects.push(UiEffect::SaveConfig);
-        }
-        if reposition {
-            effects.push(UiEffect::RepositionWindow);
         }
     }
 
@@ -2579,9 +2588,26 @@ impl UiState {
                     tr.align_title,
                     tr.align_sub,
                     &[
-                        (tr.align_left, pos == "top-left", WidgetAction::SetDockPosition("top-left")),
-                        (tr.align_center, pos == "top-center", WidgetAction::SetDockPosition("top-center")),
-                        (tr.align_right, pos == "top-right", WidgetAction::SetDockPosition("top-right")),
+                        (
+                            tr.align_taskbar,
+                            pos == "taskbar-left",
+                            WidgetAction::SetDockPosition("taskbar-left"),
+                        ),
+                        (
+                            tr.align_center,
+                            pos == "top-center",
+                            WidgetAction::SetDockPosition("top-center"),
+                        ),
+                        (
+                            tr.align_left,
+                            pos == "top-left",
+                            WidgetAction::SetDockPosition("top-left"),
+                        ),
+                        (
+                            tr.align_right,
+                            pos == "top-right",
+                            WidgetAction::SetDockPosition("top-right"),
+                        ),
                     ],
                     accent,
                     family,
@@ -2680,71 +2706,6 @@ impl UiState {
                         crisp,
                     );
                 }
-
-                // Top Y & Horizontal X offset row
-                let rh = 48.0;
-                r.fill_rounded_rect(inner_x, y, row_w, rh, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
-                r.draw_text(
-                    tr.pos_offset_title,
-                    inner_x + 12.0,
-                    y + 7.0,
-                    220.0,
-                    17.0,
-                    family,
-                    12.0 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.96),
-                    TextAlign::Left,
-                    crisp,
-                );
-                r.draw_text(
-                    tr.pos_offset_sub,
-                    inner_x + 12.0,
-                    y + 24.0,
-                    220.0,
-                    16.0,
-                    family,
-                    11.0 * fscale,
-                    base_w,
-                    Rgba::new(1.0, 1.0, 1.0, 0.65),
-                    TextAlign::Left,
-                    crisp,
-                );
-                self.draw_field_box(
-                    r,
-                    RectF {
-                        x: inner_x + row_w - 156.0,
-                        y: y + 11.0,
-                        w: 70.0,
-                        h: 26.0,
-                    },
-                    FieldId::TopOffset,
-                    "Y",
-                    view_y,
-                    view_h,
-                    accent,
-                    family,
-                    fscale,
-                    crisp,
-                );
-                self.draw_field_box(
-                    r,
-                    RectF {
-                        x: inner_x + row_w - 80.0,
-                        y: y + 11.0,
-                        w: 70.0,
-                        h: 26.0,
-                    },
-                    FieldId::HorizOffset,
-                    "X",
-                    view_y,
-                    view_h,
-                    accent,
-                    family,
-                    fscale,
-                    crisp,
-                );
-                y += rh + 8.0;
 
                 let sc_pct = (self.config.scale * 100.0).round();
                 let sc_sub = i18n::island_scale_sub(lang, sc_pct);

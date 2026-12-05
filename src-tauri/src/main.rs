@@ -44,7 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
     SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE,
-    PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SW_HIDE, SW_SHOWNOACTIVATE, WDA_NONE, WM_APP, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
     WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
@@ -59,6 +59,16 @@ const WM_APP_TRAY: u32 = WM_APP + 5;
 
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_STUDIO_HW_ID: usize = 2;
+const TIMER_TOPMOST_ID: usize = 3;
+
+#[derive(Default)]
+struct DragState {
+    armed: bool,
+    active: bool,
+    start_cursor: POINT,
+    start_win_x: i32,
+    start_win_y: i32,
+}
 
 struct AppContext {
     hwnd: HWND,
@@ -69,6 +79,8 @@ struct AppContext {
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
     hit_capsule: Arc<Mutex<RectF>>,
+    dragging_flag: Arc<AtomicBool>,
+    drag: DragState,
     tray: TrayIcon,
     visible: bool,
 }
@@ -77,7 +89,7 @@ thread_local! {
     static APP_CTX: RefCell<Option<AppContext>> = const { RefCell::new(None) };
 }
 
-fn get_primary_monitor_size() -> (i32, i32) {
+fn get_primary_monitor_rects() -> (RECT, RECT) {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
@@ -88,30 +100,87 @@ fn get_primary_monitor_size() -> (i32, i32) {
             let w = info.rcMonitor.right - info.rcMonitor.left;
             let h = info.rcMonitor.bottom - info.rcMonitor.top;
             if w > 0 && h > 0 {
-                return (w, h);
+                return (info.rcMonitor, info.rcWork);
             }
         }
-        (GetSystemMetrics(SM_CXSCREEN).max(1280), 1080)
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1280);
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: 1080,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: 1032,
+        };
+        (mon, work)
     }
 }
 
-fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32) {
+/// Positions the native canvas window for preset or custom free-drag coordinates.
+/// Returns `(phys_w, phys_h, expand_up, anchor_align)`.
+fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32, bool, u8) {
     let scale = (dpi / 96.0).max(1.0);
     let phys_w = (CANVAS_W * scale).round() as i32;
     let phys_h = (CANVAS_H * scale).round() as i32;
-    let (screen_w, _) = get_primary_monitor_size();
+    let (mon, work) = get_primary_monitor_rects();
+    let mon_w = mon.right - mon.left;
+    let mon_h = mon.bottom - mon.top;
+    let mon_w_dip = mon_w as f32 / scale;
+    let mon_h_dip = mon_h as f32 / scale;
 
-    let top_px = (cfg.top_offset as f32 * scale).round() as i32;
-    let horiz_px = (cfg.horizontal_offset as f32 * scale).round() as i32;
-    let margin_px = (12.0 * scale).round() as i32;
+    let taskbar_h = (mon.bottom - work.bottom).max((48.0 * scale).round() as i32);
+    let pill_h_px = (38.0 * cfg.scale.clamp(0.85, 1.25) * scale).round() as i32;
+    let pad_top_px = (12.0 * scale).round() as i32;
+    let bottom_anchor_px = ((CANVAS_H - 14.0) * scale).round() as i32;
 
-    let base_x = match cfg.dock_position.as_str() {
-        "top-left" => margin_px,
-        "top-right" => screen_w - phys_w - margin_px,
-        _ => (screen_w - phys_w) / 2,
+    let (final_x, final_y, expand_up, anchor_align) = match cfg.dock_position.as_str() {
+        "taskbar-left" => {
+            // Sit neatly inside the empty left slot of the Windows 11 Taskbar!
+            let taskbar_top = mon.bottom - taskbar_h;
+            let pill_bottom = taskbar_top + (taskbar_h + pill_h_px) / 2;
+            (mon.left, pill_bottom - bottom_anchor_px, true, 0u8)
+        }
+        "top-left" => (mon.left, mon.top + (10.0 * scale).round() as i32 - pad_top_px, false, 0u8),
+        "top-right" => (
+            mon.right - phys_w,
+            mon.top + (10.0 * scale).round() as i32 - pad_top_px,
+            false,
+            2u8,
+        ),
+        "custom" if cfg.custom_x >= 0 && cfg.custom_y >= 0 => {
+            let cx_dip = cfg.custom_x as f32;
+            let cy_dip = cfg.custom_y as f32;
+            let expand_up = cy_dip > (mon_h_dip * 0.5);
+            let align = if cx_dip < mon_w_dip * 0.34 {
+                0u8
+            } else if cx_dip > mon_w_dip * 0.66 {
+                2u8
+            } else {
+                1u8
+            };
+            let wx = match align {
+                0 => mon.left + ((cx_dip - 12.0) * scale).round() as i32,
+                2 => mon.left + ((cx_dip - (CANVAS_W - 12.0)) * scale).round() as i32,
+                _ => mon.left + ((cx_dip - CANVAS_W * 0.5) * scale).round() as i32,
+            };
+            let wy = if expand_up {
+                mon.top + ((cy_dip - (CANVAS_H - 14.0)) * scale).round() as i32
+            } else {
+                mon.top + ((cy_dip - 12.0) * scale).round() as i32
+            };
+            (wx, wy, expand_up, align)
+        }
+        _ => (
+            mon.left + (mon_w - phys_w) / 2,
+            mon.top + (10.0 * scale).round() as i32 - pad_top_px,
+            false,
+            1u8,
+        ),
     };
-    let final_x = (base_x + horiz_px).clamp(-phys_w / 2, screen_w - 80);
-    let final_y = top_px.max(0);
 
     unsafe {
         let _ = SetWindowPos(
@@ -124,7 +193,84 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32) {
             SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
-    (phys_w as u32, phys_h as u32)
+    (phys_w as u32, phys_h as u32, expand_up, anchor_align)
+}
+
+/// Finalizes a free-drag drop: saves exact screen anchor to config.json and smoothly updates
+/// expand direction (up/down/left/right) without jumping a single pixel!
+fn finalize_drag_drop(ctx: &mut AppContext) {
+    let scale = (ctx.dpi / 96.0).max(1.0);
+    let mut rc = RECT::default();
+    unsafe {
+        if GetWindowRect(ctx.hwnd, &mut rc).is_err() {
+            return;
+        }
+    }
+    let (mon, _) = get_primary_monitor_rects();
+    let mon_w_dip = ((mon.right - mon.left) as f32 / scale).max(640.0);
+    let mon_h_dip = ((mon.bottom - mon.top) as f32 / scale).max(480.0);
+
+    let cap = ctx.ui.capsule_rect;
+    let cap_left = (rc.left - mon.left) as f32 / scale + cap.x;
+    let cap_top = (rc.top - mon.top) as f32 / scale + cap.y;
+    let cap_right = cap_left + cap.w;
+    let cap_bottom = cap_top + cap.h;
+    let cap_cx = (cap_left + cap_right) * 0.5;
+    let cap_cy = (cap_top + cap_bottom) * 0.5;
+
+    // Clamp cleanly on-screen so user can never lose the Island off-edge
+    let clamped_left = cap_left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
+    let clamped_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
+    let dx = clamped_left - cap_left;
+    let dy = clamped_top - cap_top;
+    let c_left = cap_left + dx;
+    let c_top = cap_top + dy;
+    let c_right = c_left + cap.w;
+    let c_bottom = c_top + cap.h;
+    let c_cx = cap_cx + dx;
+    let c_cy = cap_cy + dy;
+
+    let expand_up = c_cy > mon_h_dip * 0.5;
+    let align = if c_cx < mon_w_dip * 0.34 {
+        0u8
+    } else if c_cx > mon_w_dip * 0.66 {
+        2u8
+    } else {
+        1u8
+    };
+
+    ctx.ui.config.dock_position = "custom".to_string();
+    ctx.ui.config.custom_x = match align {
+        0 => c_left.round() as i32,
+        2 => c_right.round() as i32,
+        _ => c_cx.round() as i32,
+    };
+    ctx.ui.config.custom_y = if expand_up {
+        c_bottom.round() as i32
+    } else {
+        c_top.round() as i32
+    };
+    let _ = config::save_config(&ctx.ui.config);
+
+    // Re-anchor canvas around current capsule with ZERO visual jump!
+    ctx.ui.set_anchor(expand_up, align);
+    let new_cap = ctx.ui.capsule_rect;
+    let new_win_x = mon.left + ((c_left - new_cap.x) * scale).round() as i32;
+    let new_win_y = mon.top + ((c_top - new_cap.y) * scale).round() as i32;
+    unsafe {
+        let _ = SetWindowPos(
+            ctx.hwnd,
+            HWND_TOPMOST,
+            new_win_x,
+            new_win_y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    if let Ok(mut g) = ctx.hit_capsule.lock() {
+        *g = ctx.ui.capsule_rect;
+    }
 }
 
 fn set_click_through(hwnd: HWND, ignore: bool) {
@@ -179,7 +325,11 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 }
             }
             UiEffect::RepositionWindow => {
-                position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                let (_, _, expand_up, align) = position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                ctx.ui.set_anchor(expand_up, align);
+                if let Ok(mut g) = ctx.hit_capsule.lock() {
+                    *g = ctx.ui.capsule_rect;
+                }
             }
             UiEffect::SetFocusable(f) => {
                 set_window_focusable(ctx.hwnd, f);
@@ -212,7 +362,11 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.ui.config = def;
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
-                position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                let (_, _, expand_up, align) = position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                ctx.ui.set_anchor(expand_up, align);
+                if let Ok(mut g) = ctx.hit_capsule.lock() {
+                    *g = ctx.ui.capsule_rect;
+                }
             }
         }
     }
@@ -221,6 +375,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
 fn start_adaptive_hit_test(
     hwnd_raw: isize,
     hit_capsule: Arc<Mutex<RectF>>,
+    dragging_flag: Arc<AtomicBool>,
     target_hz: Arc<AtomicU32>,
     running: Arc<AtomicBool>,
 ) {
@@ -235,6 +390,14 @@ fn start_adaptive_hit_test(
         let mut scale = 1.0f64;
 
         while running.load(Ordering::Relaxed) {
+            if dragging_flag.load(Ordering::Relaxed) {
+                if ignoring != Some(false) {
+                    set_click_through(hwnd, false);
+                    ignoring = Some(false);
+                }
+                timer.sleep_us(12_000);
+                continue;
+            }
             unsafe {
                 if !IsWindowVisible(hwnd).as_bool() {
                     timer.sleep_us(120_000);
@@ -346,6 +509,30 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             APP_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    if ctx.drag.armed {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() {
+                            let dx = pt.x - ctx.drag.start_cursor.x;
+                            let dy = pt.y - ctx.drag.start_cursor.y;
+                            if !ctx.drag.active && (dx.abs() + dy.abs() > 5) {
+                                ctx.drag.active = true;
+                                ctx.dragging_flag.store(true, Ordering::Relaxed);
+                                ctx.ui.hover_open_at = None;
+                            }
+                            if ctx.drag.active {
+                                let _ = SetWindowPos(
+                                    ctx.hwnd,
+                                    HWND_TOPMOST,
+                                    ctx.drag.start_win_x + dx,
+                                    ctx.drag.start_win_y + dy,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                                return;
+                            }
+                        }
+                    }
                     let (x, y) = mouse_xy(lparam, ctx.dpi);
                     let eff = ctx.ui.on_mouse_move(x, y);
                     apply_effects(ctx, eff);
@@ -361,8 +548,22 @@ unsafe extern "system" fn wnd_proc(
             APP_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
                     let (x, y) = mouse_xy(lparam, ctx.dpi);
-                    let eff = ctx.ui.on_mouse_down(x, y);
+                    let (eff, can_drag) = ctx.ui.on_mouse_down(x, y);
                     apply_effects(ctx, eff);
+                    if can_drag {
+                        let mut pt = POINT::default();
+                        let mut rc = RECT::default();
+                        if GetCursorPos(&mut pt).is_ok() && GetWindowRect(ctx.hwnd, &mut rc).is_ok()
+                        {
+                            ctx.drag = DragState {
+                                armed: true,
+                                active: false,
+                                start_cursor: pt,
+                                start_win_x: rc.left,
+                                start_win_y: rc.top,
+                            };
+                        }
+                    }
                 }
             });
             LRESULT(0)
@@ -371,6 +572,17 @@ unsafe extern "system" fn wnd_proc(
             let _ = ReleaseCapture();
             APP_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    if ctx.drag.armed {
+                        let was_dragging = ctx.drag.active;
+                        ctx.drag = DragState::default();
+                        ctx.dragging_flag.store(false, Ordering::Relaxed);
+                        if was_dragging {
+                            finalize_drag_drop(ctx);
+                        } else {
+                            ctx.ui.on_pill_click();
+                        }
+                        return;
+                    }
                     let (x, _) = mouse_xy(lparam, ctx.dpi);
                     let eff = ctx.ui.on_mouse_up(x);
                     apply_effects(ctx, eff);
@@ -455,6 +667,21 @@ unsafe extern "system" fn wnd_proc(
                     } else if wparam.0 == TIMER_STUDIO_HW_ID && ctx.ui.show_studio() {
                         ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
                         ctx.ui.dirty = true;
+                    } else if wparam.0 == TIMER_TOPMOST_ID
+                        && ctx.visible
+                        && ctx.ui.expand_up
+                        && !ctx.drag.active
+                    {
+                        // Keep Rustamic crisply above the Windows 11 Taskbar after Start/Taskbar clicks
+                        let _ = SetWindowPos(
+                            ctx.hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
                     }
                 }
             });
@@ -541,7 +768,9 @@ unsafe extern "system" fn wnd_proc(
                 APP_CTX.with(|cell| {
                     if let Some(ctx) = cell.borrow_mut().as_mut() {
                         ctx.dpi = new_dpi;
-                        position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                        let (_, _, expand_up, align) =
+                            position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                        ctx.ui.set_anchor(expand_up, align);
                         ctx.ui.dirty = true;
                     }
                 });
@@ -632,7 +861,7 @@ fn main() {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
 
-    let (phys_w, phys_h) = position_window(hwnd, &initial_cfg, dpi);
+    let (phys_w, phys_h, init_expand_up, init_align) = position_window(hwnd, &initial_cfg, dpi);
     let mut renderer = NativeRenderer::new(hwnd, phys_w, phys_h, dpi)
         .expect("Failed to initialize Direct2D/DirectComposition GPU renderer");
 
@@ -643,16 +872,25 @@ fn main() {
     let volume_latest = Arc::new(Mutex::new(audio::get_volume().unwrap_or_default()));
     audio::start_volume_monitor(hwnd_raw, WM_APP_VOLUME, volume_latest.clone());
 
-    let ui_state = UiState::new(initial_cfg.clone(), hw_profile);
+    let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
+    ui_state.set_anchor(init_expand_up, init_align);
     let hit_capsule = Arc::new(Mutex::new(ui_state.capsule_rect));
+    let dragging_flag = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
 
-    start_adaptive_hit_test(hwnd_raw, hit_capsule.clone(), hit_hz_ref, running.clone());
+    start_adaptive_hit_test(
+        hwnd_raw,
+        hit_capsule.clone(),
+        dragging_flag.clone(),
+        hit_hz_ref,
+        running.clone(),
+    );
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
 
     unsafe {
         let _ = SetTimer(hwnd, TIMER_CLOCK_ID, 15_000, None);
         let _ = SetTimer(hwnd, TIMER_STUDIO_HW_ID, 2_000, None);
+        let _ = SetTimer(hwnd, TIMER_TOPMOST_ID, 900, None);
     }
 
     APP_CTX.with(|cell| {
@@ -665,6 +903,8 @@ fn main() {
             sys_ctrl,
             volume_latest,
             hit_capsule: hit_capsule.clone(),
+            dragging_flag,
+            drag: DragState::default(),
             tray: tray_icon,
             visible: true,
         });

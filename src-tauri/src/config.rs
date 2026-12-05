@@ -20,9 +20,11 @@ pub struct AppConfig {
     pub specular_intensity: f32,    // 0.0..1.0
     pub shadow_intensity: f32,      // 0.0..1.0 (0.0 = Off)
     pub accent_color: String,       // hex color
-    pub dock_position: String,      // "top-center" | "top-left" | "top-right"
+    pub dock_position: String,      // "taskbar-left" | "top-center" | "top-left" | "top-right" | "custom"
     pub top_offset: i32,            // 0..60
     pub horizontal_offset: i32,     // -300..300
+    pub custom_x: i32,              // free-drag anchor X (logical DIPs, -1 = unset)
+    pub custom_y: i32,              // free-drag anchor Y (logical DIPs, -1 = unset)
     pub scale: f32,                 // 0.85..1.25
     pub hover_to_open: bool,        // auto-expand on hover
     pub hover_open_delay_ms: u32,   // 0..1000
@@ -71,6 +73,8 @@ impl Default for AppConfig {
             dock_position: "top-center".to_string(),
             top_offset: 10,
             horizontal_offset: 0,
+            custom_x: -1,
+            custom_y: -1,
             scale: 1.0,
             hover_to_open: true,
             hover_open_delay_ms: 90,
