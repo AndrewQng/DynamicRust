@@ -207,12 +207,14 @@ fn set_idle_memory_hint(
         return;
     }
 
-    let target_low = mode == "ultra-low" || idle;
+    // ALWAYS use NORMAL memory target while actively hovering/animating so 240Hz never stutters
+    // from V8 GC or Skia tile cache eviction; drop to LOW + trim working set once collapsed/idle!
+    let target_low = idle;
     let win_label = label.unwrap_or_else(|| "island".to_string());
     if let Some(win) = app.get_webview_window(&win_label) {
         perf::apply_webview_memory_level(&win, target_low);
     }
-    if idle {
+    if idle && mode == "ultra-low" {
         perf::trim_process_working_set();
     }
 }

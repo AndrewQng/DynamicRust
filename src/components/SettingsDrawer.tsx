@@ -331,10 +331,8 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
             {/* RAM Optimization Profile */}
             <div className="setting-row">
               <div className="setting-label">
-                <strong>RAM Optimization Mode</strong>
-                <span>
-                  WebView2 low-memory target, lazy Dock & working-set trim
-                </span>
+                <strong>RAM Mode</strong>
+                <span>Idle low-memory target & lazy Dock</span>
               </div>
               <div className="settings-nav">
                 {(
@@ -359,7 +357,7 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
             <div className="setting-row">
               <div className="setting-label">
                 <strong>Animation Speed</strong>
-                <span>Higher = snappier 240Hz morphs ({config.animationSpeed.toFixed(2)}x)</span>
+                <span>Snappiness multiplier ({config.animationSpeed.toFixed(2)}x)</span>
               </div>
               <NumericSlider
                 value={Number(config.animationSpeed.toFixed(2))}
@@ -374,10 +372,10 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
 
             <div className="setting-row">
               <div className="setting-label">
-                <strong>Uncap Frame Limit / Live FPS Badge</strong>
-                <span>Uncap disables VSync on restart · Badge shows live FPS</span>
+                <strong>VSync & Motion</strong>
+                <span>Uncap needs restart · Live FPS badge</span>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div className="settings-nav">
                 <button
                   className={`settings-nav-btn ${config.uncapFps ? "active" : ""}`}
                   onClick={() => onUpdate({ uncapFps: !config.uncapFps })}
@@ -409,7 +407,7 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
             <div className="setting-row">
               <div className="setting-label">
                 <strong>Font Rendering</strong>
-                <span>Crisp adds subpixel contrast for transparent glass</span>
+                <span>Subpixel contrast on transparent glass</span>
               </div>
               <div className="settings-nav">
                 {(
@@ -430,12 +428,12 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
               </div>
             </div>
 
-            <div className="setting-row">
-              <div className="setting-label">
-                <strong>Font Family</strong>
-                <span>Pick a preset or type any installed Windows font</span>
-              </div>
-              <div className="font-picker-col">
+            <div className="setting-row vertical">
+              <div className="setting-row-top">
+                <div className="setting-label">
+                  <strong>Font Family</strong>
+                  <span>Preset or custom Windows font</span>
+                </div>
                 <div className="settings-nav">
                   {FONT_PRESETS.map((f) => (
                     <button
@@ -447,15 +445,15 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
                     </button>
                   ))}
                 </div>
-                <input
-                  className="glass-input compact"
-                  placeholder="Custom font name..."
-                  value={config.fontFamily}
-                  onFocus={() => onFocusInput(true)}
-                  onBlur={() => onFocusInput(false)}
-                  onChange={(e) => onUpdate({ fontFamily: e.target.value })}
-                />
               </div>
+              <input
+                className="glass-input compact"
+                placeholder="Type any installed Windows font name..."
+                value={config.fontFamily}
+                onFocus={() => onFocusInput(true)}
+                onBlur={() => onFocusInput(false)}
+                onChange={(e) => onUpdate({ fontFamily: e.target.value })}
+              />
             </div>
 
             <div className="setting-row">
@@ -720,23 +718,36 @@ export const SettingsDrawer: React.FC<SettingsPanelProps> = ({
 
             <div className="setting-row">
               <div className="setting-label">
-                <strong>Auto-Collapse Delay</strong>
-                <span>
-                  {config.autoCollapseMs === 0
-                    ? "Manual collapse only"
-                    : `${config.autoCollapseMs}ms after mouse leaves`}
-                </span>
+                <strong>Instant Collapse on Leave</strong>
+                <span>Collapse immediately the moment cursor leaves border</span>
               </div>
-              <NumericSlider
-                value={config.autoCollapseMs}
-                min={0}
-                max={6000}
-                step={50}
-                unit="ms"
-                onChange={(val) => onUpdate({ autoCollapseMs: val })}
-                onFocusInput={onFocusInput}
+              <button
+                className={`toggle-switch ${config.instantCollapse ? "on" : ""}`}
+                onClick={() => onUpdate({ instantCollapse: !config.instantCollapse })}
               />
             </div>
+
+            {!config.instantCollapse && (
+              <div className="setting-row">
+                <div className="setting-label">
+                  <strong>Auto-Collapse Delay</strong>
+                  <span>
+                    {config.autoCollapseMs === 0
+                      ? "Manual collapse only"
+                      : `${config.autoCollapseMs}ms after mouse leaves`}
+                  </span>
+                </div>
+                <NumericSlider
+                  value={config.autoCollapseMs}
+                  min={0}
+                  max={6000}
+                  step={50}
+                  unit="ms"
+                  onChange={(val) => onUpdate({ autoCollapseMs: val })}
+                  onFocusInput={onFocusInput}
+                />
+              </div>
+            )}
 
             <div className="setting-row">
               <div className="setting-label">

@@ -26,7 +26,8 @@ pub struct AppConfig {
     pub scale: f32,                 // 0.85..1.25
     pub hover_to_open: bool,        // auto-expand on hover
     pub hover_open_delay_ms: u32,   // 0..1000
-    pub auto_collapse_ms: u32,      // 0..12000
+    pub instant_collapse: bool,     // collapse immediately when cursor leaves border
+    pub auto_collapse_ms: u32,      // 0..12000 (used when instant_collapse is false)
     pub clock_24h: bool,
     pub show_clock: bool,
     pub show_battery: bool,
@@ -70,8 +71,9 @@ impl Default for AppConfig {
             horizontal_offset: 0,
             scale: 1.0,
             hover_to_open: true,
-            hover_open_delay_ms: 140,
-            auto_collapse_ms: 220,
+            hover_open_delay_ms: 90,
+            instant_collapse: true,
+            auto_collapse_ms: 120,
             clock_24h: true,
             show_clock: true,
             show_battery: true,

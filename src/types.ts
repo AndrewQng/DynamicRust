@@ -34,6 +34,7 @@ export interface AppConfig {
   scale: number;
   hoverToOpen: boolean;
   hoverOpenDelayMs: number;
+  instantCollapse: boolean;
   autoCollapseMs: number;
   clock24h: boolean;
   showClock: boolean;
@@ -144,8 +145,9 @@ export const DEFAULT_CONFIG: AppConfig = {
   horizontalOffset: 0,
   scale: 1.0,
   hoverToOpen: true,
-  hoverOpenDelayMs: 140,
-  autoCollapseMs: 220,
+  hoverOpenDelayMs: 90,
+  instantCollapse: true,
+  autoCollapseMs: 120,
   clock24h: true,
   showClock: true,
   showBattery: true,

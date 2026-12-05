@@ -52,7 +52,6 @@ function IslandApp() {
   const [liveFps, setLiveFps] = useState(0);
   const [expanded, setExpanded] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [dropletAnim, setDropletAnim] = useState<"idle" | "open" | "close">("idle");
 
   const [now, setNow] = useState(() => new Date());
   const [media, setMedia] = useState<MediaInfo>({
@@ -93,13 +92,14 @@ function IslandApp() {
   const configRef = useRef<AppConfig>(DEFAULT_CONFIG);
   const hoveredRef = useRef(false);
   const settingsOpenRef = useRef(false);
+  const inputFocusedRef = useRef(false);
+  const pointerDownRef = useRef(false);
   const isSeekingRef = useRef(false);
   const seekHoldUntilRef = useRef(0);
   const seekTrackRef = useRef<HTMLDivElement>(null);
 
   const hoverOpenTimerRef = useRef<number | null>(null);
   const collapseTimerRef = useRef<number | null>(null);
-  const dropletTimerRef = useRef<number | null>(null);
   const volumeHudTimerRef = useRef<number | null>(null);
   const saveDebounceRef = useRef<number | null>(null);
 
@@ -118,35 +118,88 @@ function IslandApp() {
     isSeekingRef.current = isSeeking;
   }, [isSeeking]);
 
-  // Signal WebView2 native memory hint whenever Island collapses to idle vs expands
+  // Track active pointer drags so scrubbing past the border never collapses mid-drag
   useEffect(() => {
+    const onDown = () => {
+      pointerDownRef.current = true;
+    };
+    const onUp = () => {
+      pointerDownRef.current = false;
+      if (
+        !hoveredRef.current &&
+        !settingsOpenRef.current &&
+        !inputFocusedRef.current &&
+        !isSeekingRef.current
+      ) {
+        if (configRef.current.instantCollapse) {
+          setExpanded(false);
+        }
+      }
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onUp, true);
+    return () => {
+      window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("pointerup", onUp, true);
+      window.removeEventListener("pointercancel", onUp, true);
+    };
+  }, []);
+
+  // Switch WebView2 memory target: NORMAL while active/expanded (smooth 240Hz!), LOW 1.2s after idle collapse
+  useEffect(() => {
+    if (expanded) {
+      invoke("set_idle_memory_hint", { label: "island", idle: false }).catch(() => {});
+      return;
+    }
     const id = window.setTimeout(() => {
-      invoke("set_idle_memory_hint", { label: "island", idle: !expanded }).catch(() => {});
-    }, expanded ? 0 : 750);
+      if (!hoveredRef.current) {
+        invoke("set_idle_memory_hint", { label: "island", idle: true }).catch(() => {});
+      }
+    }, 1200);
     return () => window.clearTimeout(id);
   }, [expanded]);
 
-  const triggerDroplet = useCallback((kind: "open" | "close") => {
-    if (configRef.current.reduceMotion) {
-      setDropletAnim("idle");
-      return;
-    }
-    setDropletAnim(kind);
-    if (dropletTimerRef.current) window.clearTimeout(dropletTimerRef.current);
-    const dur = Math.round(520 / Math.max(0.3, configRef.current.animationSpeed || 1));
-    dropletTimerRef.current = window.setTimeout(() => setDropletAnim("idle"), dur);
+  const setFocusable = useCallback((focusable: boolean) => {
+    inputFocusedRef.current = focusable;
+    invoke("set_focusable", { label: "island", focusable }).catch(() => {});
   }, []);
 
-  const setExpandedSmooth = useCallback(
-    (next: boolean) => {
-      setExpanded((prev) => {
-        if (prev === next) return prev;
-        triggerDroplet(next ? "open" : "close");
-        return next;
-      });
-    },
-    [triggerDroplet]
-  );
+  const collapseNow = useCallback(() => {
+    if (
+      settingsOpenRef.current ||
+      inputFocusedRef.current ||
+      pointerDownRef.current ||
+      isSeekingRef.current
+    ) {
+      return;
+    }
+    setExpanded(false);
+  }, []);
+
+  const scheduleCollapse = useCallback(() => {
+    if (collapseTimerRef.current) window.clearTimeout(collapseTimerRef.current);
+    if (
+      settingsOpenRef.current ||
+      inputFocusedRef.current ||
+      pointerDownRef.current ||
+      isSeekingRef.current
+    ) {
+      return;
+    }
+
+    if (configRef.current.instantCollapse) {
+      // Instant border-leave collapse on Dynamic Island (0ms delay!)
+      collapseNow();
+      return;
+    }
+
+    const delay = configRef.current.autoCollapseMs;
+    if (delay === 0) return; // Manual collapse only when instantCollapse is OFF and delay = 0
+    collapseTimerRef.current = window.setTimeout(() => {
+      if (!hoveredRef.current) collapseNow();
+    }, delay);
+  }, [collapseNow]);
 
   // Zero-idle-cost rAF FPS meter: ONLY runs while Studio is open or user enables Live FPS badge!
   const measureFps = (expanded && settingsOpen) || config.showFpsOverlay;
@@ -170,7 +223,6 @@ function IslandApp() {
     return () => window.cancelAnimationFrame(rafId);
   }, [measureFps]);
 
-  // Refresh hardware profile & App RAM whenever Studio opens
   const refreshHardware = useCallback(() => {
     invoke<HardwareProfile>("get_hardware_profile")
       .then(setHardware)
@@ -180,7 +232,7 @@ function IslandApp() {
   useEffect(() => {
     if (!(expanded && settingsOpen)) return;
     refreshHardware();
-    const id = window.setInterval(refreshHardware, 2000);
+    const id = window.setInterval(refreshHardware, 2500);
     return () => window.clearInterval(id);
   }, [expanded, settingsOpen, refreshHardware]);
 
@@ -189,7 +241,6 @@ function IslandApp() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Sync live timeline from Rust unless user is currently scrubbing or just sought
   useEffect(() => {
     if (!isSeeking && Date.now() > seekHoldUntilRef.current) {
       setDisplayPosition(media.positionSecs);
@@ -212,22 +263,10 @@ function IslandApp() {
     if (volumeHudTimerRef.current) window.clearTimeout(volumeHudTimerRef.current);
     volumeHudTimerRef.current = window.setTimeout(() => {
       setVolumeHudActive(false);
-    }, 1800);
+    }, 1600);
   }, []);
 
-  const scheduleImmediateCollapse = useCallback(() => {
-    if (collapseTimerRef.current) window.clearTimeout(collapseTimerRef.current);
-    if (settingsOpenRef.current || isSeekingRef.current) return;
-    const delay = configRef.current.autoCollapseMs;
-    if (delay === 0) return; // Manual collapse mode
-    collapseTimerRef.current = window.setTimeout(() => {
-      if (!hoveredRef.current && !settingsOpenRef.current && !isSeekingRef.current) {
-        setExpandedSmooth(false);
-      }
-    }, Math.max(80, delay));
-  }, [setExpandedSmooth]);
-
-  // Mount-only IPC setup (no listener churn when config updates!)
+  // Mount-only IPC listeners
   useEffect(() => {
     let mounted = true;
 
@@ -256,7 +295,6 @@ function IslandApp() {
         const next = e.payload;
         setMedia((prev) => ({
           ...next,
-          // Keep cached base64 artwork when Rust omitted it on 1-second timeline ticks!
           thumbnail:
             next.thumbnail !== null
               ? next.thumbnail
@@ -274,17 +312,16 @@ function IslandApp() {
       listen("island-mouse-left", () => {
         hoveredRef.current = false;
         if (hoverOpenTimerRef.current) window.clearTimeout(hoverOpenTimerRef.current);
-        scheduleImmediateCollapse();
+        scheduleCollapse();
       }),
       listen("open-settings", () => {
-        setExpandedSmooth(true);
+        setExpanded(true);
         setSettingsOpen(true);
       }),
       listen("toggle-expand", () => {
         setExpanded((prev) => {
           const next = !prev;
           if (!next) setSettingsOpen(false);
-          triggerDroplet(next ? "open" : "close");
           return next;
         });
       }),
@@ -294,7 +331,7 @@ function IslandApp() {
       mounted = false;
       unlisteners.forEach((p) => p.then((fn) => fn()));
     };
-  }, [flashVolumeHud, scheduleImmediateCollapse, setExpandedSmooth, triggerDroplet]);
+  }, [flashVolumeHud, scheduleCollapse]);
 
   useLayoutEffect(() => {
     if (!idleSizerRef.current) return;
@@ -318,47 +355,44 @@ function IslandApp() {
     now,
   ]);
 
-  const syncHitRects = useCallback(() => {
-    if (!islandRef.current) return;
-    const r = islandRef.current.getBoundingClientRect();
-    const zoom = configRef.current.scale || 1;
-    // Account for CSS zoom when computing viewport-relative hit rect
-    const rects: HitRect[] = [
-      {
-        x: r.left * zoom,
-        y: r.top * zoom,
-        width: r.width * zoom,
-        height: r.height * zoom,
-      },
-    ];
-    invoke("update_hit_rects", { label: "island", rects }).catch(() => {});
-  }, []);
+  const showVolHud = !expanded && volumeHudActive;
+  const showNowPlaying = expanded && !settingsOpen;
+  const showStudio = expanded && settingsOpen;
 
+  const targetW = showStudio ? 532 : showNowPlaying ? 448 : showVolHud ? 288 : idleWidth;
+  const targetH = showStudio ? 404 : showNowPlaying ? 192 : showVolHud ? 46 : 38;
+  const targetR = showStudio ? 26 : showNowPlaying ? 28 : showVolHud ? 23 : 19;
+
+  // Deterministic zero-jank HitRect sync: fires ONCE per state change instead of 240x/sec via ResizeObserver!
   useEffect(() => {
-    syncHitRects();
-    const t1 = window.setTimeout(syncHitRects, 120);
-    const t2 = window.setTimeout(syncHitRects, 520);
-
-    const ro = new ResizeObserver(syncHitRects);
-    if (islandRef.current) ro.observe(islandRef.current);
-
-    return () => {
-      window.clearTimeout(t1);
-      window.clearTimeout(t2);
-      ro.disconnect();
-    };
-  }, [expanded, settingsOpen, volumeHudActive, config, idleWidth, syncHitRects]);
+    const zoom = config.scale || 1;
+    const w = targetW * zoom;
+    const h = targetH * zoom;
+    const winW = window.innerWidth || 640;
+    const y = 6;
+    let x = (winW - w) / 2;
+    if (config.dockPosition === "top-left") {
+      x = 10;
+    } else if (config.dockPosition === "top-right") {
+      x = winW - w - 10;
+    }
+    const rects: HitRect[] = [{ x, y, width: w, height: h }];
+    invoke("update_hit_rects", { label: "island", rects }).catch(() => {});
+  }, [targetW, targetH, config.dockPosition, config.scale]);
 
   const handleMouseEnter = () => {
     hoveredRef.current = true;
     if (collapseTimerRef.current) window.clearTimeout(collapseTimerRef.current);
+    // Wake WebView2 GPU/V8 memory target to NORMAL immediately before animating!
+    invoke("set_idle_memory_hint", { label: "island", idle: false }).catch(() => {});
+
     if (!expanded && configRef.current.hoverToOpen) {
       if (hoverOpenTimerRef.current) window.clearTimeout(hoverOpenTimerRef.current);
       const delay = Math.max(0, configRef.current.hoverOpenDelayMs);
       hoverOpenTimerRef.current = window.setTimeout(() => {
         if (hoveredRef.current) {
           setVolumeHudActive(false);
-          setExpandedSmooth(true);
+          setExpanded(true);
         }
       }, delay);
     }
@@ -367,15 +401,15 @@ function IslandApp() {
   const handleMouseLeave = () => {
     hoveredRef.current = false;
     if (hoverOpenTimerRef.current) window.clearTimeout(hoverOpenTimerRef.current);
-    if (expanded && !settingsOpen) {
-      scheduleImmediateCollapse();
+    if (expanded && !settingsOpenRef.current) {
+      scheduleCollapse();
     }
   };
 
   const handleShellClick = () => {
     if (!expanded) {
       setVolumeHudActive(false);
-      setExpandedSmooth(true);
+      setExpanded(true);
     }
   };
 
@@ -395,9 +429,7 @@ function IslandApp() {
     const track = seekTrackRef.current;
     if (!track || media.durationSecs <= 0) return 0;
     const rect = track.getBoundingClientRect();
-    const zoom = configRef.current.scale || 1;
-    const scaledX = clientX / zoom;
-    const ratio = Math.max(0, Math.min(1, (scaledX - rect.left) / Math.max(rect.width, 1)));
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(rect.width, 1)));
     return Math.round(ratio * media.durationSecs);
   };
 
@@ -457,28 +489,11 @@ function IslandApp() {
       .catch(() => {});
   }, []);
 
-  const setFocusable = useCallback((focusable: boolean) => {
-    invoke("set_focusable", { label: "island", focusable }).catch(() => {});
-  }, []);
-
-  const showVolHud = !expanded && volumeHudActive;
-  const showNowPlaying = expanded && !settingsOpen;
-  const showStudio = expanded && settingsOpen;
-
-  const shellDimensions: React.CSSProperties = showStudio
-    ? { width: 504, height: 396, borderRadius: 28 }
-    : showNowPlaying
-      ? { width: 448, height: 192, borderRadius: 30 }
-      : showVolHud
-        ? { width: 288, height: 46, borderRadius: 24 }
-        : { width: idleWidth, height: 38, borderRadius: 22 };
-
-  const dropletClass =
-    dropletAnim === "open"
-      ? "droplet-open"
-      : dropletAnim === "close"
-        ? "droplet-close"
-        : "";
+  const shellDimensions: React.CSSProperties = {
+    width: targetW,
+    height: targetH,
+    borderRadius: targetR,
+  };
 
   const dockClass =
     config.dockPosition === "top-left"
@@ -549,7 +564,6 @@ function IslandApp() {
     </div>
   );
 
-  // Use CSS `zoom` (native DirectWrite re-rasterization) instead of `transform: scale()` so text NEVER pixelates!
   const zoomStyle = { zoom: config.scale } as React.CSSProperties;
 
   return (
@@ -561,9 +575,9 @@ function IslandApp() {
       <div className="island-scale-wrap" style={zoomStyle}>
         <LiquidSurface
           preset={config.glassPreset}
-          ambientGlow={config.ambientGlow && !showStudio}
+          ambientGlow={config.ambientGlow && showNowPlaying}
           ambientImage={media.hasSession ? media.thumbnail : null}
-          className={`island-shell ${expanded ? "expanded" : "collapsed"} ${dropletClass}`}
+          className={`island-shell ${expanded ? "expanded" : "collapsed"}`}
           style={shellDimensions}
           containerRef={islandRef}
           onMouseEnter={handleMouseEnter}
@@ -651,10 +665,7 @@ function IslandApp() {
                     <button
                       className="icon-glass-btn"
                       style={{ width: 26, height: 26 }}
-                      onClick={() => {
-                        triggerDroplet("open");
-                        setSettingsOpen(true);
-                      }}
+                      onClick={() => setSettingsOpen(true)}
                     >
                       <Settings size={13} />
                     </button>
@@ -773,13 +784,12 @@ function IslandApp() {
                 onReset={handleResetConfig}
                 onTrimMemory={handleTrimMemory}
                 onBack={() => {
-                  triggerDroplet("close");
                   setSettingsOpen(false);
                   setFocusable(false);
                 }}
                 onCloseAll={() => {
                   setSettingsOpen(false);
-                  setExpandedSmooth(false);
+                  setExpanded(false);
                   setFocusable(false);
                 }}
                 onFocusInput={setFocusable}

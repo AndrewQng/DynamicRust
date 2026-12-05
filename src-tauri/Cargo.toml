@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-rust"
-version = "0.8.0"
+version = "0.8.1"
 description = "Dynamic Rust — Liquid Glass Dynamic Island & macOS Dock for Windows"
 authors = ["Dynamic Rust"]
 edition = "2021"

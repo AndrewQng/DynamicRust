@@ -182,7 +182,7 @@ pub fn start_hit_test_loop(
                     let local_y = (cy - geom.y) as f64 / geom.scale;
 
                     let hit = rect_cache[i].iter().any(|r| {
-                        let pad = 8.0;
+                        let pad = if *label == "island" { 2.0 } else { 6.0 };
                         local_x >= (r.x - pad)
                             && local_x <= (r.x + r.width + pad)
                             && local_y >= (r.y - pad)

@@ -105,12 +105,10 @@ input {
   pointer-events: auto;
   isolation: isolate;
   color: rgba(255, 255, 255, 0.96);
+  border: 1px solid rgba(255, 255, 255, calc(0.24 * var(--specular)));
   box-shadow:
-    0 14px 36px rgba(0, 0, 0, 0.42),
-    0 4px 12px rgba(0, 0, 0, 0.26),
-    inset 0 1px 0 rgba(255, 255, 255, calc(0.54 * var(--specular))),
-    inset 0 -1px 0 rgba(255, 255, 255, calc(0.16 * var(--specular))),
-    inset 0 10px 22px rgba(255, 255, 255, calc(0.06 * var(--specular)));
+    0 10px 26px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, calc(0.45 * var(--specular)));
 }
 
 .glass-surface[data-preset="liquid"] {
@@ -166,24 +164,12 @@ input {
     );
 }
 
+/* Lightweight zero-mask rim sheen (10x faster to paint at 240Hz than mask-composite: xor!) */
 .glass-rim {
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  padding: 1px;
-  background: linear-gradient(
-    138deg,
-    rgba(255, 255, 255, calc(0.8 * var(--specular))) 0%,
-    rgba(255, 255, 255, calc(0.22 * var(--specular))) 25%,
-    rgba(255, 255, 255, calc(0.05 * var(--specular))) 54%,
-    rgba(165, 228, 255, calc(0.28 * var(--specular))) 82%,
-    rgba(255, 255, 255, calc(0.58 * var(--specular))) 100%
-  );
-  -webkit-mask:
-    linear-gradient(#000 0 0) content-box,
-    linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, calc(0.12 * var(--specular)));
   pointer-events: none;
   z-index: 4;
 }
@@ -231,55 +217,17 @@ input {
   transform-origin: top center;
   contain: layout style;
   transition:
-    width calc(460ms / var(--anim-scale)) var(--droplet-open),
-    height calc(460ms / var(--anim-scale)) var(--droplet-open),
-    border-radius calc(420ms / var(--anim-scale)) var(--spring-soft);
+    width calc(240ms / var(--anim-scale)) var(--spring-soft),
+    height calc(240ms / var(--anim-scale)) var(--spring-soft),
+    border-radius calc(220ms / var(--anim-scale)) var(--spring-soft);
 }
 
 .island-shell.collapsed {
   cursor: pointer;
   transition:
-    width calc(420ms / var(--anim-scale)) var(--droplet-close),
-    height calc(420ms / var(--anim-scale)) var(--droplet-close),
-    border-radius calc(400ms / var(--anim-scale)) var(--spring-soft);
-}
-
-.island-shell.droplet-open {
-  animation: dropletStretchOpen calc(480ms / var(--anim-scale)) var(--spring-soft);
-}
-
-.island-shell.droplet-close {
-  animation: dropletSquishClose calc(420ms / var(--anim-scale)) var(--spring-soft);
-}
-
-@keyframes dropletStretchOpen {
-  0% {
-    transform: scaleX(1) scaleY(1);
-  }
-  28% {
-    transform: scaleX(1.024) scaleY(0.968);
-  }
-  65% {
-    transform: scaleX(0.994) scaleY(1.01);
-  }
-  100% {
-    transform: none;
-  }
-}
-
-@keyframes dropletSquishClose {
-  0% {
-    transform: scaleX(1) scaleY(1);
-  }
-  32% {
-    transform: scaleX(0.972) scaleY(1.03);
-  }
-  68% {
-    transform: scaleX(1.012) scaleY(0.99);
-  }
-  100% {
-    transform: none;
-  }
+    width calc(185ms / var(--anim-scale)) var(--droplet-close),
+    height calc(185ms / var(--anim-scale)) var(--droplet-close),
+    border-radius calc(175ms / var(--anim-scale)) var(--spring-soft);
 }
 
 /* Cross-fade layers: keep transform: none when visible so text never blurs! */
@@ -290,22 +238,22 @@ input {
   align-items: center;
   justify-content: center;
   transition:
-    opacity calc(240ms / var(--anim-scale)) ease,
-    transform calc(340ms / var(--anim-scale)) var(--spring-soft);
+    opacity calc(150ms / var(--anim-scale)) ease,
+    transform calc(190ms / var(--anim-scale)) var(--spring-soft);
 }
 
 .island-layer.visible {
   opacity: 1;
   transform: none;
   pointer-events: auto;
-  transition-delay: calc(70ms / var(--anim-scale));
+  transition-delay: calc(35ms / var(--anim-scale));
 }
 
 .island-layer.hidden {
   opacity: 0;
-  transform: translateY(-3px);
+  transform: translateY(-2px);
   pointer-events: none;
-  transition-duration: calc(150ms / var(--anim-scale));
+  transition-duration: calc(95ms / var(--anim-scale));
   transition-delay: 0ms;
 }
 
@@ -480,8 +428,8 @@ input {
 }
 
 .studio-layout {
-  width: 504px;
-  height: 396px;
+  width: 532px;
+  height: 404px;
   padding: 14px 16px 14px;
   display: flex;
   flex-direction: column;
@@ -833,21 +781,24 @@ input[type="range"].glass-slider:hover::-webkit-slider-thumb {
 
 .settings-nav {
   display: flex;
+  align-items: center;
   gap: 4px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
 }
 
 .settings-nav-btn {
   border: none;
   background: rgba(255, 255, 255, 0.1);
-  color: rgba(255, 255, 255, 0.82);
+  color: rgba(255, 255, 255, 0.84);
   font-size: calc(11px * var(--font-scale));
   font-weight: 600;
-  padding: 5px 9px;
+  padding: 4px 8px;
   border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background calc(150ms / var(--anim-scale)) ease;
+  flex-shrink: 0;
+  transition: background calc(140ms / var(--anim-scale)) ease;
 }
 
 .settings-nav-btn:hover {
@@ -938,7 +889,21 @@ input[type="range"].glass-slider:hover::-webkit-slider-thumb {
   background: rgba(255, 255, 255, 0.08);
 }
 
+.setting-row.vertical {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+}
+
+.setting-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .setting-label {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
