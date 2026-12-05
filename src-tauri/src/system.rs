@@ -1,12 +1,14 @@
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
+use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SystemStats {
     pub has_battery: bool,
     pub battery_percent: u8,
@@ -15,25 +17,30 @@ pub struct SystemStats {
     pub ram_percent: u8,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
-    pub input_lang: String,
-    pub is_online: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PowerEvent {
-    pub is_charging: bool,
-    pub battery_percent: u8,
+impl Default for SystemStats {
+    fn default() -> Self {
+        Self {
+            has_battery: false,
+            battery_percent: 100,
+            is_charging: true,
+            cpu_percent: 0,
+            ram_percent: 0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+        }
+    }
 }
 
 pub struct SystemController {
+    pub latest: Arc<Mutex<SystemStats>>,
     pub refresh_tx: Sender<()>,
     pub active_flag: Arc<AtomicBool>,
 }
 
-/// Zero-allocation Win32 CPU usage sampler using `GetSystemTimes` (replaces `sysinfo` crate).
 #[derive(Default)]
-pub struct CpuSampler {
+struct CpuSampler {
     prev_idle: u64,
     prev_kernel: u64,
     prev_user: u64,
@@ -41,15 +48,10 @@ pub struct CpuSampler {
 }
 
 impl CpuSampler {
-    #[cfg(windows)]
-    pub fn sample_percent(&mut self) -> u8 {
-        use windows::Win32::Foundation::FILETIME;
-        use windows::Win32::System::Threading::GetSystemTimes;
-
+    fn sample_percent(&mut self) -> u8 {
         fn ft_to_u64(ft: FILETIME) -> u64 {
             ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
         }
-
         let mut idle = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
@@ -58,7 +60,6 @@ impl CpuSampler {
                 return 0;
             }
         }
-
         let i = ft_to_u64(idle);
         let k = ft_to_u64(kernel);
         let u = ft_to_u64(user);
@@ -74,12 +75,10 @@ impl CpuSampler {
         let d_idle = i.saturating_sub(self.prev_idle);
         let d_kernel = k.saturating_sub(self.prev_kernel);
         let d_user = u.saturating_sub(self.prev_user);
-
         self.prev_idle = i;
         self.prev_kernel = k;
         self.prev_user = u;
 
-        // `kernel` includes `idle` time on Windows
         let total = d_kernel.saturating_add(d_user);
         if total == 0 {
             return 0;
@@ -87,16 +86,9 @@ impl CpuSampler {
         let busy = total.saturating_sub(d_idle);
         (((busy as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0)) as u8
     }
-
-    #[cfg(not(windows))]
-    pub fn sample_percent(&mut self) -> u8 {
-        0
-    }
 }
 
-#[cfg(windows)]
 fn read_memory() -> (u8, f32, f32) {
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     unsafe {
         let mut mem = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -114,14 +106,7 @@ fn read_memory() -> (u8, f32, f32) {
     (0, 0.0, 0.0)
 }
 
-#[cfg(not(windows))]
-fn read_memory() -> (u8, f32, f32) {
-    (0, 0.0, 0.0)
-}
-
-#[cfg(windows)]
 fn read_power() -> (bool, u8, bool) {
-    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     let mut status = SYSTEM_POWER_STATUS::default();
     unsafe {
         if GetSystemPowerStatus(&mut status).is_ok() {
@@ -139,84 +124,16 @@ fn read_power() -> (bool, u8, bool) {
     (false, 100, true)
 }
 
-#[cfg(not(windows))]
-fn read_power() -> (bool, u8, bool) {
-    (false, 100, true)
-}
-
-#[cfg(windows)]
-fn read_input_language() -> String {
-    use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    unsafe {
-        let fg = GetForegroundWindow();
-        let tid = if !fg.0.is_null() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
-        let hkl = GetKeyboardLayout(tid);
-        let lang_id = (hkl.0 as usize) & 0xFFFF;
-        let primary = lang_id & 0x03FF;
-        match primary {
-            0x2A => "VIE".to_string(),
-            0x09 => "ENG".to_string(),
-            0x11 => "JPN".to_string(),
-            0x12 => "KOR".to_string(),
-            0x04 => "CHN".to_string(),
-            0x0C => "FRA".to_string(),
-            0x07 => "DEU".to_string(),
-            0x0A => "ESP".to_string(),
-            0x19 => "RUS".to_string(),
-            _ => "ENG".to_string(),
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn read_input_language() -> String {
-    "ENG".to_string()
-}
-
-#[cfg(windows)]
-fn read_network_online() -> bool {
-    use windows::Win32::Networking::WinInet::{InternetGetConnectedState, INTERNET_CONNECTION};
-    let mut flags = INTERNET_CONNECTION::default();
-    unsafe { InternetGetConnectedState(&mut flags, 0).is_ok() }
-}
-
-#[cfg(not(windows))]
-fn read_network_online() -> bool {
-    true
-}
-
-pub fn snapshot_stats(sampler: &mut CpuSampler) -> SystemStats {
-    let (has_battery, battery_percent, is_charging) = read_power();
-    let cpu_percent = sampler.sample_percent();
-    let (ram_percent, ram_used_gb, ram_total_gb) = read_memory();
-
-    SystemStats {
-        has_battery,
-        battery_percent,
-        is_charging,
-        cpu_percent,
-        ram_percent,
-        ram_used_gb,
-        ram_total_gb,
-        input_lang: read_input_language(),
-        is_online: read_network_online(),
-    }
-}
-
-pub fn snapshot_stats_oneshot() -> SystemStats {
-    let mut sampler = CpuSampler::default();
-    let _ = sampler.sample_percent();
-    snapshot_stats(&mut sampler)
-}
-
-pub fn start_system_monitor(app: AppHandle, initially_active: bool) -> SystemController {
+pub fn start_system_monitor(
+    hwnd_raw: isize,
+    msg_id: u32,
+    initially_active: bool,
+) -> SystemController {
+    let latest = Arc::new(Mutex::new(SystemStats::default()));
     let (refresh_tx, refresh_rx) = std::sync::mpsc::channel::<()>();
     let active_flag = Arc::new(AtomicBool::new(initially_active));
+
+    let latest_ref = latest.clone();
     let active_ref = active_flag.clone();
 
     std::thread::spawn(move || {
@@ -224,31 +141,36 @@ pub fn start_system_monitor(app: AppHandle, initially_active: bool) -> SystemCon
         let _ = sampler.sample_percent();
         std::thread::sleep(Duration::from_millis(200));
 
-        let mut last_charging: Option<bool> = None;
-        let mut last_stats: Option<SystemStats> = None;
+        let mut last: Option<SystemStats> = None;
 
         loop {
             let active = active_ref.load(Ordering::Relaxed);
             if active {
-                let stats = snapshot_stats(&mut sampler);
-                if stats.has_battery {
-                    if let Some(prev) = last_charging {
-                        if prev != stats.is_charging {
-                            let _ = app.emit(
-                                "power-changed",
-                                PowerEvent {
-                                    is_charging: stats.is_charging,
-                                    battery_percent: stats.battery_percent,
-                                },
-                            );
-                        }
+                let (has_battery, battery_percent, is_charging) = read_power();
+                let cpu_percent = sampler.sample_percent();
+                let (ram_percent, ram_used_gb, ram_total_gb) = read_memory();
+                let stats = SystemStats {
+                    has_battery,
+                    battery_percent,
+                    is_charging,
+                    cpu_percent,
+                    ram_percent,
+                    ram_used_gb,
+                    ram_total_gb,
+                };
+                if last.as_ref() != Some(&stats) {
+                    last = Some(stats.clone());
+                    if let Ok(mut g) = latest_ref.lock() {
+                        *g = stats;
                     }
-                    last_charging = Some(stats.is_charging);
-                }
-
-                if last_stats.as_ref() != Some(&stats) {
-                    last_stats = Some(stats.clone());
-                    let _ = app.emit("system-stats", stats);
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            msg_id,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
 
@@ -263,6 +185,7 @@ pub fn start_system_monitor(app: AppHandle, initially_active: bool) -> SystemCon
     });
 
     SystemController {
+        latest,
         refresh_tx,
         active_flag,
     }

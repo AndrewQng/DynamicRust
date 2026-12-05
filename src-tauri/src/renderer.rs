@@ -1,0 +1,988 @@
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateDevice, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_CREATION_PROPERTIES, D2D1_DEBUG_LEVEL_NONE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_THREADING_MODE_SINGLE_THREADED,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_CREATE_FACTORY_FLAGS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Rgba {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Rgba {
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn u8(r: u8, g: u8, b: u8, a: f32) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a,
+        }
+    }
+
+    pub fn from_hex(hex: &str, a: f32) -> Self {
+        let s = hex.trim().trim_start_matches('#');
+        if s.len() == 6 {
+            let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(56);
+            let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(189);
+            let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(248);
+            return Self::u8(r, g, b, a);
+        }
+        Self::u8(56, 189, 248, a)
+    }
+
+    pub fn with_alpha(self, a: f32) -> Self {
+        Self { a, ..self }
+    }
+
+    pub fn to_d2d(self) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: self.a.clamp(0.0, 1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextFormatKey {
+    family: String,
+    size_tenths: u32,
+    weight: u16,
+    align: TextAlign,
+    wrap: bool,
+}
+
+pub struct DecodedArt {
+    pub bitmap: ID2D1Bitmap,
+    pub tint: Rgba,
+}
+
+pub struct NativeRenderer {
+    _d3d_device: ID3D11Device,
+    _d2d_device: ID2D1Device,
+    d2d_factory: ID2D1Factory1,
+    pub dc: ID2D1DeviceContext,
+    swap_chain: IDXGISwapChain1,
+    dcomp_device: IDCompositionDevice,
+    _dcomp_target: IDCompositionTarget,
+    _dcomp_visual: IDCompositionVisual,
+    dwrite: IDWriteFactory,
+    wic: IWICImagingFactory,
+    brush: ID2D1SolidColorBrush,
+    round_stroke: Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
+    format_cache: HashMap<TextFormatKey, IDWriteTextFormat>,
+    pub phys_w: u32,
+    pub phys_h: u32,
+    pub dpi: f32,
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+impl NativeRenderer {
+    pub fn new(hwnd: HWND, phys_w: u32, phys_h: u32, dpi: f32) -> Result<Self, String> {
+        unsafe {
+            let mut d3d_device = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_device),
+                None,
+                None,
+            )
+            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+            let d3d_device = d3d_device.ok_or("No D3D11 device")?;
+            let dxgi_device: IDXGIDevice = d3d_device
+                .cast()
+                .map_err(|e| format!("Cast IDXGIDevice failed: {e}"))?;
+
+            let d2d_device = D2D1CreateDevice(
+                &dxgi_device,
+                Some(&D2D1_CREATION_PROPERTIES {
+                    threadingMode: D2D1_THREADING_MODE_SINGLE_THREADED,
+                    debugLevel: D2D1_DEBUG_LEVEL_NONE,
+                    options: D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+                }),
+            )
+            .map_err(|e| format!("D2D1CreateDevice failed: {e}"))?;
+
+            let d2d_factory: ID2D1Factory1 = d2d_device
+                .GetFactory()
+                .map_err(|e| format!("GetFactory failed: {e}"))?
+                .cast()
+                .map_err(|e| format!("Cast ID2D1Factory1 failed: {e}"))?;
+
+            let dc = d2d_device
+                .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                .map_err(|e| format!("CreateDeviceContext failed: {e}"))?;
+            dc.SetDpi(dpi, dpi);
+
+            let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
+                .map_err(|e| format!("CreateDXGIFactory2 failed: {e}"))?;
+
+            let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: phys_w.max(64),
+                Height: phys_h.max(64),
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+
+            let swap_chain = dxgi_factory
+                .CreateSwapChainForComposition(&d3d_device, &sc_desc, None)
+                .map_err(|e| format!("CreateSwapChainForComposition failed: {e}"))?;
+
+            let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
+                .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
+            let dcomp_target = dcomp_device
+                .CreateTargetForHwnd(hwnd, true)
+                .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
+            let dcomp_visual = dcomp_device
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual failed: {e}"))?;
+            dcomp_visual
+                .SetContent(&swap_chain)
+                .map_err(|e| format!("SetContent failed: {e}"))?;
+            dcomp_target
+                .SetRoot(&dcomp_visual)
+                .map_err(|e| format!("SetRoot failed: {e}"))?;
+            dcomp_device
+                .Commit()
+                .map_err(|e| format!("DComp Commit failed: {e}"))?;
+
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
+
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("CoCreateInstance WIC failed: {e}"))?;
+
+            let brush = dc
+                .CreateSolidColorBrush(&Rgba::new(1.0, 1.0, 1.0, 1.0).to_d2d(), None)
+                .map_err(|e| format!("CreateSolidColorBrush failed: {e}"))?;
+
+            let round_stroke = ID2D1Factory::CreateStrokeStyle(
+                &d2d_factory,
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )
+            .ok();
+
+            let mut renderer = Self {
+                _d3d_device: d3d_device,
+                _d2d_device: d2d_device,
+                d2d_factory,
+                dc,
+                swap_chain,
+                dcomp_device,
+                _dcomp_target: dcomp_target,
+                _dcomp_visual: dcomp_visual,
+                dwrite,
+                wic,
+                brush,
+                round_stroke,
+                format_cache: HashMap::new(),
+                phys_w,
+                phys_h,
+                dpi,
+            };
+            renderer.bind_swapchain_target()?;
+            Ok(renderer)
+        }
+    }
+
+    fn bind_swapchain_target(&mut self) -> Result<(), String> {
+        unsafe {
+            let surface: IDXGISurface = self
+                .swap_chain
+                .GetBuffer(0)
+                .map_err(|e| format!("SwapChain GetBuffer failed: {e}"))?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                ..Default::default()
+            };
+            let target: ID2D1Bitmap1 = self
+                .dc
+                .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+                .map_err(|e| format!("CreateBitmapFromDxgiSurface failed: {e}"))?;
+            self.dc.SetTarget(&target);
+            self.dc.SetDpi(self.dpi, self.dpi);
+            Ok(())
+        }
+    }
+
+    pub fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: f32) {
+        let w = phys_w.max(64);
+        let h = phys_h.max(64);
+        if w == self.phys_w && h == self.phys_h && (dpi - self.dpi).abs() < 0.1 {
+            return;
+        }
+        self.phys_w = w;
+        self.phys_h = h;
+        self.dpi = dpi;
+        unsafe {
+            self.dc.SetTarget(None);
+            if self
+                .swap_chain
+                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
+                .is_ok()
+            {
+                let _ = self.bind_swapchain_target();
+                let _ = self.dcomp_device.Commit();
+            }
+        }
+    }
+
+    pub fn begin_frame(&self, sharpness: &str) {
+        unsafe {
+            self.dc.BeginDraw();
+            let mode = match sharpness {
+                "native" => D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
+                _ => D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            };
+            self.dc.SetTextAntialiasMode(mode);
+            self.dc.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+    }
+
+    pub fn end_frame(&self, vsync: bool) {
+        unsafe {
+            let _ = self.dc.EndDraw(None, None);
+            let sync = if vsync { 1 } else { 0 };
+            let _ = self.swap_chain.Present(sync, Default::default());
+        }
+    }
+
+    pub fn set_brush(&self, color: Rgba) {
+        unsafe {
+            self.brush.SetColor(&color.to_d2d());
+        }
+    }
+
+    pub fn fill_rounded_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgba) {
+        if w <= 0.0 || h <= 0.0 || color.a <= 0.001 {
+            return;
+        }
+        let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        self.set_brush(color);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            radiusX: rad,
+            radiusY: rad,
+        };
+        unsafe {
+            self.dc.FillRoundedRectangle(&rr, &self.brush);
+        }
+    }
+
+    pub fn draw_rounded_rect(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        stroke: f32,
+        color: Rgba,
+    ) {
+        if w <= 0.0 || h <= 0.0 || color.a <= 0.001 {
+            return;
+        }
+        let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        self.set_brush(color);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            radiusX: rad,
+            radiusY: rad,
+        };
+        unsafe {
+            self.dc.DrawRoundedRectangle(&rr, &self.brush, stroke, None);
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: Rgba) {
+        if r <= 0.0 || color.a <= 0.001 {
+            return;
+        }
+        self.set_brush(color);
+        let el = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe {
+            self.dc.FillEllipse(&el, &self.brush);
+        }
+    }
+
+    pub fn draw_circle(&self, cx: f32, cy: f32, r: f32, stroke: f32, color: Rgba) {
+        if r <= 0.0 || color.a <= 0.001 {
+            return;
+        }
+        self.set_brush(color);
+        let el = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe {
+            self.dc.DrawEllipse(&el, &self.brush, stroke, None);
+        }
+    }
+
+    pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, color: Rgba) {
+        self.set_brush(color);
+        unsafe {
+            self.dc.DrawLine(
+                D2D_POINT_2F { x: x1, y: y1 },
+                D2D_POINT_2F { x: x2, y: y2 },
+                &self.brush,
+                stroke,
+                self.round_stroke.as_ref(),
+            );
+        }
+    }
+
+    pub fn fill_triangle(&self, p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), color: Rgba) {
+        unsafe {
+            let Ok(geo) = self.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            sink.BeginFigure(D2D_POINT_2F { x: p1.0, y: p1.1 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(D2D_POINT_2F { x: p2.0, y: p2.1 });
+            sink.AddLine(D2D_POINT_2F { x: p3.0, y: p3.1 });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            self.set_brush(color);
+            self.dc.FillGeometry(&geo, &self.brush, None);
+        }
+    }
+
+    pub fn push_rect_clip(&self, x: f32, y: f32, w: f32, h: f32) {
+        unsafe {
+            self.dc.PushAxisAlignedClip(
+                &D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+        }
+    }
+
+    pub fn pop_rect_clip(&self) {
+        unsafe {
+            self.dc.PopAxisAlignedClip();
+        }
+    }
+
+    /// Draws the signature multi-layer Apple Liquid Glass capsule purely on GPU via Direct2D gradients!
+    pub fn draw_liquid_capsule(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        preset: &str,
+        glass_alpha: f32,
+        specular: f32,
+        ambient_tint: Option<Rgba>,
+    ) {
+        let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
+
+        // 1. Soft GPU drop shadow rings (crisp, zero blur pass!)
+        self.fill_rounded_rect(x - 3.0, y + 6.0, w + 6.0, h + 6.0, rad + 4.0, Rgba::new(0.0, 0.0, 0.0, 0.14));
+        self.fill_rounded_rect(x - 1.5, y + 3.0, w + 3.0, h + 3.0, rad + 2.0, Rgba::new(0.0, 0.0, 0.0, 0.22));
+
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            radiusX: rad,
+            radiusY: rad,
+        };
+
+        let alpha = glass_alpha.clamp(0.20, 0.92);
+        let spec = specular.clamp(0.0, 1.0);
+
+        let (c_top, c_mid, c_bot) = match preset {
+            "frosted" => (
+                Rgba::u8(50, 62, 82, (alpha + 0.28).min(0.95)),
+                Rgba::u8(30, 38, 54, (alpha + 0.34).min(0.96)),
+                Rgba::u8(20, 26, 38, (alpha + 0.38).min(0.97)),
+            ),
+            "smoked" => (
+                Rgba::u8(24, 26, 34, (alpha + 0.42).min(0.97)),
+                Rgba::u8(12, 14, 20, (alpha + 0.46).min(0.98)),
+                Rgba::u8(7, 9, 13, (alpha + 0.48).min(0.99)),
+            ),
+            "crystal" => (
+                Rgba::u8(36, 52, 76, (alpha + 0.14).min(0.90)),
+                Rgba::u8(18, 28, 46, (alpha + 0.22).min(0.93)),
+                Rgba::u8(10, 16, 28, (alpha + 0.28).min(0.95)),
+            ),
+            _ => (
+                // "liquid"
+                Rgba::u8(24, 34, 52, (alpha + 0.28).min(0.95)),
+                Rgba::u8(12, 18, 30, (alpha + 0.36).min(0.96)),
+                Rgba::u8(8, 12, 22, (alpha + 0.42).min(0.97)),
+            ),
+        };
+
+        unsafe {
+            // 2. Base glass gradient fill
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: c_top.to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.55,
+                    color: c_mid.to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: c_bot.to_d2d(),
+                },
+            ];
+            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x, y },
+                    endPoint: D2D_POINT_2F {
+                        x: x + w * 0.35,
+                        y: y + h,
+                    },
+                };
+                if let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &sc) {
+                    self.dc.FillRoundedRectangle(&rr, &brush);
+                }
+            }
+
+            // 3. Optional ambient artwork glow radial tint
+            if let Some(tint) = ambient_tint {
+                let amb_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: tint.with_alpha(0.24).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.65,
+                        color: tint.with_alpha(0.06).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: tint.with_alpha(0.0).to_d2d(),
+                    },
+                ];
+                if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.dc,
+                    &amb_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: D2D_POINT_2F {
+                            x: x + w * 0.22,
+                            y: y + h * 0.38,
+                        },
+                        gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                        radiusX: w * 0.65,
+                        radiusY: h * 0.85,
+                    };
+                    if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, &sc) {
+                        self.dc.FillRoundedRectangle(&rr, &brush);
+                    }
+                }
+            }
+
+            // 4. Top convex specular sheen
+            if spec > 0.02 {
+                let sheen_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: Rgba::new(1.0, 1.0, 1.0, 0.20 * spec).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.45,
+                        color: Rgba::u8(140, 210, 255, 0.05 * spec).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d(),
+                    },
+                ];
+                if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.dc,
+                    &sheen_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: D2D_POINT_2F {
+                            x: x + w * 0.5,
+                            y: y - h * 0.08,
+                        },
+                        gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                        radiusX: w * 0.58,
+                        radiusY: (h * 0.55).max(26.0),
+                    };
+                    if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, &sc) {
+                        self.dc.FillRoundedRectangle(&rr, &brush);
+                    }
+                }
+
+                // 5. Crisp diagonal specular rim border
+                let rim_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: Rgba::new(1.0, 1.0, 1.0, 0.52 * spec).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.35,
+                        color: Rgba::new(1.0, 1.0, 1.0, 0.14 * spec).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.78,
+                        color: Rgba::u8(165, 228, 255, 0.24 * spec).to_d2d(),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: Rgba::new(1.0, 1.0, 1.0, 0.38 * spec).to_d2d(),
+                    },
+                ];
+                if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.dc,
+                    &rim_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let lprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F { x, y },
+                        endPoint: D2D_POINT_2F { x: x + w, y: y + h },
+                    };
+                    if let Ok(brush) = self.dc.CreateLinearGradientBrush(&lprops, None, &sc) {
+                        self.dc.DrawRoundedRectangle(&rr, &brush, 1.15, None);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn draw_rounded_bitmap(
+        &self,
+        bitmap: &ID2D1Bitmap,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+    ) {
+        unsafe {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                radiusX: r,
+                radiusY: r,
+            };
+            let Ok(geom) = self.d2d_factory.CreateRoundedRectangleGeometry(&rr) else {
+                return;
+            };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rr.rect,
+                geometricMask: std::mem::ManuallyDrop::new(Some(geom.into())),
+                maskAntialiasMode:
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: windows_numerics_identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.PushLayer(&params, None);
+            ID2D1RenderTarget::DrawBitmap(
+                &self.dc,
+                bitmap,
+                Some(&rr.rect),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+            self.dc.PopLayer();
+            // Explicitly drop ManuallyDrop geometricMask
+            let mut params = params;
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
+        }
+    }
+
+    /// Decodes raw PNG/JPEG/WebP album artwork bytes straight into a GPU ID2D1Bitmap + dominant tint color.
+    pub fn decode_art(&self, bytes: &[u8]) -> Option<DecodedArt> {
+        unsafe {
+            let stream = self.wic.CreateStream().ok()?;
+            stream.InitializeFromMemory(bytes).ok()?;
+            let decoder = self
+                .wic
+                .CreateDecoderFromStream(
+                    &stream,
+                    std::ptr::null(),
+                    WICDecodeMetadataCacheOnDemand,
+                )
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let converter = self.wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &frame,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeMedianCut,
+                )
+                .ok()?;
+
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let _ = converter.GetSize(&mut w, &mut h);
+            let tint = if w > 0 && h > 0 && w <= 2048 && h <= 2048 {
+                let stride = w * 4;
+                let mut pixels = vec![0u8; (stride * h) as usize];
+                if converter.CopyPixels(std::ptr::null(), stride, &mut pixels).is_ok() {
+                    sample_average_tint(&pixels, w, h)
+                } else {
+                    Rgba::u8(56, 189, 248, 1.0)
+                }
+            } else {
+                Rgba::u8(56, 189, 248, 1.0)
+            };
+
+            let bitmap = self.dc.CreateBitmapFromWicBitmap(&converter, None).ok()?;
+            Some(DecodedArt {
+                bitmap: bitmap.into(),
+                tint,
+            })
+        }
+    }
+
+    fn get_text_format(
+        &mut self,
+        family: &str,
+        size: f32,
+        weight: u16,
+        align: TextAlign,
+        wrap: bool,
+    ) -> Option<IDWriteTextFormat> {
+        let key = TextFormatKey {
+            family: family.to_string(),
+            size_tenths: (size * 10.0).round() as u32,
+            weight,
+            align,
+            wrap,
+        };
+        if let Some(fmt) = self.format_cache.get(&key) {
+            return Some(fmt.clone());
+        }
+        if self.format_cache.len() > 64 {
+            self.format_cache.clear();
+        }
+
+        let wide_family = to_wide(if family.trim().is_empty() {
+            "Segoe UI Variable Text"
+        } else {
+            family.trim()
+        });
+        let wide_locale = to_wide("en-US");
+
+        unsafe {
+            let fmt = self
+                .dwrite
+                .CreateTextFormat(
+                    PCWSTR(wide_family.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT(weight.clamp(100, 900) as i32),
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size.max(8.0),
+                    PCWSTR(wide_locale.as_ptr()),
+                )
+                .ok()?;
+
+            let ta = match align {
+                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            };
+            let _ = fmt.SetTextAlignment(ta);
+            let _ = fmt.SetParagraphAlignment(if wrap {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            });
+            let _ = fmt.SetWordWrapping(if wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            });
+
+            if !wrap {
+                if let Ok(ellipsis) = self.dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                    let trim = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    let _ = fmt.SetTrimming(&trim, &ellipsis);
+                }
+            }
+
+            self.format_cache.insert(key, fmt.clone());
+            Some(fmt)
+        }
+    }
+
+    pub fn measure_text_width(&mut self, text: &str, family: &str, size: f32, weight: u16) -> f32 {
+        let Some(fmt) = self.get_text_format(family, size, weight, TextAlign::Left, false) else {
+            return text.len() as f32 * size * 0.55;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout): Result<IDWriteTextLayout, _> =
+                self.dwrite.CreateTextLayout(&wide, &fmt, 2000.0, 100.0)
+            else {
+                return text.len() as f32 * size * 0.55;
+            };
+            let mut metrics = Default::default();
+            if layout.GetMetrics(&mut metrics).is_ok() {
+                return metrics.widthIncludingTrailingWhitespace;
+            }
+        }
+        text.len() as f32 * size * 0.55
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        crisp_shadow: bool,
+    ) {
+        if text.is_empty() || w <= 1.0 || h <= 1.0 || color.a <= 0.001 {
+            return;
+        }
+        let Some(fmt) = self.get_text_format(family, size, weight, align, false) else {
+            return;
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            // Pixel-snap text origin for razor-sharp DirectWrite glyph edges
+            let sx = x.round();
+            let sy = y.round();
+            if crisp_shadow {
+                self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.38 * color.a));
+                let shadow_rect = D2D_RECT_F {
+                    left: sx,
+                    top: sy + 0.85,
+                    right: sx + w,
+                    bottom: sy + h + 0.85,
+                };
+                self.dc.DrawText(
+                    &wide,
+                    &fmt,
+                    &shadow_rect,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            self.set_brush(color);
+            let rect = D2D_RECT_F {
+                left: sx,
+                top: sy,
+                right: sx + w,
+                bottom: sy + h,
+            };
+            self.dc.DrawText(
+                &wide,
+                &fmt,
+                &rect,
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
+fn windows_numerics_identity() -> windows::Foundation::Numerics::Matrix3x2 {
+    windows::Foundation::Numerics::Matrix3x2 {
+        M11: 1.0,
+        M12: 0.0,
+        M21: 0.0,
+        M22: 1.0,
+        M31: 0.0,
+        M32: 0.0,
+    }
+}
+
+fn sample_average_tint(pixels: &[u8], w: u32, h: u32) -> Rgba {
+    let step_x = (w / 12).max(1);
+    let step_y = (h / 12).max(1);
+    let mut r_sum = 0u64;
+    let mut g_sum = 0u64;
+    let mut b_sum = 0u64;
+    let mut count = 0u64;
+    let mut y = 0;
+    while y < h {
+        let mut x = 0;
+        while x < w {
+            let idx = ((y * w + x) * 4) as usize;
+            if idx + 3 < pixels.len() {
+                b_sum += pixels[idx] as u64;
+                g_sum += pixels[idx + 1] as u64;
+                r_sum += pixels[idx + 2] as u64;
+                count += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if count == 0 {
+        return Rgba::u8(56, 189, 248, 1.0);
+    }
+    Rgba::new(
+        (r_sum as f32 / count as f32) / 255.0,
+        (g_sum as f32 / count as f32) / 255.0,
+        (b_sum as f32 / count as f32) / 255.0,
+        1.0,
+    )
+}
+
+#[allow(dead_code)]
+pub fn rect_size(r: RECT) -> (u32, u32) {
+    ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
+}

@@ -16,20 +16,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Build standalone Windows executable
-        run: npx tauri build --no-bundle
+      - name: Build native Windows executable
+        run: cargo build --release --manifest-path src-tauri/Cargo.toml
 
       - name: Rename portable binary
         shell: pwsh

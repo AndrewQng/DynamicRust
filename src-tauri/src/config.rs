@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -132,8 +131,6 @@ impl Default for AppConfig {
         }
     }
 }
-
-pub struct ConfigState(pub Mutex<AppConfig>);
 
 fn config_file_path() -> PathBuf {
     let base = std::env::var("APPDATA")
