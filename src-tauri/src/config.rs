@@ -17,18 +17,16 @@ pub struct QuickApp {
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
     pub glass_preset: String,       // "liquid" | "frosted" | "smoked" | "crystal"
-    pub blur_strength: u32,         // 8..32
-    pub glass_opacity: f32,         // 0.12..0.85
+    pub glass_opacity: f32,         // 0.20..0.88
     pub specular_intensity: f32,    // 0.0..1.0
-    pub refraction_enabled: bool,
-    pub live_backdrop: bool,
-    pub backdrop_fps: u32,          // 4..20
     pub accent_color: String,       // hex color
     pub dock_position: String,      // "top-center" | "top-left" | "top-right"
-    pub top_offset: i32,            // 0..80
-    pub horizontal_offset: i32,     // -400..400
-    pub scale: f32,                 // 0.85..1.25
-    pub auto_collapse_ms: u32,      // 2000..15000 (0 = disabled)
+    pub top_offset: i32,            // 0..60
+    pub horizontal_offset: i32,     // -300..300
+    pub scale: f32,                 // 0.85..1.15
+    pub hover_to_open: bool,        // auto-expand on hover
+    pub hover_open_delay_ms: u32,   // 100..600
+    pub auto_collapse_ms: u32,      // 0..12000
     pub clock_24h: bool,
     pub show_clock: bool,
     pub show_battery: bool,
@@ -36,6 +34,14 @@ pub struct AppConfig {
     pub show_media_in_idle: bool,
     pub show_volume_hud: bool,
     pub ambient_glow: bool,
+    pub enable_island: bool,
+    pub enable_dock: bool,
+    pub dock_bottom_offset: i32,    // 4..56
+    pub dock_icon_size: u32,        // 36..56
+    pub dock_magnification: f32,    // 1.0..1.55
+    pub dock_show_running_apps: bool,
+    pub dock_show_dynamic_pill: bool,
+    pub auto_hide_win_taskbar: bool,
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -44,18 +50,16 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             glass_preset: "liquid".to_string(),
-            blur_strength: 18,
-            glass_opacity: 0.34,
-            specular_intensity: 0.82,
-            refraction_enabled: true,
-            live_backdrop: true,
-            backdrop_fps: 12,
+            glass_opacity: 0.46,
+            specular_intensity: 0.86,
             accent_color: "#38bdf8".to_string(),
             dock_position: "top-center".to_string(),
             top_offset: 10,
             horizontal_offset: 0,
             scale: 1.0,
-            auto_collapse_ms: 4800,
+            hover_to_open: true,
+            hover_open_delay_ms: 220,
+            auto_collapse_ms: 1100,
             clock_24h: true,
             show_clock: true,
             show_battery: true,
@@ -63,6 +67,14 @@ impl Default for AppConfig {
             show_media_in_idle: true,
             show_volume_hud: true,
             ambient_glow: true,
+            enable_island: true,
+            enable_dock: true,
+            dock_bottom_offset: 10,
+            dock_icon_size: 46,
+            dock_magnification: 1.36,
+            dock_show_running_apps: true,
+            dock_show_dynamic_pill: true,
+            auto_hide_win_taskbar: true,
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),
@@ -90,20 +102,6 @@ impl Default for AppConfig {
                     target: "taskmgr.exe".to_string(),
                     icon: "activity".to_string(),
                     color: "#34d399".to_string(),
-                },
-                QuickApp {
-                    id: "calc".to_string(),
-                    name: "Calc".to_string(),
-                    target: "calc.exe".to_string(),
-                    icon: "calculator".to_string(),
-                    color: "#fb923c".to_string(),
-                },
-                QuickApp {
-                    id: "settings".to_string(),
-                    name: "Win Settings".to_string(),
-                    target: "ms-settings:".to_string(),
-                    icon: "sliders".to_string(),
-                    color: "#60a5fa".to_string(),
                 },
             ],
         }

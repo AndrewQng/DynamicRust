@@ -1,24 +1,47 @@
 mod audio;
 mod backdrop;
-mod clipboard;
 mod config;
+mod dock;
 mod hit_test;
 mod launcher;
 mod media;
 mod system;
 
 use audio::VolumeState;
-use clipboard::{ClipboardItem, ClipboardState};
 use config::{AppConfig, ConfigState};
+use dock::{DockState, DockWindowItem};
 use hit_test::{HitRect, HitTestState};
+use launcher::InstalledApp;
 use media::{MediaCommand, MediaController, MediaInfo};
-use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use sysinfo::System;
-use system::SystemStats;
-use tauri::ipc::Response;
+use system::{SystemController, SystemStats};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+
+struct InstalledAppsCache(Arc<Mutex<Vec<InstalledApp>>>);
+
+fn apply_config_to_windows(app: &AppHandle, cfg: &AppConfig) {
+    if let Some(island) = app.get_webview_window("island") {
+        backdrop::position_island_window(&island, cfg);
+        if cfg.enable_island {
+            let _ = island.show();
+        } else {
+            let _ = island.hide();
+        }
+    }
+    if let Some(dock_win) = app.get_webview_window("dock") {
+        backdrop::position_dock_window(&dock_win, cfg);
+        if cfg.enable_dock {
+            let _ = dock_win.show();
+        } else {
+            let _ = dock_win.hide();
+        }
+    }
+    let _ = dock::set_taskbar_autohide(cfg.auto_hide_win_taskbar);
+}
 
 #[tauri::command]
 fn get_config(state: State<ConfigState>) -> AppConfig {
@@ -35,9 +58,8 @@ fn save_config(
     if let Ok(mut guard) = state.0.lock() {
         *guard = new_config.clone();
     }
-    if let Some(window) = app.get_webview_window("island") {
-        backdrop::position_island_window(&window, &new_config);
-    }
+    apply_config_to_windows(&app, &new_config);
+    let _ = app.emit("config-synced", new_config.clone());
     Ok(new_config)
 }
 
@@ -48,9 +70,8 @@ fn reset_config(app: AppHandle, state: State<ConfigState>) -> Result<AppConfig, 
     if let Ok(mut guard) = state.0.lock() {
         *guard = default_cfg.clone();
     }
-    if let Some(window) = app.get_webview_window("island") {
-        backdrop::position_island_window(&window, &default_cfg);
-    }
+    apply_config_to_windows(&app, &default_cfg);
+    let _ = app.emit("config-synced", default_cfg.clone());
     Ok(default_cfg)
 }
 
@@ -101,29 +122,29 @@ fn get_system_stats() -> SystemStats {
 }
 
 #[tauri::command]
-fn get_clipboard_history(state: State<ClipboardState>) -> Vec<ClipboardItem> {
-    state.items.lock().map(|g| g.clone()).unwrap_or_default()
+fn get_brightness() -> Option<u32> {
+    launcher::get_brightness()
 }
 
 #[tauri::command]
-fn copy_clipboard_item(text: String) -> Result<(), String> {
-    clipboard::copy_text_to_clipboard(&text)
+fn set_brightness(level: u32) -> Result<(), String> {
+    launcher::set_brightness(level)
 }
 
 #[tauri::command]
-fn clear_clipboard_history(app: AppHandle, state: State<ClipboardState>) {
-    if let Ok(mut guard) = state.items.lock() {
-        guard.clear();
-        let _ = app.emit("clipboard-updated", guard.clone());
+fn get_installed_apps(cache: State<InstalledAppsCache>) -> Vec<InstalledApp> {
+    if let Ok(mut guard) = cache.0.lock() {
+        if guard.is_empty() {
+            *guard = launcher::scan_installed_apps();
+        }
+        return guard.clone();
     }
+    launcher::scan_installed_apps()
 }
 
 #[tauri::command]
-fn remove_clipboard_item(app: AppHandle, state: State<ClipboardState>, id: String) {
-    if let Ok(mut guard) = state.items.lock() {
-        guard.retain(|item| item.id != id);
-        let _ = app.emit("clipboard-updated", guard.clone());
-    }
+fn power_action(action: String) -> Result<(), String> {
+    launcher::run_power_action(&action)
 }
 
 #[tauri::command]
@@ -132,84 +153,202 @@ fn launch_app(target: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn update_hit_rects(state: State<HitTestState>, rects: Vec<HitRect>) {
-    if let Ok(mut guard) = state.rects.lock() {
-        *guard = rects;
-    }
+fn get_dock_windows(state: State<DockState>) -> Vec<DockWindowItem> {
+    state.windows.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
 #[tauri::command]
-fn set_focusable(app: AppHandle, focusable: bool) {
-    if let Some(window) = app.get_webview_window("island") {
+fn focus_dock_window(state: State<DockState>, hwnd: isize) -> Result<(), String> {
+    let res = dock::focus_window(hwnd);
+    let tx = state.refresh_tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(55));
+        let _ = tx.send(());
+    });
+    res
+}
+
+#[tauri::command]
+fn close_dock_window(state: State<DockState>, hwnd: isize) -> Result<(), String> {
+    let res = dock::close_window(hwnd);
+    let tx = state.refresh_tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let _ = tx.send(());
+    });
+    res
+}
+
+#[tauri::command]
+fn toggle_show_desktop(state: State<DockState>) -> Result<(), String> {
+    let res = dock::toggle_show_desktop();
+    let tx = state.refresh_tx.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let _ = tx.send(());
+    });
+    res
+}
+
+#[tauri::command]
+fn shell_action(sys_ctrl: State<SystemController>, action: String) -> Result<(), String> {
+    let res = dock::trigger_shell_action(&action);
+    if action == "switch_lang" {
+        let tx = sys_ctrl.refresh_tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(160));
+            let _ = tx.send(());
+        });
+    }
+    res
+}
+
+#[tauri::command]
+fn open_studio(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("island") {
+        let _ = win.show();
+    }
+    let _ = app.emit("open-settings", ());
+}
+
+#[tauri::command]
+fn update_hit_rects(state: State<HitTestState>, label: String, rects: Vec<HitRect>) {
+    if let Ok(mut guard) = state.windows.lock() {
+        guard.insert(label, rects);
+    }
+    state.dirty.store(true, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn set_focusable(app: AppHandle, label: Option<String>, focusable: bool) {
+    let win_label = label.unwrap_or_else(|| "island".to_string());
+    if let Some(window) = app.get_webview_window(&win_label) {
         backdrop::set_window_focusable(&window, focusable);
     }
 }
 
 #[tauri::command]
-fn capture_backdrop(app: AppHandle, width: u32, height: u32) -> Result<Response, String> {
-    let window = app
-        .get_webview_window("island")
-        .ok_or_else(|| "Island window not found".to_string())?;
-    let bytes = backdrop::capture_window_backdrop(&window, width, height)?;
-    Ok(Response::new(bytes))
-}
-
-#[tauri::command]
 fn quit_app(app: AppHandle) {
+    let _ = dock::set_taskbar_autohide(false);
     app.exit(0);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Failsafe: if the app ever panics unexpectedly, ALWAYS restore the Windows Taskbar!
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = dock::set_taskbar_autohide(false);
+        prev_hook(info);
+    }));
+
     let initial_config = config::load_config();
     let hit_state = HitTestState::new();
-    let hit_rects_ref = hit_state.rects.clone();
+    let hit_map_ref = hit_state.windows.clone();
+    let hit_dirty_ref = hit_state.dirty.clone();
+    let apps_cache_arc = Arc::new(Mutex::new(Vec::<InstalledApp>::new()));
+    let apps_cache_warmup = apps_cache_arc.clone();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(ConfigState(Mutex::new(initial_config.clone())))
+        .manage(InstalledAppsCache(apps_cache_arc))
         .manage(hit_state)
         .setup(move |app| {
             let handle = app.handle().clone();
 
+            // Pre-scan installed Start Menu apps + 64px HD icons asynchronously at startup
+            let warmup_handle = handle.clone();
+            std::thread::spawn(move || {
+                let apps = launcher::scan_installed_apps();
+                if let Ok(mut guard) = apps_cache_warmup.lock() {
+                    *guard = apps.clone();
+                }
+                let _ = warmup_handle.emit("installed-apps-ready", apps);
+            });
+
             let media_ctrl = media::start_media_service(handle.clone());
             app.manage(media_ctrl);
 
-            let clip_state = clipboard::start_clipboard_monitor(handle.clone());
-            app.manage(clip_state);
+            let dock_state = dock::start_dock_monitor(handle.clone());
+            app.manage(dock_state);
+
+            let sys_ctrl = system::start_system_monitor(handle.clone());
+            app.manage(sys_ctrl);
 
             audio::start_volume_monitor(handle.clone());
-            system::start_system_monitor(handle.clone());
-            hit_test::start_hit_test_loop(handle.clone(), hit_rects_ref);
+            hit_test::start_hit_test_loop(handle.clone(), hit_map_ref, hit_dirty_ref);
 
-            if let Some(window) = app.get_webview_window("island") {
-                backdrop::configure_overlay_window(&window);
-                backdrop::position_island_window(&window, &initial_config);
+            if let Some(island) = app.get_webview_window("island") {
+                backdrop::configure_overlay_window(&island);
+                backdrop::position_island_window(&island, &initial_config);
+                if !initial_config.enable_island {
+                    let _ = island.hide();
+                }
             }
 
-            // Build native System Tray
-            let toggle_item =
-                MenuItem::with_id(app, "toggle", "Show / Hide Island", true, None::<&str>)?;
+            if let Some(dock_win) = app.get_webview_window("dock") {
+                backdrop::configure_overlay_window(&dock_win);
+                backdrop::position_dock_window(&dock_win, &initial_config);
+                if !initial_config.enable_dock {
+                    let _ = dock_win.hide();
+                }
+            }
+
+            if initial_config.auto_hide_win_taskbar {
+                let _ = dock::set_taskbar_autohide(true);
+            }
+
+            let toggle_island_item =
+                MenuItem::with_id(app, "toggle_island", "Show / Hide Top Island", true, None::<&str>)?;
+            let toggle_dock_item =
+                MenuItem::with_id(app, "toggle_dock", "Show / Hide macOS Dock", true, None::<&str>)?;
+            let restore_tb_item =
+                MenuItem::with_id(app, "restore_taskbar", "Restore Windows Taskbar", true, None::<&str>)?;
             let settings_item =
                 MenuItem::with_id(app, "settings", "Customize Dynamic Rust", true, None::<&str>)?;
-            let recenter_item =
-                MenuItem::with_id(app, "recenter", "Reset Position", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit Dynamic Rust", true, None::<&str>)?;
+            let quit_item =
+                MenuItem::with_id(app, "quit", "Quit Dynamic Rust", true, None::<&str>)?;
 
             let menu = Menu::with_items(
                 app,
-                &[&toggle_item, &settings_item, &recenter_item, &quit_item],
+                &[
+                    &toggle_island_item,
+                    &toggle_dock_item,
+                    &restore_tb_item,
+                    &settings_item,
+                    &quit_item,
+                ],
             )?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("Dynamic Rust — Liquid Glass Island")
+                .tooltip("Dynamic Rust — Island & macOS Glass Dock")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "toggle" => {
+                    "toggle_island" => {
                         if let Some(win) = app.get_webview_window("island") {
                             if win.is_visible().unwrap_or(true) {
                                 let _ = win.hide();
                             } else {
                                 let _ = win.show();
+                            }
+                        }
+                    }
+                    "toggle_dock" => {
+                        if let Some(win) = app.get_webview_window("dock") {
+                            if win.is_visible().unwrap_or(true) {
+                                let _ = win.hide();
+                            } else {
+                                let _ = win.show();
+                            }
+                        }
+                    }
+                    "restore_taskbar" => {
+                        let _ = dock::set_taskbar_autohide(false);
+                        if let Some(cfg_state) = app.try_state::<ConfigState>() {
+                            if let Ok(mut cfg) = cfg_state.0.lock() {
+                                cfg.auto_hide_win_taskbar = false;
+                                let _ = config::save_config(&cfg);
+                                let _ = app.emit("config-synced", cfg.clone());
                             }
                         }
                     }
@@ -219,21 +358,8 @@ pub fn run() {
                             let _ = app.emit("open-settings", ());
                         }
                     }
-                    "recenter" => {
-                        if let Some(win) = app.get_webview_window("island") {
-                            if let Some(cfg_state) = app.try_state::<ConfigState>() {
-                                if let Ok(mut cfg) = cfg_state.0.lock() {
-                                    cfg.dock_position = "top-center".to_string();
-                                    cfg.horizontal_offset = 0;
-                                    cfg.top_offset = 10;
-                                    let _ = config::save_config(&cfg);
-                                    backdrop::position_island_window(&win, &cfg);
-                                    let _ = app.emit("config-synced", cfg.clone());
-                                }
-                            }
-                        }
-                    }
                     "quit" => {
+                        let _ = dock::set_taskbar_autohide(false);
                         app.exit(0);
                     }
                     _ => {}
@@ -271,16 +397,27 @@ pub fn run() {
             adjust_volume,
             toggle_mute,
             get_system_stats,
-            get_clipboard_history,
-            copy_clipboard_item,
-            clear_clipboard_history,
-            remove_clipboard_item,
+            get_brightness,
+            set_brightness,
+            get_installed_apps,
+            power_action,
             launch_app,
+            get_dock_windows,
+            focus_dock_window,
+            close_dock_window,
+            toggle_show_desktop,
+            shell_action,
+            open_studio,
             update_hit_rects,
             set_focusable,
-            capture_backdrop,
             quit_app,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Dynamic Rust");
+        .build(tauri::generate_context!())
+        .expect("error while building Dynamic Rust");
+
+    app.run(|_app_handle, event| {
+        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+            let _ = dock::set_taskbar_autohide(false);
+        }
+    });
 }

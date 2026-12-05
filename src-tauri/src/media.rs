@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaInfo {
     pub has_session: bool,
@@ -38,7 +38,7 @@ mod win_media {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use std::sync::mpsc::Receiver;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use tauri::{AppHandle, Emitter};
     use windows::Media::Control::{
         GlobalSystemMediaTransportControlsSession,
@@ -46,12 +46,30 @@ mod win_media {
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     };
     use windows::Storage::Streams::DataReader;
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+        VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    };
+
+    fn current_winrt_ticks() -> i64 {
+        let dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        (dur.as_secs() as i64 + 11_644_473_600) * 10_000_000 + (dur.subsec_nanos() as i64 / 100)
+    }
 
     fn prettify_app_id(raw: &str) -> String {
         let lower = raw.to_lowercase();
         if lower.contains("spotify") {
             return "Spotify".to_string();
+        }
+        if lower.contains("coccoc") || lower.contains("browser.exe") {
+            return "Cốc Cốc".to_string();
         }
         if lower.contains("chrome") {
             return "Chrome".to_string();
@@ -65,14 +83,23 @@ mod win_media {
         if lower.contains("brave") {
             return "Brave".to_string();
         }
+        if lower.contains("opera") {
+            return "Opera".to_string();
+        }
+        if lower.contains("vivaldi") {
+            return "Vivaldi".to_string();
+        }
+        if lower.contains("zen") {
+            return "Zen".to_string();
+        }
         if lower.contains("vlc") {
             return "VLC".to_string();
         }
         if lower.contains("applemusic") || lower.contains("itunes") {
             return "Apple Music".to_string();
         }
-        if lower.contains("music") {
-            return "Music".to_string();
+        if lower.contains("youtube") {
+            return "YouTube".to_string();
         }
         let cleaned = raw
             .split('!')
@@ -89,14 +116,94 @@ mod win_media {
         }
     }
 
-    fn read_thumbnail(
-        session: &GlobalSystemMediaTransportControlsSession,
-    ) -> Option<String> {
+    fn send_hardware_media_key(vk: VIRTUAL_KEY) {
+        let inputs = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        unsafe {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    fn detect_youtube_window_fallback() -> Option<MediaInfo> {
+        struct YtSearch {
+            found: Option<(String, String)>,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut YtSearch);
+            if ctx.found.is_some() || !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 8 {
+                return BOOL(1);
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let copied = GetWindowTextW(hwnd, &mut buf);
+            if copied <= 0 {
+                return BOOL(1);
+            }
+            let title = String::from_utf16_lossy(&buf[..copied as usize]);
+            if let Some(pos) = title.find(" - YouTube Music") {
+                let song = title[..pos].trim().to_string();
+                if !song.is_empty() {
+                    ctx.found = Some((song, "YouTube Music".to_string()));
+                    return BOOL(0);
+                }
+            } else if let Some(pos) = title.find(" - YouTube") {
+                let song = title[..pos].trim().to_string();
+                if !song.is_empty() {
+                    ctx.found = Some((song, "YouTube".to_string()));
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+
+        let mut search = YtSearch { found: None };
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut search as *mut _ as isize));
+        }
+
+        search.found.map(|(song, source)| MediaInfo {
+            has_session: true,
+            is_playing: true,
+            title: song,
+            artist: "YouTube Browser Tab".to_string(),
+            album: String::new(),
+            app_name: source,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            thumbnail: None,
+            session_index: 0,
+            session_count: 1,
+        })
+    }
+
+    fn read_thumbnail(session: &GlobalSystemMediaTransportControlsSession) -> Option<String> {
         let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
         let thumb_ref = props.Thumbnail().ok()?;
         let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
         let size = stream.Size().ok()?;
-        if size == 0 || size > 3_000_000 {
+        if size == 0 || size > 3_500_000 {
             return None;
         }
         let reader = DataReader::CreateDataReader(&stream).ok()?;
@@ -119,35 +226,31 @@ mod win_media {
     fn pick_session(
         manager: &GlobalSystemMediaTransportControlsSessionManager,
         pinned_index: &mut Option<usize>,
-    ) -> (Option<GlobalSystemMediaTransportControlsSession>, usize, usize) {
-        let sessions = match manager.GetSessions() {
-            Ok(s) => s,
-            Err(_) => return (None, 0, 0),
-        };
+    ) -> Result<(Option<GlobalSystemMediaTransportControlsSession>, usize, usize), ()> {
+        let sessions = manager.GetSessions().map_err(|_| ())?;
         let count = sessions.Size().unwrap_or(0) as usize;
         if count == 0 {
             *pinned_index = None;
-            return (None, 0, 0);
+            return Ok((None, 0, 0));
         }
 
         if let Some(idx) = *pinned_index {
             if idx < count {
                 if let Ok(s) = sessions.GetAt(idx as u32) {
-                    return (Some(s), idx, count);
+                    return Ok((Some(s), idx, count));
                 }
             } else {
                 *pinned_index = None;
             }
         }
 
-        // Prefer currently playing session, else current session, else index 0
         for i in 0..count {
             if let Ok(s) = sessions.GetAt(i as u32) {
                 if let Ok(info) = s.GetPlaybackInfo() {
                     if info.PlaybackStatus().ok()
                         == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
                     {
-                        return (Some(s), i, count);
+                        return Ok((Some(s), i, count));
                     }
                 }
             }
@@ -158,14 +261,84 @@ mod win_media {
             for i in 0..count {
                 if let Ok(s) = sessions.GetAt(i as u32) {
                     if s.SourceAppUserModelId().ok().map(|v| v.to_string()) == curr_id {
-                        return (Some(s), i, count);
+                        return Ok((Some(s), i, count));
                     }
                 }
             }
-            return (Some(curr), 0, count);
+            return Ok((Some(curr), 0, count));
         }
 
-        (sessions.GetAt(0).ok(), 0, count)
+        Ok((sessions.GetAt(0).ok(), 0, count))
+    }
+
+    fn execute_command(
+        cmd: MediaCommand,
+        manager: &Option<GlobalSystemMediaTransportControlsSessionManager>,
+        pinned_index: &mut Option<usize>,
+    ) {
+        let mut handled_by_smtc = false;
+        if let Some(ref mgr) = manager {
+            match cmd {
+                MediaCommand::SwitchSession(delta) => {
+                    let count = mgr
+                        .GetSessions()
+                        .ok()
+                        .and_then(|s| s.Size().ok())
+                        .unwrap_or(0) as usize;
+                    if count > 1 {
+                        let cur = pinned_index.unwrap_or(0) as i32;
+                        let next = (cur + delta).rem_euclid(count as i32) as usize;
+                        *pinned_index = Some(next);
+                    }
+                    handled_by_smtc = true;
+                }
+                ref other => {
+                    if let Ok((Some(s), _, _)) = pick_session(mgr, pinned_index) {
+                        handled_by_smtc = true;
+                        match other {
+                            MediaCommand::TogglePlay => {
+                                if let Ok(op) = s.TryTogglePlayPauseAsync() {
+                                    let _ = op.get();
+                                }
+                            }
+                            MediaCommand::Next => {
+                                if let Ok(op) = s.TrySkipNextAsync() {
+                                    let _ = op.get();
+                                }
+                            }
+                            MediaCommand::Previous => {
+                                if let Ok(op) = s.TrySkipPreviousAsync() {
+                                    let _ = op.get();
+                                }
+                            }
+                            MediaCommand::Seek(secs) => {
+                                let start_ticks = s
+                                    .GetTimelineProperties()
+                                    .ok()
+                                    .and_then(|t| t.StartTime().ok())
+                                    .map(|t| t.Duration)
+                                    .unwrap_or(0);
+                                let target_ticks =
+                                    start_ticks + (secs.max(0.0) * 10_000_000.0).round() as i64;
+                                if let Ok(op) = s.TryChangePlaybackPositionAsync(target_ticks) {
+                                    let _ = op.get();
+                                }
+                            }
+                            MediaCommand::SwitchSession(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        if !handled_by_smtc {
+            match cmd {
+                MediaCommand::TogglePlay => send_hardware_media_key(VK_MEDIA_PLAY_PAUSE),
+                MediaCommand::Next => send_hardware_media_key(VK_MEDIA_NEXT_TRACK),
+                MediaCommand::Previous => send_hardware_media_key(VK_MEDIA_PREV_TRACK),
+                _ => {}
+            }
+        }
     }
 
     pub fn spawn_media_thread(
@@ -182,6 +355,8 @@ mod win_media {
             let mut pinned_index: Option<usize> = None;
             let mut cached_track_key = String::new();
             let mut cached_thumb: Option<String> = None;
+            let mut thumb_retries: u8 = 0;
+            let mut pending_cmd: Option<MediaCommand> = None;
 
             loop {
                 if manager.is_none() {
@@ -193,105 +368,128 @@ mod win_media {
                     }
                 }
 
-                // Process queued commands promptly
+                // Execute the woken command AND any queued commands — NEVER drop commands!
+                let mut had_command = false;
+                if let Some(cmd) = pending_cmd.take() {
+                    execute_command(cmd, &manager, &mut pinned_index);
+                    had_command = true;
+                }
                 while let Ok(cmd) = rx.try_recv() {
-                    if let Some(ref mgr) = manager {
-                        match cmd {
-                            MediaCommand::SwitchSession(delta) => {
-                                let count = mgr
-                                    .GetSessions()
-                                    .ok()
-                                    .and_then(|s| s.Size().ok())
-                                    .unwrap_or(0) as usize;
-                                if count > 1 {
-                                    let cur = pinned_index.unwrap_or(0) as i32;
-                                    let next = (cur + delta).rem_euclid(count as i32) as usize;
-                                    pinned_index = Some(next);
-                                }
-                            }
-                            other => {
-                                let (sess, _, _) = pick_session(mgr, &mut pinned_index);
-                                if let Some(s) = sess {
-                                    match other {
-                                        MediaCommand::TogglePlay => {
-                                            let _ = s.TryTogglePlayPauseAsync();
-                                        }
-                                        MediaCommand::Next => {
-                                            let _ = s.TrySkipNextAsync();
-                                        }
-                                        MediaCommand::Previous => {
-                                            let _ = s.TrySkipPreviousAsync();
-                                        }
-                                        MediaCommand::Seek(secs) => {
-                                            let ticks = (secs.max(0.0) * 10_000_000.0) as i64;
-                                            let _ = s.TryChangePlaybackPositionAsync(ticks);
-                                        }
-                                        MediaCommand::SwitchSession(_) => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    execute_command(cmd, &manager, &mut pinned_index);
+                    had_command = true;
+                }
+                if had_command {
+                    // Brief settle so browser/Spotify updates SMTC timeline before we re-read
+                    std::thread::sleep(Duration::from_millis(60));
                 }
 
                 let mut next_info = MediaInfo::default();
+                let mut manager_failed = false;
+
                 if let Some(ref mgr) = manager {
-                    let (sess_opt, idx, count) = pick_session(mgr, &mut pinned_index);
-                    if let Some(session) = sess_opt {
-                        next_info.has_session = true;
-                        next_info.session_index = idx;
-                        next_info.session_count = count;
+                    match pick_session(mgr, &mut pinned_index) {
+                        Ok((Some(session), idx, count)) => {
+                            next_info.has_session = true;
+                            next_info.session_index = idx;
+                            next_info.session_count = count;
 
-                        if let Ok(app_id) = session.SourceAppUserModelId() {
-                            next_info.app_name = prettify_app_id(&app_id.to_string());
+                            if let Ok(app_id) = session.SourceAppUserModelId() {
+                                next_info.app_name = prettify_app_id(&app_id.to_string());
+                            }
+
+                            if let Ok(pb) = session.GetPlaybackInfo() {
+                                next_info.is_playing = pb.PlaybackStatus().ok()
+                                    == Some(
+                                        GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+                                    );
+                            }
+
+                            if let Ok(op) = session.TryGetMediaPropertiesAsync() {
+                                if let Ok(props) = op.get() {
+                                    next_info.title =
+                                        props.Title().map(|s| s.to_string()).unwrap_or_default();
+                                    next_info.artist =
+                                        props.Artist().map(|s| s.to_string()).unwrap_or_default();
+                                    next_info.album = props
+                                        .AlbumTitle()
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_default();
+                                }
+                            }
+
+                            if let Ok(tl) = session.GetTimelineProperties() {
+                                let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0) as f64;
+                                let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0) as f64;
+                                let raw_pos = tl.Position().map(|t| t.Duration).unwrap_or(0) as f64;
+                                let dur_secs = ((end - start).max(0.0)) / 10_000_000.0;
+                                let mut pos_secs = ((raw_pos - start).max(0.0)) / 10_000_000.0;
+
+                                // Compensate for elapsed time since SMTC's LastUpdatedTime when playing!
+                                if next_info.is_playing && dur_secs > 0.0 {
+                                    if let Ok(updated) = tl.LastUpdatedTime() {
+                                        if updated.UniversalTime > 0 {
+                                            let elapsed = (current_winrt_ticks()
+                                                - updated.UniversalTime)
+                                                as f64
+                                                / 10_000_000.0;
+                                            if elapsed > 0.0 && elapsed < dur_secs + 5.0 {
+                                                pos_secs = (pos_secs + elapsed).min(dur_secs);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                next_info.duration_secs = dur_secs.floor();
+                                next_info.position_secs = pos_secs.floor();
+                            }
+
+                            let key = format!(
+                                "{}|{}|{}",
+                                next_info.app_name, next_info.title, next_info.artist
+                            );
+                            if key != cached_track_key {
+                                cached_track_key = key;
+                                cached_thumb = read_thumbnail(&session);
+                                thumb_retries = 0;
+                            } else if cached_thumb.is_none() && thumb_retries < 6 {
+                                thumb_retries += 1;
+                                cached_thumb = read_thumbnail(&session);
+                            }
+                            next_info.thumbnail = cached_thumb.clone();
                         }
-
-                        if let Ok(pb) = session.GetPlaybackInfo() {
-                            next_info.is_playing = pb.PlaybackStatus().ok()
-                                == Some(
-                                    GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
-                                );
-                        }
-
-                        if let Ok(op) = session.TryGetMediaPropertiesAsync() {
-                            if let Ok(props) = op.get() {
-                                next_info.title =
-                                    props.Title().map(|s| s.to_string()).unwrap_or_default();
-                                next_info.artist =
-                                    props.Artist().map(|s| s.to_string()).unwrap_or_default();
-                                next_info.album =
-                                    props.AlbumTitle().map(|s| s.to_string()).unwrap_or_default();
+                        Ok((None, _, _)) => {
+                            cached_track_key.clear();
+                            cached_thumb = None;
+                            thumb_retries = 0;
+                            if let Some(yt) = detect_youtube_window_fallback() {
+                                next_info = yt;
                             }
                         }
-
-                        if let Ok(tl) = session.GetTimelineProperties() {
-                            let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0) as f64;
-                            let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0) as f64;
-                            let pos = tl.Position().map(|t| t.Duration).unwrap_or(0) as f64;
-                            next_info.duration_secs = ((end - start).max(0.0)) / 10_000_000.0;
-                            next_info.position_secs = ((pos - start).max(0.0)) / 10_000_000.0;
+                        Err(_) => {
+                            manager_failed = true;
                         }
-
-                        let key = format!(
-                            "{}|{}|{}",
-                            next_info.app_name, next_info.title, next_info.artist
-                        );
-                        if key != cached_track_key {
-                            cached_track_key = key;
-                            cached_thumb = read_thumbnail(&session);
-                        }
-                        next_info.thumbnail = cached_thumb.clone();
-                    } else {
-                        cached_track_key.clear();
-                        cached_thumb = None;
                     }
                 }
 
-                if let Ok(mut guard) = latest.lock() {
-                    *guard = next_info.clone();
+                if manager_failed {
+                    manager = None;
                 }
-                let _ = app.emit("media-updated", next_info);
-                std::thread::sleep(Duration::from_millis(450));
+
+                let mut changed = false;
+                if let Ok(mut guard) = latest.lock() {
+                    if *guard != next_info {
+                        *guard = next_info.clone();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = app.emit("media-updated", next_info);
+                }
+
+                // Wait up to 600ms, saving ANY arriving command into pending_cmd so it's NEVER dropped!
+                if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(600)) {
+                    pending_cmd = Some(cmd);
+                }
             }
         });
     }

@@ -12,17 +12,15 @@ export interface QuickApp {
 
 export interface AppConfig {
   glassPreset: GlassPreset;
-  blurStrength: number;
   glassOpacity: number;
   specularIntensity: number;
-  refractionEnabled: boolean;
-  liveBackdrop: boolean;
-  backdropFps: number;
   accentColor: string;
   dockPosition: DockPosition;
   topOffset: number;
   horizontalOffset: number;
   scale: number;
+  hoverToOpen: boolean;
+  hoverOpenDelayMs: number;
   autoCollapseMs: number;
   clock24h: boolean;
   showClock: boolean;
@@ -31,6 +29,14 @@ export interface AppConfig {
   showMediaInIdle: boolean;
   showVolumeHud: boolean;
   ambientGlow: boolean;
+  enableIsland: boolean;
+  enableDock: boolean;
+  dockBottomOffset: number;
+  dockIconSize: number;
+  dockMagnification: number;
+  dockShowRunningApps: boolean;
+  dockShowDynamicPill: boolean;
+  autoHideWinTaskbar: boolean;
   enabledTabs: IslandTabId[];
   quickApps: QuickApp[];
 }
@@ -62,6 +68,8 @@ export interface SystemStats {
   ramPercent: number;
   ramUsedGb: number;
   ramTotalGb: number;
+  inputLang: string;
+  isOnline: boolean;
 }
 
 export interface PowerEvent {
@@ -76,6 +84,23 @@ export interface ClipboardItem {
   timestamp: number;
 }
 
+export interface DockWindowItem {
+  hwnd: number;
+  title: string;
+  appName: string;
+  exePath: string;
+  icon: string | null;
+  isActive: boolean;
+  isMinimized: boolean;
+}
+
+export interface InstalledApp {
+  name: string;
+  target: string;
+  category: string;
+  icon: string | null;
+}
+
 export interface HitRect {
   x: number;
   y: number;
@@ -85,18 +110,16 @@ export interface HitRect {
 
 export const DEFAULT_CONFIG: AppConfig = {
   glassPreset: "liquid",
-  blurStrength: 18,
-  glassOpacity: 0.34,
-  specularIntensity: 0.82,
-  refractionEnabled: true,
-  liveBackdrop: true,
-  backdropFps: 12,
+  glassOpacity: 0.46,
+  specularIntensity: 0.86,
   accentColor: "#38bdf8",
   dockPosition: "top-center",
   topOffset: 10,
   horizontalOffset: 0,
   scale: 1.0,
-  autoCollapseMs: 4800,
+  hoverToOpen: true,
+  hoverOpenDelayMs: 220,
+  autoCollapseMs: 1100,
   clock24h: true,
   showClock: true,
   showBattery: true,
@@ -104,6 +127,14 @@ export const DEFAULT_CONFIG: AppConfig = {
   showMediaInIdle: true,
   showVolumeHud: true,
   ambientGlow: true,
+  enableIsland: true,
+  enableDock: true,
+  dockBottomOffset: 10,
+  dockIconSize: 44,
+  dockMagnification: 1.34,
+  dockShowRunningApps: true,
+  dockShowDynamicPill: true,
+  autoHideWinTaskbar: false,
   enabledTabs: ["media", "timer", "apps", "clipboard"],
   quickApps: [],
 };
