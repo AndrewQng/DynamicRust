@@ -981,11 +981,13 @@ impl UiState {
         let ch = self.capsule_rect.h;
         let cr = self.cur_r;
 
-        let ambient = if self.config.ambient_glow && self.show_now_playing() {
-            self.art.as_ref().map(|a| a.tint)
-        } else {
-            None
-        };
+        let (ambient_art, ambient_opacity) =
+            if self.config.ambient_glow && self.media.has_session && !self.show_studio() {
+                let op = if self.show_now_playing() { 0.58 } else { 0.34 };
+                (self.art.as_ref(), op)
+            } else {
+                (None, 0.0)
+            };
 
         r.draw_liquid_capsule(
             cx,
@@ -996,7 +998,8 @@ impl UiState {
             &self.config.glass_preset,
             self.config.glass_opacity,
             self.config.specular_intensity,
-            ambient,
+            ambient_art,
+            ambient_opacity,
         );
 
         // Clip interior cleanly inside capsule bounds
@@ -1099,7 +1102,7 @@ impl UiState {
             // Album mini thumb
             let ty = mid_y - 11.0;
             if let Some(ref art) = self.art {
-                r.draw_rounded_bitmap(&art.bitmap, cursor_x, ty, 22.0, 22.0, 6.0);
+                r.draw_art_cover(art, cursor_x, ty, 22.0, 22.0, 6.0);
             } else {
                 r.fill_rounded_rect(cursor_x, ty, 22.0, 22.0, 6.0, Rgba::new(1.0, 1.0, 1.0, 0.14));
                 draw_music_icon(r, cursor_x + 11.0, mid_y, 5.5, accent);
@@ -1338,7 +1341,7 @@ impl UiState {
         let art_y = cy + pad_y;
 
         if let Some(ref art) = self.art {
-            r.draw_rounded_bitmap(&art.bitmap, art_x, art_y, art_sz, art_sz, 16.0);
+            r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, 16.0);
             r.draw_rounded_rect(
                 art_x,
                 art_y,

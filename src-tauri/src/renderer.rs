@@ -112,6 +112,8 @@ struct TextFormatKey {
 
 pub struct DecodedArt {
     pub bitmap: ID2D1Bitmap,
+    pub backdrop: Option<ID2D1Bitmap>,
+    pub content_rect: D2D_RECT_F,
     pub tint: Rgba,
 }
 
@@ -481,7 +483,8 @@ impl NativeRenderer {
         }
     }
 
-    /// Draws the signature multi-layer Apple Liquid Glass capsule purely on GPU via Direct2D gradients!
+    /// Draws the signature multi-layer Apple Liquid Glass capsule purely on GPU via Direct2D!
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_capsule(
         &self,
         x: f32,
@@ -492,7 +495,8 @@ impl NativeRenderer {
         preset: &str,
         glass_alpha: f32,
         specular: f32,
-        ambient_tint: Option<Rgba>,
+        ambient_art: Option<&DecodedArt>,
+        ambient_opacity: f32,
     ) {
         let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
 
@@ -572,39 +576,78 @@ impl NativeRenderer {
                 }
             }
 
-            // 3. Optional ambient artwork glow radial tint
-            if let Some(tint) = ambient_tint {
-                let amb_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: tint.with_alpha(0.24).to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.65,
-                        color: tint.with_alpha(0.06).to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: tint.with_alpha(0.0).to_d2d(),
-                    },
-                ];
-                if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                    &self.dc,
-                    &amb_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
-                    let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                        center: D2D_POINT_2F {
-                            x: x + w * 0.22,
-                            y: y + h * 0.38,
-                        },
-                        gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                        radiusX: w * 0.65,
-                        radiusY: h * 0.85,
-                    };
-                    if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, &sc) {
-                        self.dc.FillRoundedRectangle(&rr, &brush);
+            // 3. Blurred full-bleed music video / album artwork backdrop inside the glass capsule!
+            if let Some(art) = ambient_art {
+                if ambient_opacity > 0.01 {
+                    if let Some(ref bg) = art.backdrop {
+                        self.draw_rounded_bitmap_raw(
+                            bg,
+                            x,
+                            y,
+                            w,
+                            h,
+                            rad,
+                            None,
+                            ambient_opacity.clamp(0.0, 0.85),
+                        );
+                        // Subtle dark vignette scrim so white typography always pops with crisp contrast
+                        let scrim_stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: Rgba::u8(8, 12, 22, 0.28).to_d2d(),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: Rgba::u8(6, 10, 18, 0.56).to_d2d(),
+                            },
+                        ];
+                        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                            &self.dc,
+                            &scrim_stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        ) {
+                            let lprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: D2D_POINT_2F { x, y },
+                                endPoint: D2D_POINT_2F { x, y: y + h },
+                            };
+                            if let Ok(brush) = self.dc.CreateLinearGradientBrush(&lprops, None, &sc)
+                            {
+                                self.dc.FillRoundedRectangle(&rr, &brush);
+                            }
+                        }
+                    } else {
+                        let tint = art.tint;
+                        let amb_stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: tint.with_alpha(0.24).to_d2d(),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: tint.with_alpha(0.0).to_d2d(),
+                            },
+                        ];
+                        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                            &self.dc,
+                            &amb_stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        ) {
+                            let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                                center: D2D_POINT_2F {
+                                    x: x + w * 0.22,
+                                    y: y + h * 0.38,
+                                },
+                                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                                radiusX: w * 0.65,
+                                radiusY: h * 0.85,
+                            };
+                            if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, &sc)
+                            {
+                                self.dc.FillRoundedRectangle(&rr, &brush);
+                            }
+                        }
                     }
                 }
             }
@@ -682,7 +725,8 @@ impl NativeRenderer {
         }
     }
 
-    pub fn draw_rounded_bitmap(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rounded_bitmap_raw(
         &self,
         bitmap: &ID2D1Bitmap,
         x: f32,
@@ -690,6 +734,8 @@ impl NativeRenderer {
         w: f32,
         h: f32,
         r: f32,
+        src_rect: Option<D2D_RECT_F>,
+        opacity: f32,
     ) {
         unsafe {
             let rr = D2D1_ROUNDED_RECT {
@@ -720,19 +766,49 @@ impl NativeRenderer {
                 &self.dc,
                 bitmap,
                 Some(&rr.rect),
-                1.0,
+                opacity,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
+                src_rect.as_ref().map(|r| r as *const D2D_RECT_F),
             );
             self.dc.PopLayer();
-            // Explicitly drop ManuallyDrop geometricMask
             let mut params = params;
             std::mem::ManuallyDrop::drop(&mut params.geometricMask);
             std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
         }
     }
 
-    /// Decodes raw PNG/JPEG/WebP album artwork bytes straight into a GPU ID2D1Bitmap + dominant tint color.
+    /// Draws decoded album art with automatic black-bar trim + crisp `object-fit: cover` center-crop!
+    pub fn draw_art_cover(&self, art: &DecodedArt, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        let cr = art.content_rect;
+        let cw = (cr.right - cr.left).max(1.0);
+        let ch = (cr.bottom - cr.top).max(1.0);
+        let src_aspect = cw / ch;
+        let dst_aspect = (w / h.max(1.0)).max(0.01);
+
+        let src = if src_aspect > dst_aspect {
+            let keep_w = ch * dst_aspect;
+            let dx = (cw - keep_w) * 0.5;
+            D2D_RECT_F {
+                left: cr.left + dx,
+                top: cr.top,
+                right: cr.right - dx,
+                bottom: cr.bottom,
+            }
+        } else {
+            let keep_h = cw / dst_aspect;
+            let dy = (ch - keep_h) * 0.5;
+            D2D_RECT_F {
+                left: cr.left,
+                top: cr.top + dy,
+                right: cr.right,
+                bottom: cr.bottom - dy,
+            }
+        };
+        self.draw_rounded_bitmap_raw(&art.bitmap, x, y, w, h, r, Some(src), 1.0);
+    }
+
+    /// Decodes raw PNG/JPEG/WebP album artwork bytes straight into a GPU ID2D1Bitmap,
+    /// auto-trims YouTube/Shorts black letterbox/pillarbox bars, and pre-builds a 5KB blurred backdrop!
     pub fn decode_art(&self, bytes: &[u8]) -> Option<DecodedArt> {
         unsafe {
             let stream = self.wic.CreateStream().ok()?;
@@ -761,21 +837,60 @@ impl NativeRenderer {
             let mut w = 0u32;
             let mut h = 0u32;
             let _ = converter.GetSize(&mut w, &mut h);
-            let tint = if w > 0 && h > 0 && w <= 2048 && h <= 2048 {
+            let mut content_rect = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: w.max(1) as f32,
+                bottom: h.max(1) as f32,
+            };
+            let mut tint = Rgba::u8(56, 189, 248, 1.0);
+            let mut backdrop: Option<ID2D1Bitmap> = None;
+
+            if w > 0 && h > 0 && w <= 2048 && h <= 2048 {
                 let stride = w * 4;
                 let mut pixels = vec![0u8; (stride * h) as usize];
                 if converter.CopyPixels(std::ptr::null(), stride, &mut pixels).is_ok() {
-                    sample_average_tint(&pixels, w, h)
-                } else {
-                    Rgba::u8(56, 189, 248, 1.0)
+                    let (l, t, r, b) = detect_content_bounds(&pixels, w, h);
+                    content_rect = D2D_RECT_F {
+                        left: l as f32,
+                        top: t as f32,
+                        right: r as f32,
+                        bottom: b as f32,
+                    };
+                    tint = sample_average_tint(&pixels, w, h, l, t, r, b);
+
+                    // Build tiny 56x32 pre-blurred, saturated GPU backdrop bitmap (~7 KB VRAM, 0% runtime CPU!)
+                    const BW: u32 = 56;
+                    const BH: u32 = 32;
+                    let blurred = build_blurred_backdrop(&pixels, w, h, l, t, r, b, BW, BH);
+                    let props = D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        ..Default::default()
+                    };
+                    if let Ok(bg_bmp) = self.dc.CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: BW,
+                            height: BH,
+                        },
+                        Some(blurred.as_ptr() as *const _),
+                        BW * 4,
+                        &props,
+                    ) {
+                        backdrop = Some(bg_bmp.into());
+                    }
                 }
-            } else {
-                Rgba::u8(56, 189, 248, 1.0)
-            };
+            }
 
             let bitmap = self.dc.CreateBitmapFromWicBitmap(&converter, None).ok()?;
             Some(DecodedArt {
                 bitmap: bitmap.into(),
+                backdrop,
+                content_rect,
                 tint,
             })
         }
@@ -949,17 +1064,206 @@ fn windows_numerics_identity() -> windows::Foundation::Numerics::Matrix3x2 {
     }
 }
 
-fn sample_average_tint(pixels: &[u8], w: u32, h: u32) -> Rgba {
-    let step_x = (w / 12).max(1);
-    let step_y = (h / 12).max(1);
+/// Automatically trims black letterbox (top/bottom) and pillarbox (left/right) bars
+/// from YouTube 4:3/16:9 and YouTube Shorts thumbnails while protecting dark album covers.
+fn detect_content_bounds(pixels: &[u8], w: u32, h: u32) -> (u32, u32, u32, u32) {
+    if w < 16 || h < 16 {
+        return (0, 0, w, h);
+    }
+
+    let is_dark = |x: u32, y: u32| -> bool {
+        let idx = ((y * w + x) * 4) as usize;
+        if idx + 2 >= pixels.len() {
+            return true;
+        }
+        pixels[idx] < 16 && pixels[idx + 1] < 16 && pixels[idx + 2] < 16
+    };
+
+    let row_is_bar = |y: u32| -> bool {
+        let step = (w / 32).max(1);
+        let mut dark = 0u32;
+        let mut total = 0u32;
+        let mut x = 0;
+        while x < w {
+            if is_dark(x, y) {
+                dark += 1;
+            }
+            total += 1;
+            x += step;
+        }
+        total > 0 && (dark * 100 / total) >= 92
+    };
+
+    let col_is_bar = |x: u32| -> bool {
+        let step = (h / 32).max(1);
+        let mut dark = 0u32;
+        let mut total = 0u32;
+        let mut y = 0;
+        while y < h {
+            if is_dark(x, y) {
+                dark += 1;
+            }
+            total += 1;
+            y += step;
+        }
+        total > 0 && (dark * 100 / total) >= 92
+    };
+
+    let mut top = 0u32;
+    while top < h / 2 && row_is_bar(top) {
+        top += 1;
+    }
+    let mut bottom = h;
+    while bottom > h / 2 && bottom > top + 1 && row_is_bar(bottom - 1) {
+        bottom -= 1;
+    }
+
+    let mut left = 0u32;
+    while left < w / 2 && col_is_bar(left) {
+        left += 1;
+    }
+    let mut right = w;
+    while right > w / 2 && right > left + 1 && col_is_bar(right - 1) {
+        right -= 1;
+    }
+
+    // Safety fallback if the artwork itself is pitch-black
+    if right.saturating_sub(left) < w / 4 || bottom.saturating_sub(top) < h / 4 {
+        return (0, 0, w, h);
+    }
+    (left, top, right, bottom)
+}
+
+/// Builds a tiny pre-blurred & slightly saturated PBGRA backdrop texture for buttery 240Hz glass bleed.
+#[allow(clippy::too_many_arguments)]
+fn build_blurred_backdrop(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    l: u32,
+    t: u32,
+    r: u32,
+    b: u32,
+    bw: u32,
+    bh: u32,
+) -> Vec<u8> {
+    let cw = (r.saturating_sub(l)).max(1);
+    let ch = (b.saturating_sub(t)).max(1);
+
+    // 1. Cover-crop downsample from trimmed content bounds into (bw x bh)
+    let src_aspect = cw as f32 / ch as f32;
+    let dst_aspect = bw as f32 / bh as f32;
+    let (sl, st, sw, sh) = if src_aspect > dst_aspect {
+        let keep_w = ch as f32 * dst_aspect;
+        (l as f32 + (cw as f32 - keep_w) * 0.5, t as f32, keep_w, ch as f32)
+    } else {
+        let keep_h = cw as f32 / dst_aspect;
+        (l as f32, t as f32 + (ch as f32 - keep_h) * 0.5, cw as f32, keep_h)
+    };
+
+    let mut buf = vec![0u8; (bw * bh * 4) as usize];
+    for dy in 0..bh {
+        let sy = (st + ((dy as f32 + 0.5) / bh as f32) * sh).clamp(0.0, (h - 1) as f32) as u32;
+        for dx in 0..bw {
+            let sx = (sl + ((dx as f32 + 0.5) / bw as f32) * sw).clamp(0.0, (w - 1) as f32) as u32;
+            let si = ((sy * w + sx) * 4) as usize;
+            let di = ((dy * bw + dx) * 4) as usize;
+            if si + 3 < pixels.len() {
+                buf[di] = pixels[si];
+                buf[di + 1] = pixels[si + 1];
+                buf[di + 2] = pixels[si + 2];
+                buf[di + 3] = 255;
+            }
+        }
+    }
+
+    // 2. Two-pass separable box blur (radius 3) -> ultra-smooth frosted glass aesthetic
+    let mut tmp = vec![0u8; buf.len()];
+    for _ in 0..2 {
+        // Horizontal
+        for y in 0..bh {
+            for x in 0..bw {
+                let mut sb = 0u32;
+                let mut sg = 0u32;
+                let mut sr = 0u32;
+                let mut cnt = 0u32;
+                let x0 = x.saturating_sub(3);
+                let x1 = (x + 3).min(bw - 1);
+                for kx in x0..=x1 {
+                    let i = ((y * bw + kx) * 4) as usize;
+                    sb += buf[i] as u32;
+                    sg += buf[i + 1] as u32;
+                    sr += buf[i + 2] as u32;
+                    cnt += 1;
+                }
+                let o = ((y * bw + x) * 4) as usize;
+                tmp[o] = (sb / cnt) as u8;
+                tmp[o + 1] = (sg / cnt) as u8;
+                tmp[o + 2] = (sr / cnt) as u8;
+                tmp[o + 3] = 255;
+            }
+        }
+        // Vertical
+        for y in 0..bh {
+            let y0 = y.saturating_sub(3);
+            let y1 = (y + 3).min(bh - 1);
+            for x in 0..bw {
+                let mut sb = 0u32;
+                let mut sg = 0u32;
+                let mut sr = 0u32;
+                let mut cnt = 0u32;
+                for ky in y0..=y1 {
+                    let i = ((ky * bw + x) * 4) as usize;
+                    sb += tmp[i] as u32;
+                    sg += tmp[i + 1] as u32;
+                    sr += tmp[i + 2] as u32;
+                    cnt += 1;
+                }
+                let o = ((y * bw + x) * 4) as usize;
+                buf[o] = (sb / cnt) as u8;
+                buf[o + 1] = (sg / cnt) as u8;
+                buf[o + 2] = (sr / cnt) as u8;
+                buf[o + 3] = 255;
+            }
+        }
+    }
+
+    // 3. Gentle saturation boost (1.35x) so music video colors glow richly behind frosted glass
+    for px in buf.chunks_exact_mut(4) {
+        let b = px[0] as f32;
+        let g = px[1] as f32;
+        let r = px[2] as f32;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        px[0] = (luma + (b - luma) * 1.35).clamp(0.0, 255.0) as u8;
+        px[1] = (luma + (g - luma) * 1.35).clamp(0.0, 255.0) as u8;
+        px[2] = (luma + (r - luma) * 1.35).clamp(0.0, 255.0) as u8;
+        px[3] = 255;
+    }
+
+    buf
+}
+
+fn sample_average_tint(
+    pixels: &[u8],
+    w: u32,
+    _h: u32,
+    l: u32,
+    t: u32,
+    r: u32,
+    b: u32,
+) -> Rgba {
+    let cw = (r.saturating_sub(l)).max(1);
+    let ch = (b.saturating_sub(t)).max(1);
+    let step_x = (cw / 12).max(1);
+    let step_y = (ch / 12).max(1);
     let mut r_sum = 0u64;
     let mut g_sum = 0u64;
     let mut b_sum = 0u64;
     let mut count = 0u64;
-    let mut y = 0;
-    while y < h {
-        let mut x = 0;
-        while x < w {
+    let mut y = t;
+    while y < b {
+        let mut x = l;
+        while x < r {
             let idx = ((y * w + x) * 4) as usize;
             if idx + 3 < pixels.len() {
                 b_sum += pixels[idx] as u64;
