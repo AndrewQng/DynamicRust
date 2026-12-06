@@ -107,13 +107,26 @@ struct AppContext {
     fullscreen_timer_on: bool,
     clock_timer_on: bool,
     pending_gpu_trim: bool,
-    tray: TrayIcon,
+    _tray: TrayIcon,
     visible: bool,
     hidden_by_fullscreen: bool,
 }
 
 thread_local! {
     static APP_CTX: RefCell<Option<AppContext>> = const { RefCell::new(None) };
+}
+
+/// Re-entrancy-safe `APP_CTX` accessor: uses `try_borrow_mut()` so nested Win32 callbacks
+/// (e.g. `EVENT_SYSTEM_FOREGROUND`, `WM_INPUT`, `WM_TIMER` firing inside modal loops) can
+/// NEVER panic/abort with `RefCell::BorrowMutError`.
+fn with_ctx<R>(f: impl FnOnce(&mut AppContext) -> R) -> Option<R> {
+    APP_CTX.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            guard.as_mut().map(f)
+        } else {
+            None
+        }
+    })
 }
 
 fn get_primary_monitor_rects() -> (RECT, RECT) {
@@ -572,20 +585,18 @@ unsafe extern "system" fn win_event_proc(
     if event != EVENT_SYSTEM_FOREGROUND {
         return;
     }
-    APP_CTX.with(|cell| {
-        if let Some(ctx) = cell.borrow_mut().as_mut() {
-            check_fullscreen_state(ctx);
-            if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active {
-                let _ = SetWindowPos(
-                    ctx.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+    with_ctx(|ctx| {
+        check_fullscreen_state(ctx);
+        if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active {
+            let _ = SetWindowPos(
+                ctx.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     });
 }
@@ -765,85 +776,78 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_INPUT => {
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    ctx.last_raw_input_at = Instant::now();
-                    evaluate_hover_from_cursor(ctx, false);
-                    if ctx.hover_guard_ms == 16 {
-                        set_hover_guard_ms(ctx, 120);
-                    }
+            with_ctx(|ctx| {
+                ctx.last_raw_input_at = Instant::now();
+                evaluate_hover_from_cursor(ctx, false);
+                if ctx.hover_guard_ms == 16 {
+                    set_hover_guard_ms(ctx, 120);
                 }
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEMOVE => {
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    if ctx.drag.armed {
-                        let mut pt = POINT::default();
-                        if GetCursorPos(&mut pt).is_ok() {
-                            let dx = pt.x - ctx.drag.start_cursor.x;
-                            let dy = pt.y - ctx.drag.start_cursor.y;
-                            if !ctx.drag.active && (dx.abs() + dy.abs() > 5) {
-                                ctx.drag.active = true;
-                                ctx.ui.hover_open_at = None;
-                            }
-                            if ctx.drag.active {
-                                let nx = ctx.drag.start_win_x + dx;
-                                let ny = ctx.drag.start_win_y + dy;
-                                let w = ctx.win_rect.right - ctx.win_rect.left;
-                                let h = ctx.win_rect.bottom - ctx.win_rect.top;
-                                let _ = SetWindowPos(
-                                    ctx.hwnd,
-                                    HWND_TOPMOST,
-                                    nx,
-                                    ny,
-                                    0,
-                                    0,
-                                    SWP_NOSIZE | SWP_NOACTIVATE,
-                                );
-                                ctx.win_rect = RECT {
-                                    left: nx,
-                                    top: ny,
-                                    right: nx + w,
-                                    bottom: ny + h,
-                                };
-                                return;
-                            }
+            with_ctx(|ctx| {
+                if ctx.drag.armed {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        let dx = pt.x - ctx.drag.start_cursor.x;
+                        let dy = pt.y - ctx.drag.start_cursor.y;
+                        if !ctx.drag.active && (dx.abs() + dy.abs() > 5) {
+                            ctx.drag.active = true;
+                            ctx.ui.hover_open_at = None;
+                        }
+                        if ctx.drag.active {
+                            let nx = ctx.drag.start_win_x + dx;
+                            let ny = ctx.drag.start_win_y + dy;
+                            let w = ctx.win_rect.right - ctx.win_rect.left;
+                            let h = ctx.win_rect.bottom - ctx.win_rect.top;
+                            let _ = SetWindowPos(
+                                ctx.hwnd,
+                                HWND_TOPMOST,
+                                nx,
+                                ny,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                            ctx.win_rect = RECT {
+                                left: nx,
+                                top: ny,
+                                right: nx + w,
+                                bottom: ny + h,
+                            };
+                            return;
                         }
                     }
-                    let (x, y) = mouse_xy(lparam, ctx.dpi);
-                    let eff = ctx.ui.on_mouse_move(x, y);
-                    apply_effects(ctx, eff);
-                    if ctx.ui.expanded {
-                        ctx.ui.dirty = true;
-                    }
+                }
+                let (x, y) = mouse_xy(lparam, ctx.dpi);
+                let eff = ctx.ui.on_mouse_move(x, y);
+                apply_effects(ctx, eff);
+                if ctx.ui.expanded {
+                    ctx.ui.dirty = true;
                 }
             });
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let _ = SetCapture(hwnd);
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    let (x, y) = mouse_xy(lparam, ctx.dpi);
-                    let (eff, can_drag) = ctx.ui.on_mouse_down(x, y);
-                    apply_effects(ctx, eff);
-                    sync_timers(ctx);
-                    if can_drag {
-                        let mut pt = POINT::default();
-                        let mut rc = RECT::default();
-                        if GetCursorPos(&mut pt).is_ok() && GetWindowRect(ctx.hwnd, &mut rc).is_ok()
-                        {
-                            ctx.win_rect = rc;
-                            ctx.drag = DragState {
-                                armed: true,
-                                active: false,
-                                start_cursor: pt,
-                                start_win_x: rc.left,
-                                start_win_y: rc.top,
-                            };
-                        }
+            with_ctx(|ctx| {
+                let (x, y) = mouse_xy(lparam, ctx.dpi);
+                let (eff, can_drag) = ctx.ui.on_mouse_down(x, y);
+                apply_effects(ctx, eff);
+                sync_timers(ctx);
+                if can_drag {
+                    let mut pt = POINT::default();
+                    let mut rc = RECT::default();
+                    if GetCursorPos(&mut pt).is_ok() && GetWindowRect(ctx.hwnd, &mut rc).is_ok() {
+                        ctx.win_rect = rc;
+                        ctx.drag = DragState {
+                            armed: true,
+                            active: false,
+                            start_cursor: pt,
+                            start_win_x: rc.left,
+                            start_win_y: rc.top,
+                        };
                     }
                 }
             });
@@ -851,138 +855,118 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    if ctx.drag.armed {
-                        let was_dragging = ctx.drag.active;
-                        ctx.drag = DragState::default();
-                        if was_dragging {
-                            finalize_drag_drop(ctx);
-                        } else {
-                            ctx.ui.on_pill_click();
-                        }
-                        return;
+            with_ctx(|ctx| {
+                if ctx.drag.armed {
+                    let was_dragging = ctx.drag.active;
+                    ctx.drag = DragState::default();
+                    if was_dragging {
+                        finalize_drag_drop(ctx);
+                    } else {
+                        ctx.ui.on_pill_click();
                     }
-                    let (x, _) = mouse_xy(lparam, ctx.dpi);
-                    let eff = ctx.ui.on_mouse_up(x);
-                    apply_effects(ctx, eff);
-                    sync_timers(ctx);
+                    return;
                 }
+                let (x, _) = mouse_xy(lparam, ctx.dpi);
+                let eff = ctx.ui.on_mouse_up(x);
+                apply_effects(ctx, eff);
+                sync_timers(ctx);
             });
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    ctx.media_ctrl.send(MediaCommand::TogglePlay);
-                }
+            with_ctx(|ctx| {
+                ctx.media_ctrl.send(MediaCommand::TogglePlay);
             });
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    let eff = ctx.ui.on_wheel(delta);
-                    apply_effects(ctx, eff);
-                }
+            with_ctx(|ctx| {
+                let eff = ctx.ui.on_wheel(delta);
+                apply_effects(ctx, eff);
             });
             LRESULT(0)
         }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                APP_CTX.with(|cell| {
-                    if let Some(ctx) = cell.borrow_mut().as_mut() {
-                        let eff = ctx.ui.on_char(ch);
-                        apply_effects(ctx, eff);
-                    }
+                with_ctx(|ctx| {
+                    let eff = ctx.ui.on_char(ch);
+                    apply_effects(ctx, eff);
                 });
             }
             LRESULT(0)
         }
         WM_APP_MEDIA => {
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    if let Ok(mut m) = ctx.media_ctrl.latest.lock() {
-                        let mut info = m.clone();
-                        // Consume raw bytes immediately so `latest` holds ZERO compressed image RAM!
-                        info.thumbnail_bytes = m.thumbnail_bytes.take();
-                        drop(m);
-                        if !info.has_session {
-                            ctx.ui.art = None;
-                            ctx.ui.art_id = 0;
-                        }
-                        ctx.ui.on_media_update(info);
+            with_ctx(|ctx| {
+                if let Ok(mut m) = ctx.media_ctrl.latest.lock() {
+                    let mut info = m.clone();
+                    // Consume raw bytes immediately so `latest` holds ZERO compressed image RAM!
+                    info.thumbnail_bytes = m.thumbnail_bytes.take();
+                    drop(m);
+                    if !info.has_session {
+                        ctx.ui.art = None;
+                        ctx.ui.art_id = 0;
                     }
+                    ctx.ui.on_media_update(info);
                 }
             });
             LRESULT(0)
         }
         WM_APP_VOLUME => {
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    if let Ok(v) = ctx.volume_latest.lock() {
-                        let vol = *v;
-                        drop(v);
-                        ctx.ui.on_volume_external(vol);
-                    }
+            with_ctx(|ctx| {
+                if let Ok(v) = ctx.volume_latest.lock() {
+                    let vol = *v;
+                    drop(v);
+                    ctx.ui.on_volume_external(vol);
                 }
             });
             LRESULT(0)
         }
         WM_APP_AUDIO_DEVICES => {
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    if let Ok(devs) = ctx.audio_devices_latest.lock() {
-                        ctx.ui.audio_devices = devs.clone();
-                        ctx.ui.dirty = true;
-                    }
+            with_ctx(|ctx| {
+                if let Ok(devs) = ctx.audio_devices_latest.lock() {
+                    ctx.ui.audio_devices = devs.clone();
+                    ctx.ui.dirty = true;
                 }
             });
             LRESULT(0)
         }
         WM_APP_NOTIFICATION => {
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    let banner = ctx
-                        .notif_ctrl
-                        .latest
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.take());
-                    if let Some(b) = banner {
-                        ctx.ui.on_notification(b);
-                    }
+            with_ctx(|ctx| {
+                let banner = ctx
+                    .notif_ctrl
+                    .latest
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some(b) = banner {
+                    ctx.ui.on_notification(b);
                 }
             });
             LRESULT(0)
         }
         WM_APP_STATS => {
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    if let Ok(s) = ctx.sys_ctrl.latest.lock() {
-                        ctx.ui.stats = s.clone();
-                        ctx.ui.dirty = true;
-                    }
+            with_ctx(|ctx| {
+                if let Ok(s) = ctx.sys_ctrl.latest.lock() {
+                    ctx.ui.stats = s.clone();
+                    ctx.ui.dirty = true;
                 }
             });
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
             if wparam.0 == PBT_APMPOWERSTATUSCHANGE as usize {
-                APP_CTX.with(|cell| {
-                    if let Some(ctx) = cell.borrow_mut().as_mut() {
-                        if ctx.ui.config.show_battery {
-                            let (has_battery, battery_percent, is_charging) = system::read_power();
-                            if ctx.ui.stats.has_battery != has_battery
-                                || ctx.ui.stats.battery_percent != battery_percent
-                                || ctx.ui.stats.is_charging != is_charging
-                            {
-                                ctx.ui.stats.has_battery = has_battery;
-                                ctx.ui.stats.battery_percent = battery_percent;
-                                ctx.ui.stats.is_charging = is_charging;
-                                ctx.ui.dirty = true;
-                            }
+                with_ctx(|ctx| {
+                    if ctx.ui.config.show_battery {
+                        let (has_battery, battery_percent, is_charging) = system::read_power();
+                        if ctx.ui.stats.has_battery != has_battery
+                            || ctx.ui.stats.battery_percent != battery_percent
+                            || ctx.ui.stats.is_charging != is_charging
+                        {
+                            ctx.ui.stats.has_battery = has_battery;
+                            ctx.ui.stats.battery_percent = battery_percent;
+                            ctx.ui.stats.is_charging = is_charging;
+                            ctx.ui.dirty = true;
                         }
                     }
                 });
@@ -990,57 +974,55 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(1)
         }
         WM_TIMER => {
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    if wparam.0 == TIMER_CLOCK_ID {
-                        // Re-arm for exact next minute boundary (:00) — only 1 wake/min!
-                        let _ = SetTimer(ctx.hwnd, TIMER_CLOCK_ID, ms_until_next_minute(), None);
+            with_ctx(|ctx| {
+                if wparam.0 == TIMER_CLOCK_ID {
+                    // Re-arm for exact next minute boundary (:00) — only 1 wake/min!
+                    let _ = SetTimer(ctx.hwnd, TIMER_CLOCK_ID, ms_until_next_minute(), None);
+                    ctx.ui.dirty = true;
+                } else if wparam.0 == TIMER_STUDIO_HW_ID {
+                    if ctx.ui.show_studio() {
+                        ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
                         ctx.ui.dirty = true;
-                    } else if wparam.0 == TIMER_STUDIO_HW_ID {
-                        if ctx.ui.show_studio() {
-                            ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
-                            ctx.ui.dirty = true;
-                        } else {
-                            sync_timers(ctx);
-                        }
-                    } else if wparam.0 == TIMER_STARTUP_TRIM_ID {
-                        let _ = KillTimer(ctx.hwnd, TIMER_STARTUP_TRIM_ID);
-                        ctx.pending_gpu_trim = true;
-                        perf::trim_process_working_set();
-                        ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
-                    } else if wparam.0 == TIMER_TOPMOST_ID
-                        && ctx.visible
-                        && !ctx.hidden_by_fullscreen
-                        && ctx.ui.expand_up
-                        && !ctx.drag.active
-                    {
-                        let _ = SetWindowPos(
-                            ctx.hwnd,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                        );
-                    } else if wparam.0 == TIMER_FULLSCREEN_ID {
-                        check_fullscreen_state(ctx);
-                    } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
-                        // Hybrid in-game / Admin-window hover guard:
-                        // If WM_INPUT is actively delivering events (normal desktop), stay relaxed at 120ms.
-                        // If WM_INPUT is blocked by a game (exclusive Raw Input / anti-cheat / Admin UIPI),
-                        // GetCursorPos still works -> boost to 16ms (60Hz) for crisp in-game hover!
-                        let raw_silent = ctx.last_raw_input_at.elapsed().as_millis() >= 150;
-                        if raw_silent || ctx.cursor_in_halo || ctx.ui.hovered {
-                            let moved = evaluate_hover_from_cursor(ctx, true);
-                            if raw_silent && (moved || ctx.cursor_in_halo || ctx.ui.hovered) {
-                                set_hover_guard_ms(ctx, 16);
-                            } else {
-                                set_hover_guard_ms(ctx, 120);
-                            }
+                    } else {
+                        sync_timers(ctx);
+                    }
+                } else if wparam.0 == TIMER_STARTUP_TRIM_ID {
+                    let _ = KillTimer(ctx.hwnd, TIMER_STARTUP_TRIM_ID);
+                    ctx.pending_gpu_trim = true;
+                    perf::trim_process_working_set();
+                    ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+                } else if wparam.0 == TIMER_TOPMOST_ID
+                    && ctx.visible
+                    && !ctx.hidden_by_fullscreen
+                    && ctx.ui.expand_up
+                    && !ctx.drag.active
+                {
+                    let _ = SetWindowPos(
+                        ctx.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                } else if wparam.0 == TIMER_FULLSCREEN_ID {
+                    check_fullscreen_state(ctx);
+                } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
+                    // Hybrid in-game / Admin-window hover guard:
+                    // If WM_INPUT is actively delivering events (normal desktop), stay relaxed at 120ms.
+                    // If WM_INPUT is blocked by a game (exclusive Raw Input / anti-cheat / Admin UIPI),
+                    // GetCursorPos still works -> boost to 16ms (60Hz) for crisp in-game hover!
+                    let raw_silent = ctx.last_raw_input_at.elapsed().as_millis() >= 150;
+                    if raw_silent || ctx.cursor_in_halo || ctx.ui.hovered {
+                        let moved = evaluate_hover_from_cursor(ctx, true);
+                        if raw_silent && (moved || ctx.cursor_in_halo || ctx.ui.hovered) {
+                            set_hover_guard_ms(ctx, 16);
                         } else {
                             set_hover_guard_ms(ctx, 120);
                         }
+                    } else {
+                        set_hover_guard_ms(ctx, 120);
                     }
                 }
             });
@@ -1049,28 +1031,25 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP {
-                APP_CTX.with(|cell| {
-                    if let Some(ctx) = cell.borrow().as_ref() {
-                        let lang = i18n::Lang::from_code(&ctx.ui.config.language);
-                        ctx.tray.show_menu(lang);
-                    }
-                });
+                // CRITICAL: Drop APP_CTX borrow BEFORE TrackPopupMenu enters its blocking modal loop!
+                let lang = with_ctx(|ctx| i18n::Lang::from_code(&ctx.ui.config.language));
+                if let Some(lang) = lang {
+                    tray::show_context_menu(hwnd, lang);
+                }
             } else if event == WM_LBUTTONUP {
-                APP_CTX.with(|cell| {
-                    if let Some(ctx) = cell.borrow_mut().as_mut() {
-                        if !ctx.visible || ctx.hidden_by_fullscreen {
-                            let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
-                            ctx.visible = true;
-                            ctx.hidden_by_fullscreen = false;
-                        }
-                        ctx.ui.expanded = !ctx.ui.expanded;
-                        if !ctx.ui.expanded {
-                            ctx.ui.settings_open = false;
-                            ctx.ui.audio_picker_open = false;
-                        }
-                        ctx.ui.dirty = true;
-                        sync_timers(ctx);
+                with_ctx(|ctx| {
+                    if !ctx.visible || ctx.hidden_by_fullscreen {
+                        let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                        ctx.visible = true;
+                        ctx.hidden_by_fullscreen = false;
                     }
+                    ctx.ui.expanded = !ctx.ui.expanded;
+                    if !ctx.ui.expanded {
+                        ctx.ui.settings_open = false;
+                        ctx.ui.audio_picker_open = false;
+                    }
+                    ctx.ui.dirty = true;
+                    sync_timers(ctx);
                 });
             }
             LRESULT(0)
@@ -1079,38 +1058,34 @@ unsafe extern "system" fn wnd_proc(
             let cmd = (wparam.0 & 0xFFFF) as u32;
             match cmd {
                 CMD_TOGGLE_VISIBLE => {
-                    APP_CTX.with(|cell| {
-                        if let Some(ctx) = cell.borrow_mut().as_mut() {
-                            ctx.visible = !ctx.visible;
-                            ctx.hidden_by_fullscreen = false;
-                            let _ = ShowWindow(
-                                ctx.hwnd,
-                                if ctx.visible {
-                                    SW_SHOWNOACTIVATE
-                                } else {
-                                    SW_HIDE
-                                },
-                            );
-                            ctx.ui.dirty = true;
-                            sync_timers(ctx);
-                        }
+                    with_ctx(|ctx| {
+                        ctx.visible = !ctx.visible;
+                        ctx.hidden_by_fullscreen = false;
+                        let _ = ShowWindow(
+                            ctx.hwnd,
+                            if ctx.visible {
+                                SW_SHOWNOACTIVATE
+                            } else {
+                                SW_HIDE
+                            },
+                        );
+                        ctx.ui.dirty = true;
+                        sync_timers(ctx);
                     });
                 }
                 CMD_OPEN_STUDIO => {
-                    APP_CTX.with(|cell| {
-                        if let Some(ctx) = cell.borrow_mut().as_mut() {
-                            if !ctx.visible || ctx.hidden_by_fullscreen {
-                                let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
-                                ctx.visible = true;
-                                ctx.hidden_by_fullscreen = false;
-                            }
-                            ctx.ui.expanded = true;
-                            ctx.ui.settings_open = true;
-                            ctx.ui.audio_picker_open = false;
-                            ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
-                            ctx.ui.dirty = true;
-                            sync_timers(ctx);
+                    with_ctx(|ctx| {
+                        if !ctx.visible || ctx.hidden_by_fullscreen {
+                            let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                            ctx.visible = true;
+                            ctx.hidden_by_fullscreen = false;
                         }
+                        ctx.ui.expanded = true;
+                        ctx.ui.settings_open = true;
+                        ctx.ui.audio_picker_open = false;
+                        ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
+                        ctx.ui.dirty = true;
+                        sync_timers(ctx);
                     });
                 }
                 CMD_QUIT => {
@@ -1123,16 +1098,14 @@ unsafe extern "system" fn wnd_proc(
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             if new_dpi >= 72.0 {
-                APP_CTX.with(|cell| {
-                    if let Some(ctx) = cell.borrow_mut().as_mut() {
-                        ctx.dpi = new_dpi;
-                        let (_, _, expand_up, align, rect) =
-                            position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
-                        ctx.win_rect = rect;
-                        ctx.ui.set_anchor(expand_up, align);
-                        ctx.ui.dirty = true;
-                        sync_timers(ctx);
-                    }
+                with_ctx(|ctx| {
+                    ctx.dpi = new_dpi;
+                    let (_, _, expand_up, align, rect) =
+                        position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                    ctx.win_rect = rect;
+                    ctx.ui.set_anchor(expand_up, align);
+                    ctx.ui.dirty = true;
+                    sync_timers(ctx);
                 });
             }
             LRESULT(0)
@@ -1306,7 +1279,7 @@ fn main() {
             fullscreen_timer_on: false,
             clock_timer_on: false,
             pending_gpu_trim: false,
-            tray: tray_icon,
+            _tray: tray_icon,
             visible: true,
             hidden_by_fullscreen: false,
         };

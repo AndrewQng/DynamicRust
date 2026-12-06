@@ -1,20 +1,73 @@
 use crate::i18n::{self, Lang};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics,
-    LoadIconW, LoadImageW, SetForegroundWindow, TrackPopupMenu, HICON, IDI_APPLICATION,
-    IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, SM_CXSMICON, SM_CYSMICON,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    LoadIconW, LoadImageW, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
+    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
+    SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 pub const CMD_TOGGLE_VISIBLE: u32 = 1001;
 pub const CMD_OPEN_STUDIO: u32 = 1002;
 pub const CMD_QUIT: u32 = 1004;
+
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Shows the system tray context menu OUTSIDE any `APP_CTX` RefCell borrow.
+/// `TrackPopupMenu` runs a blocking Win32 modal loop that re-enters `wnd_proc` on
+/// `WM_INPUT`, `WM_TIMER`, `EVENT_SYSTEM_FOREGROUND`, and outside clicks — holding a
+/// `RefCell` borrow across it causes an instant `BorrowMutError` abort!
+pub fn show_context_menu(hwnd: HWND, lang: Lang) {
+    if MENU_OPEN.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let s = i18n::tr(lang);
+    let to_w = |txt: &str| -> Vec<u16> { txt.encode_utf16().chain(std::iter::once(0)).collect() };
+    let w_toggle = to_w(s.tray_toggle);
+    let w_studio = to_w(s.tray_studio);
+    let w_quit = to_w(s.tray_quit);
+    unsafe {
+        if let Ok(menu) = CreatePopupMenu() {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_TOGGLE_VISIBLE as usize,
+                PCWSTR(w_toggle.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_OPEN_STUDIO as usize,
+                PCWSTR(w_studio.as_ptr()),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, PCWSTR(w_quit.as_ptr()));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            );
+            // Microsoft KB135788: force task switch / clean dismiss on next tray interaction
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+        }
+    }
+    MENU_OPEN.store(false, Ordering::Release);
+}
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -73,39 +126,6 @@ impl TrayIcon {
             hicon,
             owns_icon,
             added,
-        }
-    }
-
-    pub fn show_menu(&self, lang: Lang) {
-        let s = i18n::tr(lang);
-        let to_w = |txt: &str| -> Vec<u16> {
-            txt.encode_utf16().chain(std::iter::once(0)).collect()
-        };
-        let w_toggle = to_w(s.tray_toggle);
-        let w_studio = to_w(s.tray_studio);
-        let w_quit = to_w(s.tray_quit);
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBLE as usize, PCWSTR(w_toggle.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_STUDIO as usize, PCWSTR(w_studio.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, PCWSTR(w_quit.as_ptr()));
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
         }
     }
 }
