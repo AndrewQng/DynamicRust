@@ -1,7 +1,8 @@
-use crate::audio::VolumeState;
+use crate::audio::{AudioDevice, VolumeState};
 use crate::config::AppConfig;
 use crate::i18n::{self, Lang};
 use crate::media::{MediaCommand, MediaInfo};
+use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
 use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
 use crate::system::SystemStats;
@@ -43,6 +44,7 @@ pub enum FieldId {
     Shadow,
     HoverDelay,
     AutoCollapse,
+    NotifDuration,
     IslandScale,
 }
 
@@ -58,6 +60,7 @@ pub enum SliderId {
     Shadow,
     HoverDelay,
     AutoCollapse,
+    NotifDuration,
     IslandScale,
 }
 
@@ -68,6 +71,8 @@ pub enum WidgetAction {
     MediaNext,
     MediaSwitch,
     ToggleMute,
+    ToggleAudioPicker,
+    SelectAudioDevice(String),
     OpenStudio,
     CloseStudio,
     CollapseAll,
@@ -91,6 +96,14 @@ pub enum WidgetAction {
     ToggleClock,
     ToggleClock24h,
     ToggleSysStats,
+    ToggleBattery,
+    TogglePrivacyDots,
+    ToggleNotifications,
+    OpenNotif,
+    DismissNotif,
+    ToggleFullscreenHide,
+    ToggleGhostMode,
+    ToggleStartWithWindows,
     SetLanguage(&'static str),
     FocusField(FieldId),
     DragSlider {
@@ -113,6 +126,14 @@ pub enum UiEffect {
     SetVolume(u32),
     AdjustVolume(i32),
     ToggleMute,
+    RefreshAudioDevices,
+    SetAudioOutputDevice(String),
+    ApplyGhostMode(bool),
+    ApplyStartWithWindows(bool),
+    ActivateNotification {
+        target_hwnd: isize,
+        app_match_hint: String,
+    },
     TrimRam,
     ResetConfig,
 }
@@ -122,15 +143,21 @@ pub struct UiState {
     pub hardware: HardwareProfile,
     pub media: MediaInfo,
     pub volume: VolumeState,
+    pub audio_devices: Vec<AudioDevice>,
     pub stats: SystemStats,
 
     pub expanded: bool,
     pub settings_open: bool,
+    pub audio_picker_open: bool,
+    pub picker_scroll_y: f32,
+    pub picker_max_scroll: f32,
     pub studio_tab: StudioTab,
     pub hovered: bool,
     pub hover_open_at: Option<Instant>,
     pub collapse_at: Option<Instant>,
     pub volume_hud_until: Option<Instant>,
+    pub active_notif: Option<NotifBanner>,
+    pub notif_until: Option<Instant>,
     pub idle_trim_at: Option<Instant>,
 
     // Animated spring values (logical px)
@@ -184,14 +211,20 @@ impl UiState {
             hardware,
             media: MediaInfo::default(),
             volume: VolumeState::default(),
+            audio_devices: Vec::new(),
             stats: SystemStats::default(),
             expanded: false,
             settings_open: false,
+            audio_picker_open: false,
+            picker_scroll_y: 0.0,
+            picker_max_scroll: 0.0,
             studio_tab: StudioTab::Engine,
             hovered: false,
             hover_open_at: None,
             collapse_at: None,
             volume_hud_until: None,
+            active_notif: None,
+            notif_until: None,
             idle_trim_at: None,
             cur_w: 170.0,
             cur_h: 38.0,
@@ -269,6 +302,26 @@ impl UiState {
                 .unwrap_or(false)
     }
 
+    pub fn show_notif_banner(&self) -> bool {
+        !self.expanded
+            && !self.show_vol_hud()
+            && self.active_notif.is_some()
+            && self
+                .notif_until
+                .map(|t| Instant::now() < t || self.hovered)
+                .unwrap_or(false)
+    }
+
+    pub fn on_notification(&mut self, banner: NotifBanner) {
+        if !self.config.show_notifications {
+            return;
+        }
+        let dur_ms = self.config.notif_duration_ms.clamp(2000, 15000) as u64;
+        self.active_notif = Some(banner);
+        self.notif_until = Some(Instant::now() + std::time::Duration::from_millis(dur_ms));
+        self.dirty = true;
+    }
+
     pub fn show_now_playing(&self) -> bool {
         self.expanded && !self.settings_open
     }
@@ -283,16 +336,29 @@ impl UiState {
             // Keep Studio at crisp 1.0x so controls never shrink or clip
             (536.0, 412.0, 26.0)
         } else if self.show_now_playing() {
+            let base_h = 164.0 * scale;
+            let picker_extra = if self.audio_picker_open {
+                let count = self.audio_devices.len().clamp(1, 5) as f32;
+                34.0 + count * 34.0 + 10.0
+            } else {
+                0.0
+            };
             (
-                (448.0 * scale).min(CANVAS_W - 16.0),
-                (192.0 * scale).min(CANVAS_H - 16.0),
-                28.0 * scale,
+                (444.0 * scale).min(CANVAS_W - 16.0),
+                (base_h + picker_extra).min(CANVAS_H - 16.0),
+                26.0 * scale,
             )
         } else if self.show_vol_hud() {
             (
                 (288.0 * scale).min(CANVAS_W - 16.0),
                 (46.0 * scale).min(CANVAS_H - 16.0),
                 23.0 * scale,
+            )
+        } else if self.show_notif_banner() {
+            (
+                (376.0 * scale).min(CANVAS_W - 16.0),
+                (72.0 * scale).min(CANVAS_H - 16.0),
+                24.0 * scale,
             )
         } else {
             // idle_measured_w already includes exact `scale`!
@@ -328,7 +394,8 @@ impl UiState {
 
         let pending_timers = self.hover_open_at.is_some()
             || self.collapse_at.is_some()
-            || self.volume_hud_until.is_some();
+            || self.volume_hud_until.is_some()
+            || self.notif_until.is_some();
 
         // Only spin continuously for FPS meter when explicitly enabled (Studio idle = 0.0% CPU!)
         let fps_live = self.config.show_fps_overlay;
@@ -361,6 +428,8 @@ impl UiState {
             || self.volume_hud_until.is_some()
         {
             16_000
+        } else if self.notif_until.is_some() {
+            120_000 // Static notification banner: ultra-low CPU until auto-dismiss
         } else {
             // Caret blink only
             250_000
@@ -399,6 +468,7 @@ impl UiState {
                 self.collapse_at = None;
                 if !self.hovered && !self.settings_open && self.active_slider.is_none() {
                     self.expanded = false;
+                    self.audio_picker_open = false;
                     self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
                     self.dirty = true;
                 }
@@ -409,6 +479,15 @@ impl UiState {
         if let Some(until) = self.volume_hud_until {
             if now >= until {
                 self.volume_hud_until = None;
+                self.dirty = true;
+            }
+        }
+
+        // Notification banner auto-dismiss (pauses while hovered so user can read/click!)
+        if let Some(until) = self.notif_until {
+            if !self.hovered && now >= until {
+                self.notif_until = None;
+                self.active_notif = None;
                 self.dirty = true;
             }
         }
@@ -489,6 +568,12 @@ impl UiState {
         self.hovered = true;
         self.collapse_at = None;
         self.idle_trim_at = None;
+        // When a notification banner is showing, hovering keeps it open for reading/clicking
+        // instead of immediately replacing it with the media player!
+        if self.show_notif_banner() {
+            self.dirty = true;
+            return;
+        }
         if !self.expanded && self.config.hover_to_open {
             let delay_ms = self.config.hover_open_delay_ms as u64;
             if delay_ms == 0 {
@@ -511,10 +596,17 @@ impl UiState {
             return;
         }
 
+        if self.active_notif.is_some() && !self.expanded {
+            // Give a short grace period after cursor leaves notification banner
+            self.notif_until = Some(Instant::now() + std::time::Duration::from_millis(1200));
+            self.dirty = true;
+        }
+
         if self.expanded {
             if self.config.instant_collapse {
                 // Instant 0ms collapse the exact moment cursor exits Dynamic Island border!
                 self.expanded = false;
+                self.audio_picker_open = false;
                 self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
             } else if self.config.auto_collapse_ms > 0 {
                 self.collapse_at = Some(
@@ -594,9 +686,23 @@ impl UiState {
                     effects.push(UiEffect::MediaCmd(MediaCommand::SwitchSession(1)))
                 }
                 WidgetAction::ToggleMute => effects.push(UiEffect::ToggleMute),
+                WidgetAction::ToggleAudioPicker => {
+                    self.audio_picker_open = !self.audio_picker_open;
+                    self.picker_scroll_y = 0.0;
+                    if self.audio_picker_open {
+                        effects.push(UiEffect::RefreshAudioDevices);
+                    }
+                }
+                WidgetAction::SelectAudioDevice(id) => {
+                    for d in &mut self.audio_devices {
+                        d.is_default = d.id == id;
+                    }
+                    effects.push(UiEffect::SetAudioOutputDevice(id));
+                }
                 WidgetAction::OpenStudio => {
                     self.expanded = true;
                     self.settings_open = true;
+                    self.audio_picker_open = false;
                     self.scroll_y = 0.0;
                 }
                 WidgetAction::CloseStudio => {
@@ -607,6 +713,7 @@ impl UiState {
                 WidgetAction::CollapseAll => {
                     self.settings_open = false;
                     self.expanded = false;
+                    self.audio_picker_open = false;
                     self.focused_field = None;
                     self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
                     effects.push(UiEffect::SetFocusable(false));
@@ -686,6 +793,45 @@ impl UiState {
                     self.config.show_sys_stats = !self.config.show_sys_stats;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::ToggleBattery => {
+                    self.config.show_battery = !self.config.show_battery;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::TogglePrivacyDots => {
+                    self.config.show_privacy_dots = !self.config.show_privacy_dots;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleNotifications => {
+                    self.config.show_notifications = !self.config.show_notifications;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::OpenNotif => {
+                    if let Some(n) = self.active_notif.take() {
+                        self.notif_until = None;
+                        effects.push(UiEffect::ActivateNotification {
+                            target_hwnd: n.target_hwnd,
+                            app_match_hint: n.app_match_hint,
+                        });
+                    }
+                }
+                WidgetAction::DismissNotif => {
+                    self.active_notif = None;
+                    self.notif_until = None;
+                }
+                WidgetAction::ToggleFullscreenHide => {
+                    self.config.fullscreen_auto_hide = !self.config.fullscreen_auto_hide;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleGhostMode => {
+                    self.config.ghost_mode = !self.config.ghost_mode;
+                    effects.push(UiEffect::ApplyGhostMode(self.config.ghost_mode));
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleStartWithWindows => {
+                    self.config.start_with_windows = !self.config.start_with_windows;
+                    effects.push(UiEffect::ApplyStartWithWindows(self.config.start_with_windows));
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::SetLanguage(code) => {
                     self.config.language = code.to_string();
                     effects.push(UiEffect::SaveConfig);
@@ -728,6 +874,7 @@ impl UiState {
                     | SliderId::Shadow
                     | SliderId::HoverDelay
                     | SliderId::AutoCollapse
+                    | SliderId::NotifDuration
                     | SliderId::IslandScale
             ) {
                 effects.push(UiEffect::SaveConfig);
@@ -744,6 +891,11 @@ impl UiState {
         let mut effects = Vec::new();
         if self.show_studio() {
             self.scroll_y = (self.scroll_y - (delta as f32) * 0.35).clamp(0.0, self.max_scroll);
+            self.dirty = true;
+        } else if self.show_now_playing() && self.audio_picker_open && self.picker_max_scroll > 0.0
+        {
+            self.picker_scroll_y =
+                (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
         } else {
             let step = if delta > 0 { 4 } else { -4 };
@@ -852,6 +1004,10 @@ impl UiState {
                 self.config.auto_collapse_ms =
                     (((val / 50.0).round() * 50.0).clamp(0.0, 6000.0)) as u32;
             }
+            SliderId::NotifDuration => {
+                let secs = val.round().clamp(2.0, 15.0) as u32;
+                self.config.notif_duration_ms = secs * 1000;
+            }
             SliderId::IslandScale => {
                 self.config.scale = (val.round() / 100.0).clamp(0.85, 1.25);
             }
@@ -888,6 +1044,9 @@ impl UiState {
             }
             FieldId::HoverDelay => self.config.hover_open_delay_ms.to_string(),
             FieldId::AutoCollapse => self.config.auto_collapse_ms.to_string(),
+            FieldId::NotifDuration => ((self.config.notif_duration_ms + 500) / 1000)
+                .clamp(2, 15)
+                .to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
         }
     }
@@ -970,6 +1129,13 @@ impl UiState {
                     changed = false;
                 }
             }
+            FieldId::NotifDuration => {
+                if let Ok(v) = raw.parse::<u32>() {
+                    self.config.notif_duration_ms = v.clamp(2, 15) * 1000;
+                } else {
+                    changed = false;
+                }
+            }
             FieldId::IslandScale => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.scale = (v / 100.0).clamp(0.85, 1.25);
@@ -1010,11 +1176,18 @@ impl UiState {
                 ^ ((self.config.clock_24h as u64) << 60)
                 ^ ((self.config.show_sys_stats as u64) << 59)
                 ^ ((self.config.show_fps_overlay as u64) << 58)
-                ^ ((self.stats.cpu_percent as u64) << 48)
-                ^ ((self.stats.ram_percent as u64) << 40)
-                ^ ((self.live_fps as u64) << 28)
-                ^ (((self.config.scale * 100.0).round() as u64) << 20)
-                ^ (((self.config.font_scale * 100.0).round() as u64) << 12)
+                ^ ((self.config.show_battery as u64) << 57)
+                ^ ((self.stats.has_battery as u64) << 56)
+                ^ ((self.stats.is_charging as u64) << 55)
+                ^ ((self.config.show_privacy_dots as u64) << 54)
+                ^ ((self.stats.camera_active as u64) << 53)
+                ^ ((self.stats.mic_active as u64) << 52)
+                ^ ((self.stats.battery_percent as u64) << 44)
+                ^ ((self.stats.cpu_percent as u64) << 36)
+                ^ ((self.stats.ram_percent as u64) << 28)
+                ^ ((self.live_fps as u64) << 20)
+                ^ (((self.config.scale * 100.0).round() as u64) << 12)
+                ^ (((self.config.font_scale * 100.0).round() as u64) << 4)
                 ^ (self.config.font_family.len() as u64)
                 ^ minute.wrapping_mul(2654435761);
             if sig != self.idle_width_sig {
@@ -1072,6 +1245,8 @@ impl UiState {
             self.render_now_playing(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         } else if self.show_vol_hud() && cw > 210.0 {
             self.render_volume_hud(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
+        } else if self.show_notif_banner() && ch > 54.0 {
+            self.render_notif_banner(r, cx, cy, cw, ch, &family, fscale, base_w, crisp);
         } else {
             self.render_idle_pill(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         }
@@ -1087,8 +1262,14 @@ impl UiState {
         let fscale = self.config.font_scale.clamp(0.85, 1.35) * s;
 
         let has_media = self.config.show_media_in_idle && self.media.has_session;
-        let has_right =
-            self.config.show_clock || self.config.show_sys_stats || self.config.show_fps_overlay;
+        let has_bat = self.config.show_battery && self.stats.has_battery;
+        let has_priv =
+            self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
+        let has_right = self.config.show_clock
+            || has_bat
+            || self.config.show_sys_stats
+            || self.config.show_fps_overlay
+            || has_priv;
 
         // Compact minimal media group: album art + equalizer bars (song title hidden!)
         let thumb_sz = 22.0 * s;
@@ -1105,6 +1286,16 @@ impl UiState {
         if self.config.show_clock {
             let clk = format_clock_now(self.config.clock_24h);
             right_w += r.measure_text_width(&clk, &family, 13.0 * fscale, 600).ceil() + 2.0 * s;
+            r_items += 1;
+        }
+        if has_bat {
+            if r_items > 0 {
+                right_w += 9.0 * s;
+            }
+            let bat_txt = format!("{}%", self.stats.battery_percent);
+            right_w += 24.5 * s
+                + r.measure_text_width(&bat_txt, &family, 12.0 * fscale, 600)
+                    .ceil();
             r_items += 1;
         }
         if self.config.show_sys_stats {
@@ -1126,24 +1317,32 @@ impl UiState {
             };
             let txt = format!("{fps_val}Hz");
             right_w += r.measure_text_width(&txt, &family, 11.5 * fscale, 700).ceil() + 2.0 * s;
+            r_items += 1;
+        }
+        if has_priv {
+            if r_items > 0 {
+                right_w += 8.0 * s;
+            }
+            let dots = (self.stats.camera_active as usize) + (self.stats.mic_active as usize);
+            right_w += dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s;
         }
 
-        let side_pad = 14.0 * s;
-        let div_gap = 10.0 * s;
+        let left_pad = if has_media { 9.0 * s } else { 14.0 * s };
+        let right_pad = if has_priv { 11.0 * s } else { 14.0 * s };
+        let group_gap = 12.0 * s;
 
         let total = if has_media && has_right {
-            // Symmetrical width so the vertical divider `|` sits at the EXACT 50% center of the Island!
-            let half = left_w.max(right_w) + div_gap + side_pad;
-            (half * 2.0).ceil()
+            // Tight, optically balanced Dynamic Island width — zero wasted blank space on the left!
+            (left_pad + left_w + group_gap + right_w + right_pad).ceil()
         } else if has_media {
-            (left_w + side_pad * 2.0).ceil()
+            (left_w + 18.0 * s).ceil()
         } else if has_right {
-            (right_w + side_pad * 2.0).ceil()
+            (right_w + 28.0 * s).ceil()
         } else {
             (120.0 * s).ceil()
         };
 
-        self.idle_measured_w = total.clamp(92.0, 410.0);
+        self.idle_measured_w = total.clamp(84.0, 410.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1166,15 +1365,22 @@ impl UiState {
         let mid_x = cx + cw * 0.5;
 
         let has_media = self.config.show_media_in_idle && self.media.has_session;
-        let has_right =
-            self.config.show_clock || self.config.show_sys_stats || self.config.show_fps_overlay;
+        let has_bat = self.config.show_battery && self.stats.has_battery;
+        let has_priv =
+            self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
+        let has_right = self.config.show_clock
+            || has_bat
+            || self.config.show_sys_stats
+            || self.config.show_fps_overlay
+            || has_priv;
 
         let thumb_sz = 22.0 * s;
-        let thumb_r = 6.0 * s;
+        let thumb_r = 10.0 * s;
         let media_gap = 8.0 * s;
         let eq_w = 16.5 * s;
         let left_w = thumb_sz + media_gap + eq_w;
-        let div_gap = 10.0 * s;
+        let left_pad = 9.0 * s;
+        let group_gap = 12.0 * s;
 
         let draw_media_group = |r: &mut NativeRenderer,
                                 start_x: f32,
@@ -1216,6 +1422,21 @@ impl UiState {
             .map(|t| r.measure_text_width(t, family, 13.0 * eff_fscale, 600).ceil() + 2.0 * s)
             .unwrap_or(0.0);
 
+        let bat_str = if has_bat {
+            Some(format!("{}%", self.stats.battery_percent))
+        } else {
+            None
+        };
+        let bat_txt_w = bat_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, family, 12.0 * eff_fscale, 600).ceil())
+            .unwrap_or(0.0);
+        let bat_w = if has_bat {
+            24.5 * s + bat_txt_w
+        } else {
+            0.0
+        };
+
         let sys_str = if self.config.show_sys_stats {
             Some(format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent))
         } else {
@@ -1241,10 +1462,24 @@ impl UiState {
             .map(|t| r.measure_text_width(t, family, 11.5 * eff_fscale, 700).ceil() + 2.0 * s)
             .unwrap_or(0.0);
 
+        let priv_w = if has_priv {
+            let dots = (self.stats.camera_active as usize) + (self.stats.mic_active as usize);
+            dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s
+        } else {
+            0.0
+        };
+
         let mut right_total = 0.0f32;
         let mut r_cnt = 0;
         if clk_w > 0.0 {
             right_total += clk_w;
+            r_cnt += 1;
+        }
+        if bat_w > 0.0 {
+            if r_cnt > 0 {
+                right_total += 9.0 * s;
+            }
+            right_total += bat_w;
             r_cnt += 1;
         }
         if sys_w > 0.0 {
@@ -1259,30 +1494,16 @@ impl UiState {
                 right_total += 8.0 * s;
             }
             right_total += fps_w;
+            r_cnt += 1;
+        }
+        if priv_w > 0.0 {
+            if r_cnt > 0 {
+                right_total += 8.0 * s;
+            }
+            right_total += priv_w;
         }
 
-        if has_media && has_right {
-            // Vertical divider dead-center horizontally & vertically inside the Dynamic Island!
-            let div_h = 14.0 * s;
-            r.fill_rounded_rect(
-                (mid_x - 0.5).round(),
-                mid_y - div_h * 0.5,
-                1.0,
-                div_h,
-                0.5,
-                Rgba::new(1.0, 1.0, 1.0, 0.28),
-            );
-
-            let left_start = (mid_x - div_gap - left_w).max(cx + 8.0 * s);
-            draw_media_group(
-                r,
-                left_start,
-                self.art.as_ref(),
-                self.media.is_playing,
-                self.eq_phase,
-            );
-
-            let mut rx = mid_x + div_gap;
+        let draw_right_group = |r: &mut NativeRenderer, mut rx: f32| {
             if let Some(ref clk) = clk_str {
                 r.draw_text(
                     clk,
@@ -1297,7 +1518,38 @@ impl UiState {
                     TextAlign::Left,
                     crisp,
                 );
-                rx += clk_w + 8.0 * s;
+                rx += clk_w + 9.0 * s;
+            }
+            if let Some(ref bat) = bat_str {
+                draw_battery_icon(
+                    r,
+                    rx,
+                    mid_y + 0.5 * s,
+                    s,
+                    self.stats.battery_percent,
+                    self.stats.is_charging,
+                );
+                let bat_col = if self.stats.is_charging {
+                    Rgba::u8(52, 211, 153, 0.96)
+                } else if self.stats.battery_percent <= 20 {
+                    Rgba::u8(248, 113, 113, 0.96)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.90)
+                };
+                r.draw_text(
+                    bat,
+                    (rx + 24.5 * s).round(),
+                    cy - 0.5 * s,
+                    bat_txt_w + 4.0,
+                    ch,
+                    family,
+                    12.0 * eff_fscale,
+                    600,
+                    bat_col,
+                    TextAlign::Left,
+                    crisp,
+                );
+                rx += bat_w + 9.0 * s;
             }
             if let Some(ref sys) = sys_str {
                 r.draw_text(
@@ -1329,7 +1581,38 @@ impl UiState {
                     TextAlign::Left,
                     crisp,
                 );
+                rx += fps_w + 8.0 * s;
             }
+            if has_priv {
+                let mut dx = rx + 4.0 * s;
+                if self.stats.camera_active {
+                    r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28));
+                    r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(34, 197, 94, 1.0));
+                    dx += 12.0 * s;
+                }
+                if self.stats.mic_active {
+                    r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(251, 146, 60, 0.28));
+                    r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(251, 146, 60, 1.0));
+                }
+            }
+        };
+
+        if has_media && has_right {
+            // Clean tight Dynamic Island layout: concentric album art on left, status on right, no divider!
+            let content_w = left_w + group_gap + right_total;
+            let start_x = if cw >= content_w + left_pad + 10.0 * s {
+                cx + left_pad
+            } else {
+                (mid_x - content_w * 0.5).max(cx + 6.0 * s)
+            };
+            draw_media_group(
+                r,
+                start_x,
+                self.art.as_ref(),
+                self.media.is_playing,
+                self.eq_phase,
+            );
+            draw_right_group(r, start_x + left_w + group_gap);
         } else if has_media {
             draw_media_group(
                 r,
@@ -1339,54 +1622,7 @@ impl UiState {
                 self.eq_phase,
             );
         } else if has_right {
-            let mut rx = mid_x - right_total * 0.5;
-            if let Some(ref clk) = clk_str {
-                r.draw_text(
-                    clk,
-                    rx,
-                    cy,
-                    clk_w + 4.0,
-                    ch,
-                    family,
-                    13.0 * eff_fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.96),
-                    TextAlign::Left,
-                    crisp,
-                );
-                rx += clk_w + 8.0 * s;
-            }
-            if let Some(ref sys) = sys_str {
-                r.draw_text(
-                    sys,
-                    rx,
-                    cy,
-                    sys_w + 4.0,
-                    ch,
-                    family,
-                    11.5 * eff_fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.85),
-                    TextAlign::Left,
-                    crisp,
-                );
-                rx += sys_w + 8.0 * s;
-            }
-            if let Some(ref fps) = fps_str {
-                r.draw_text(
-                    fps,
-                    rx,
-                    cy,
-                    fps_w + 4.0,
-                    ch,
-                    family,
-                    11.5 * eff_fscale,
-                    700,
-                    accent,
-                    TextAlign::Left,
-                    crisp,
-                );
-            }
+            draw_right_group(r, mid_x - right_total * 0.5);
         } else {
             let s_tr = i18n::tr(Lang::from_code(&self.config.language));
             r.draw_text(
@@ -1426,12 +1662,7 @@ impl UiState {
             h: 28.0,
         };
         let hovered = btn.contains(self.mouse_x, self.mouse_y);
-        r.fill_circle(
-            btn.x + 14.0,
-            mid_y,
-            14.0,
-            Rgba::new(1.0, 1.0, 1.0, if hovered { 0.24 } else { 0.14 }),
-        );
+        r.draw_glass_circle_btn(btn.x + 14.0, mid_y, 14.0, hovered, false, false, accent);
         draw_volume_icon(
             r,
             btn.x + 14.0,
@@ -1489,6 +1720,172 @@ impl UiState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_notif_banner(
+        &mut self,
+        r: &mut NativeRenderer,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        family: &str,
+        fscale: f32,
+        base_w: u16,
+        crisp: bool,
+    ) {
+        let Some(notif) = self.active_notif.clone() else {
+            return;
+        };
+        let lang = Lang::from_code(&self.config.language);
+        let brand_col = Rgba::from_hex(notif.accent_hex, 1.0);
+
+        // Whole banner body is clickable to focus the notification's app/browser tab
+        let open_rect = RectF {
+            x: cx + 4.0,
+            y: cy + 4.0,
+            w: (cw - 40.0).max(40.0),
+            h: (ch - 8.0).max(20.0),
+        };
+        self.widgets.push(HitItem {
+            rect: open_rect,
+            action: WidgetAction::OpenNotif,
+        });
+
+        // Brand badge squircle on left
+        let icon_sz = 42.0;
+        let ix = cx + 14.0;
+        let iy = cy + (ch - icon_sz) * 0.5;
+        r.fill_rounded_rect(ix, iy, icon_sz, icon_sz, 13.0, brand_col.with_alpha(0.92));
+        r.draw_rounded_rect(
+            ix,
+            iy,
+            icon_sz,
+            icon_sz,
+            13.0,
+            1.0,
+            Rgba::new(1.0, 1.0, 1.0, 0.30),
+        );
+        let badge_txt_col = if notif.accent_hex == "#E2E8F0" {
+            Rgba::u8(15, 23, 42, 0.96)
+        } else {
+            Rgba::new(1.0, 1.0, 1.0, 0.98)
+        };
+        r.draw_text(
+            notif.badge_text,
+            ix,
+            iy,
+            icon_sz,
+            icon_sz,
+            family,
+            if notif.badge_text.len() > 1 {
+                13.5 * fscale
+            } else {
+                17.0 * fscale
+            },
+            700,
+            badge_txt_col,
+            TextAlign::Center,
+            crisp,
+        );
+
+        let tx = ix + icon_sz + 12.0;
+        let tw = (cw - (tx - cx) - 38.0).max(80.0);
+
+        let now_lbl = match lang {
+            Lang::Vi => "vừa xong",
+            Lang::Zh => "刚刚",
+            Lang::En => "now",
+        };
+        let header_txt = format!("{}  \u{00B7}  {}", notif.app_name.to_uppercase(), now_lbl);
+        r.draw_text(
+            &header_txt,
+            tx,
+            cy + 9.0,
+            tw,
+            14.0,
+            family,
+            10.0 * fscale,
+            700,
+            brand_col.with_alpha(0.95),
+            TextAlign::Left,
+            crisp,
+        );
+
+        let (line1, line2) = if notif.unread_count > 0 {
+            let msg = match lang {
+                Lang::Vi => format!("{} thông báo mới", notif.unread_count),
+                Lang::Zh => format!("{} 条新通知", notif.unread_count),
+                Lang::En => {
+                    if notif.unread_count == 1 {
+                        "1 new notification".to_string()
+                    } else {
+                        format!("{} new notifications", notif.unread_count)
+                    }
+                }
+            };
+            (msg, notif.title.clone())
+        } else if notif.body.is_empty() {
+            (notif.title.clone(), notif.app_name.clone())
+        } else {
+            (notif.title.clone(), notif.body.clone())
+        };
+
+        r.draw_text(
+            &line1,
+            tx,
+            cy + 25.0,
+            tw,
+            19.0,
+            family,
+            13.0 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.98),
+            TextAlign::Left,
+            crisp,
+        );
+        r.draw_text(
+            &line2,
+            tx,
+            cy + 45.0,
+            tw,
+            17.0,
+            family,
+            11.5 * fscale,
+            base_w,
+            Rgba::new(1.0, 1.0, 1.0, 0.74),
+            TextAlign::Left,
+            crisp,
+        );
+
+        // Dismiss button on right (Liquid Glass)
+        let close_rect = RectF {
+            x: cx + cw - 32.0,
+            y: cy + (ch - 22.0) * 0.5,
+            w: 22.0,
+            h: 22.0,
+        };
+        let hov = close_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            close_rect.x + 11.0,
+            close_rect.y + 11.0,
+            11.0,
+            hov,
+            false,
+            false,
+            brand_col,
+        );
+        draw_close_icon(
+            r,
+            close_rect.x + 11.0,
+            close_rect.y + 11.0,
+            Rgba::new(1.0, 1.0, 1.0, 0.90),
+        );
+        self.widgets.push(HitItem {
+            rect: close_rect,
+            action: WidgetAction::DismissNotif,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_now_playing(
         &mut self,
         r: &mut NativeRenderer,
@@ -1503,9 +1900,9 @@ impl UiState {
         crisp: bool,
     ) {
         let s = self.config.scale.clamp(0.85, 1.0);
-        let pad_x = 18.0 * s;
+        let pad_x = 16.0 * s;
         let pad_y = 14.0 * s;
-        let art_sz = (64.0 * s).round();
+        let art_sz = (60.0 * s).round();
         let art_x = cx + pad_x;
         let art_y = cy + pad_y;
         let art_r = 14.0 * s;
@@ -1519,26 +1916,19 @@ impl UiState {
                 art_sz,
                 art_r,
                 1.0,
-                Rgba::new(1.0, 1.0, 1.0, 0.22),
+                Rgba::new(1.0, 1.0, 1.0, 0.28),
             );
         } else {
-            r.fill_rounded_rect(
-                art_x,
-                art_y,
-                art_sz,
-                art_sz,
-                art_r,
-                Rgba::new(1.0, 1.0, 1.0, 0.12),
-            );
+            r.draw_glass_pill_btn(art_x, art_y, art_sz, art_sz, art_r, false, false, accent);
             draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 13.0 * s, accent);
         }
 
         // Metadata column
-        let meta_x = art_x + art_sz + 14.0;
-        let meta_w = (cw - pad_x * 2.0 - art_sz - 14.0).max(120.0);
+        let meta_x = art_x + art_sz + 13.0;
+        let meta_w = (cw - pad_x * 2.0 - art_sz - 13.0).max(120.0);
 
         let tr = i18n::tr(Lang::from_code(&self.config.language));
-        // Source badge + session switch + Settings gear button
+        // Centered Liquid Glass source badge (no more off-center left-aligned text!)
         let source_txt = if self.media.has_session {
             if self.media.app_name.is_empty() {
                 tr.source_media.to_string()
@@ -1548,26 +1938,23 @@ impl UiState {
         } else {
             tr.source_fallback.to_string()
         };
-        let badge_w = (r.measure_text_width(&source_txt, family, 10.5 * fscale, 700) + 22.0).min(160.0);
-        r.fill_rounded_rect(
-            meta_x,
-            art_y + 1.0,
-            badge_w,
-            19.0,
-            9.5,
-            Rgba::new(1.0, 1.0, 1.0, 0.14),
-        );
+        let badge_txt_w = r
+            .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
+            .ceil();
+        let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
+        let badge_h = 19.0;
+        r.draw_glass_pill_btn(meta_x, art_y, badge_w, badge_h, badge_h * 0.5, false, false, accent);
         r.draw_text(
             &source_txt,
-            meta_x + 8.0,
-            art_y + 1.0,
-            badge_w - 16.0,
-            19.0,
+            meta_x,
+            art_y,
+            badge_w,
+            badge_h,
             family,
-            10.5 * fscale,
+            10.0 * fscale,
             700,
             accent,
-            TextAlign::Left,
+            TextAlign::Center,
             crisp,
         );
 
@@ -1575,18 +1962,20 @@ impl UiState {
             let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
             let sw_rect = RectF {
                 x: meta_x + badge_w + 6.0,
-                y: art_y + 1.0,
+                y: art_y,
                 w: 34.0,
-                h: 19.0,
+                h: badge_h,
             };
             let hov = sw_rect.contains(self.mouse_x, self.mouse_y);
-            r.fill_rounded_rect(
+            r.draw_glass_pill_btn(
                 sw_rect.x,
                 sw_rect.y,
                 sw_rect.w,
                 sw_rect.h,
-                9.5,
-                Rgba::new(1.0, 1.0, 1.0, if hov { 0.24 } else { 0.13 }),
+                badge_h * 0.5,
+                hov,
+                false,
+                accent,
             );
             r.draw_text(
                 &sw_txt,
@@ -1595,9 +1984,9 @@ impl UiState {
                 sw_rect.w,
                 sw_rect.h,
                 family,
-                10.5 * fscale,
+                10.0 * fscale,
                 600,
-                Rgba::new(1.0, 1.0, 1.0, 0.92),
+                Rgba::new(1.0, 1.0, 1.0, 0.94),
                 TextAlign::Center,
                 crisp,
             );
@@ -1607,25 +1996,65 @@ impl UiState {
             });
         }
 
-        // Settings gear button (top-right)
+        // Liquid Glass Audio Output Switcher & Settings Gear buttons (top-right)
         let gear_rect = RectF {
-            x: cx + cw - pad_x - 26.0,
+            x: cx + cw - pad_x - 27.0,
             y: art_y - 2.0,
-            w: 26.0,
-            h: 26.0,
+            w: 27.0,
+            h: 27.0,
         };
+        let out_rect = RectF {
+            x: gear_rect.x - 33.0,
+            y: art_y - 2.0,
+            w: 27.0,
+            h: 27.0,
+        };
+        let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
+        let active_is_hp = self
+            .audio_devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.is_headphone)
+            .unwrap_or(false);
+        r.draw_glass_circle_btn(
+            out_rect.x + 13.5,
+            out_rect.y + 13.5,
+            13.5,
+            out_hov,
+            self.audio_picker_open,
+            false,
+            accent,
+        );
+        let out_icon_col = if self.audio_picker_open {
+            accent
+        } else {
+            Rgba::new(1.0, 1.0, 1.0, 0.94)
+        };
+        if active_is_hp {
+            draw_headphone_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
+        } else {
+            draw_speaker_output_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
+        }
+        self.widgets.push(HitItem {
+            rect: out_rect,
+            action: WidgetAction::ToggleAudioPicker,
+        });
+
         let gear_hov = gear_rect.contains(self.mouse_x, self.mouse_y);
-        r.fill_circle(
-            gear_rect.x + 13.0,
-            gear_rect.y + 13.0,
-            13.0,
-            Rgba::new(1.0, 1.0, 1.0, if gear_hov { 0.25 } else { 0.12 }),
+        r.draw_glass_circle_btn(
+            gear_rect.x + 13.5,
+            gear_rect.y + 13.5,
+            13.5,
+            gear_hov,
+            false,
+            false,
+            accent,
         );
         draw_gear_icon(
             r,
-            gear_rect.x + 13.0,
-            gear_rect.y + 13.0,
-            Rgba::new(1.0, 1.0, 1.0, 0.92),
+            gear_rect.x + 13.5,
+            gear_rect.y + 13.5,
+            Rgba::new(1.0, 1.0, 1.0, 0.94),
         );
         self.widgets.push(HitItem {
             rect: gear_rect,
@@ -1656,11 +2085,11 @@ impl UiState {
         r.draw_text(
             title,
             meta_x,
-            art_y + 23.0,
-            meta_w - 30.0,
-            22.0,
+            art_y + 22.0,
+            (meta_w - 64.0).max(80.0),
+            21.0,
             family,
-            14.5 * fscale,
+            14.2 * fscale,
             700,
             Rgba::new(1.0, 1.0, 1.0, 0.98),
             TextAlign::Left,
@@ -1669,19 +2098,20 @@ impl UiState {
         r.draw_text(
             artist,
             meta_x,
-            art_y + 45.0,
+            art_y + 43.0,
             meta_w,
-            18.0,
+            17.0,
             family,
-            12.0 * fscale,
+            11.8 * fscale,
             base_w,
             Rgba::new(1.0, 1.0, 1.0, 0.74),
             TextAlign::Left,
             crisp,
         );
 
-        // Seekbar row
-        let seek_y = cy + ch - 76.0 * s;
+        // Tight, balanced vertical rhythm: seekbar sits cleanly right under art/artist (zero void!)
+        let media_base_h = (164.0 * self.config.scale.clamp(0.85, 1.25)).min(ch);
+        let seek_y = cy + 86.0 * s;
         let pos_txt = format_duration(self.display_pos_secs);
         let dur_txt = format_duration(self.media.duration_secs);
         r.draw_text(
@@ -1733,8 +2163,8 @@ impl UiState {
             crisp,
         );
 
-        // Bottom controls row: Prev, Play/Pause, Next, EQ, and inline volume
-        let ctrl_y = cy + ch - 31.0 * s;
+        // Bottom controls row: Prev, Play/Pause, Next, EQ, and inline volume (all Liquid Glass!)
+        let ctrl_y = cy + 131.0 * s;
         let prev_rect = RectF {
             x: cx + pad_x,
             y: ctrl_y - 16.0,
@@ -1755,11 +2185,14 @@ impl UiState {
         };
 
         let prev_hov = prev_rect.contains(self.mouse_x, self.mouse_y);
-        r.fill_circle(
+        r.draw_glass_circle_btn(
             prev_rect.x + 16.0,
             ctrl_y,
             16.0,
-            Rgba::new(1.0, 1.0, 1.0, if prev_hov { 0.24 } else { 0.12 }),
+            prev_hov,
+            false,
+            false,
+            accent,
         );
         draw_skip_icon(r, prev_rect.x + 16.0, ctrl_y, false, Rgba::new(1.0, 1.0, 1.0, 0.96));
         self.widgets.push(HitItem {
@@ -1768,18 +2201,21 @@ impl UiState {
         });
 
         let play_hov = play_rect.contains(self.mouse_x, self.mouse_y);
-        r.fill_circle(
+        r.draw_glass_circle_btn(
             play_rect.x + 18.0,
             ctrl_y,
             if play_hov { 19.0 } else { 18.0 },
-            Rgba::new(1.0, 1.0, 1.0, 0.95),
+            play_hov,
+            false,
+            true,
+            accent,
         );
         draw_play_pause_icon(
             r,
             play_rect.x + 18.0,
             ctrl_y,
             self.media.is_playing,
-            Rgba::u8(11, 17, 32, 1.0),
+            Rgba::new(1.0, 1.0, 1.0, 0.98),
         );
         self.widgets.push(HitItem {
             rect: play_rect,
@@ -1787,11 +2223,14 @@ impl UiState {
         });
 
         let next_hov = next_rect.contains(self.mouse_x, self.mouse_y);
-        r.fill_circle(
+        r.draw_glass_circle_btn(
             next_rect.x + 16.0,
             ctrl_y,
             16.0,
-            Rgba::new(1.0, 1.0, 1.0, if next_hov { 0.24 } else { 0.12 }),
+            next_hov,
+            false,
+            false,
+            accent,
         );
         draw_skip_icon(r, next_rect.x + 16.0, ctrl_y, true, Rgba::new(1.0, 1.0, 1.0, 0.96));
         self.widgets.push(HitItem {
@@ -1808,26 +2247,29 @@ impl UiState {
             accent,
         );
 
-        // Inline Volume
+        // Inline Volume (Liquid Glass mute button)
         let vol_btn = RectF {
             x: cx + cw - pad_x - 134.0,
-            y: ctrl_y - 13.0,
-            w: 26.0,
-            h: 26.0,
+            y: ctrl_y - 13.5,
+            w: 27.0,
+            h: 27.0,
         };
         let vol_hov = vol_btn.contains(self.mouse_x, self.mouse_y);
-        r.fill_circle(
-            vol_btn.x + 13.0,
+        r.draw_glass_circle_btn(
+            vol_btn.x + 13.5,
             ctrl_y,
-            13.0,
-            Rgba::new(1.0, 1.0, 1.0, if vol_hov { 0.24 } else { 0.12 }),
+            13.5,
+            vol_hov,
+            self.volume.muted,
+            false,
+            Rgba::u8(248, 113, 113, 1.0),
         );
         draw_volume_icon(
             r,
-            vol_btn.x + 13.0,
+            vol_btn.x + 13.5,
             ctrl_y,
             self.volume.muted || self.volume.level == 0,
-            Rgba::new(1.0, 1.0, 1.0, 0.94),
+            Rgba::new(1.0, 1.0, 1.0, 0.96),
         );
         self.widgets.push(HitItem {
             rect: vol_btn,
@@ -1854,6 +2296,134 @@ impl UiState {
                 max: 100.0,
             },
         });
+
+        // Inline expandable Audio Output Device Switcher (Speakers / Headphones / Bluetooth)
+        let picker_top = cy + media_base_h + 2.0;
+        let picker_avail = (cy + ch - 10.0) - picker_top;
+        if self.audio_picker_open && picker_avail > 28.0 {
+            r.fill_rounded_rect(
+                cx + pad_x,
+                picker_top,
+                cw - pad_x * 2.0,
+                1.0,
+                0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.16),
+            );
+            r.draw_text(
+                &tr.audio_output_title.to_uppercase(),
+                cx + pad_x,
+                picker_top + 6.0,
+                cw - pad_x * 2.0,
+                16.0,
+                family,
+                10.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.56),
+                TextAlign::Left,
+                crisp,
+            );
+
+            let list_y = picker_top + 26.0;
+            let list_h = (cy + ch - 10.0 - list_y).max(1.0);
+            let row_w = cw - pad_x * 2.0;
+            let row_h = 30.0;
+            let row_gap = 4.0;
+
+            let total_h = (self.audio_devices.len().max(1) as f32) * (row_h + row_gap) - row_gap;
+            self.picker_max_scroll = (total_h - list_h).max(0.0);
+            self.picker_scroll_y = self.picker_scroll_y.clamp(0.0, self.picker_max_scroll);
+
+            r.push_rect_clip(cx + pad_x - 2.0, list_y, row_w + 4.0, list_h);
+            if self.audio_devices.is_empty() {
+                r.draw_text(
+                    tr.audio_no_devices,
+                    cx + pad_x,
+                    list_y,
+                    row_w,
+                    row_h,
+                    family,
+                    11.5 * fscale,
+                    base_w,
+                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    TextAlign::Center,
+                    crisp,
+                );
+            } else {
+                let mut ry = list_y - self.picker_scroll_y;
+                for i in 0..self.audio_devices.len() {
+                    let row_rect = RectF {
+                        x: cx + pad_x,
+                        y: ry,
+                        w: row_w,
+                        h: row_h,
+                    };
+                    if row_rect.y + row_rect.h > list_y && row_rect.y < list_y + list_h {
+                        let hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                        let is_def = self.audio_devices[i].is_default;
+                        let is_hp = self.audio_devices[i].is_headphone;
+                        r.draw_glass_pill_btn(
+                            row_rect.x,
+                            row_rect.y,
+                            row_rect.w,
+                            row_rect.h,
+                            10.0,
+                            hov,
+                            is_def,
+                            accent,
+                        );
+                        let icon_col = if is_def {
+                            accent
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.80)
+                        };
+                        if is_hp {
+                            draw_headphone_icon(
+                                r,
+                                row_rect.x + 15.0,
+                                row_rect.y + row_rect.h * 0.5,
+                                icon_col,
+                            );
+                        } else {
+                            draw_speaker_output_icon(
+                                r,
+                                row_rect.x + 15.0,
+                                row_rect.y + row_rect.h * 0.5,
+                                icon_col,
+                            );
+                        }
+                        r.draw_text(
+                            &self.audio_devices[i].name,
+                            row_rect.x + 30.0,
+                            row_rect.y,
+                            (row_rect.w - 56.0).max(40.0),
+                            row_rect.h,
+                            family,
+                            11.5 * fscale,
+                            if is_def { 600 } else { base_w },
+                            Rgba::new(1.0, 1.0, 1.0, if is_def { 0.98 } else { 0.86 }),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        if is_def {
+                            draw_check_icon(
+                                r,
+                                row_rect.x + row_rect.w - 15.0,
+                                row_rect.y + row_rect.h * 0.5,
+                                accent,
+                            );
+                        }
+                        self.widgets.push(HitItem {
+                            rect: row_rect,
+                            action: WidgetAction::SelectAudioDevice(
+                                self.audio_devices[i].id.clone(),
+                            ),
+                        });
+                    }
+                    ry += row_h + row_gap;
+                }
+            }
+            r.pop_rect_clip();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2807,6 +3377,146 @@ impl UiState {
                     crisp,
                 );
 
+                let bat_on = self.config.show_battery;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.battery_title,
+                    tr.battery_sub,
+                    bat_on,
+                    WidgetAction::ToggleBattery,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let priv_on = self.config.show_privacy_dots;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.privacy_dots_title,
+                    tr.privacy_dots_sub,
+                    priv_on,
+                    WidgetAction::TogglePrivacyDots,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let notif_on = self.config.show_notifications;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.notif_title,
+                    tr.notif_sub,
+                    notif_on,
+                    WidgetAction::ToggleNotifications,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                if notif_on {
+                    let secs = ((self.config.notif_duration_ms + 500) / 1000).clamp(2, 15);
+                    let nd_sub = i18n::notif_duration_sub(lang, secs);
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.notif_duration_title,
+                        &nd_sub,
+                        SliderId::NotifDuration,
+                        secs as f32,
+                        2.0,
+                        15.0,
+                        FieldId::NotifDuration,
+                        "s",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
+
+                let fs_hide = self.config.fullscreen_auto_hide;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.fullscreen_hide_title,
+                    tr.fullscreen_hide_sub,
+                    fs_hide,
+                    WidgetAction::ToggleFullscreenHide,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let ghost_on = self.config.ghost_mode;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ghost_mode_title,
+                    tr.ghost_mode_sub,
+                    ghost_on,
+                    WidgetAction::ToggleGhostMode,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let startup_on = self.config.start_with_windows;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.startup_title,
+                    tr.startup_sub,
+                    startup_on,
+                    WidgetAction::ToggleStartWithWindows,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 // Reset row
                 let rrow_h = 46.0;
                 r.fill_rounded_rect(inner_x, y, row_w, rrow_h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
@@ -3653,6 +4363,83 @@ fn draw_back_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
 fn draw_close_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_line(cx - 4.2, cy - 4.2, cx + 4.2, cy + 4.2, 1.7, color);
     r.draw_line(cx + 4.2, cy - 4.2, cx - 4.2, cy + 4.2, 1.7, color);
+}
+
+fn draw_headphone_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Crisp headband arch + left/right ear cups
+    r.draw_line(cx - 5.2, cy + 0.5, cx - 4.4, cy - 3.2, 1.5, color);
+    r.draw_line(cx - 4.4, cy - 3.2, cx - 1.8, cy - 5.2, 1.5, color);
+    r.draw_line(cx - 1.8, cy - 5.2, cx + 1.8, cy - 5.2, 1.5, color);
+    r.draw_line(cx + 1.8, cy - 5.2, cx + 4.4, cy - 3.2, 1.5, color);
+    r.draw_line(cx + 4.4, cy - 3.2, cx + 5.2, cy + 0.5, 1.5, color);
+    r.fill_rounded_rect(cx - 6.5, cy - 0.5, 2.8, 5.8, 1.3, color);
+    r.fill_rounded_rect(cx + 3.7, cy - 0.5, 2.8, 5.8, 1.3, color);
+}
+
+fn draw_speaker_output_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Crisp speaker cabinet with tweeter & woofer
+    r.draw_rounded_rect(cx - 4.5, cy - 6.0, 9.0, 12.0, 2.0, 1.4, color);
+    r.fill_circle(cx, cy - 2.6, 1.3, color);
+    r.draw_circle(cx, cy + 2.2, 2.3, 1.3, color);
+}
+
+fn draw_check_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_line(cx - 4.0, cy + 0.2, cx - 1.2, cy + 3.2, 1.8, color);
+    r.draw_line(cx - 1.2, cy + 3.2, cx + 4.4, cy - 3.0, 1.8, color);
+}
+
+fn draw_battery_icon(
+    r: &NativeRenderer,
+    x: f32,
+    mid_y: f32,
+    s: f32,
+    percent: u8,
+    charging: bool,
+) {
+    // Pixel-snapped Direct2D coordinates for razor-sharp outline & symmetrical inner fill
+    let bw = (17.0 * s).round();
+    let bh = (10.0 * s).round();
+    let bx = x.round();
+    let by = (mid_y - bh * 0.5).round();
+    let col = if charging {
+        Rgba::u8(52, 211, 153, 0.96)
+    } else if percent <= 20 {
+        Rgba::u8(248, 113, 113, 0.96)
+    } else {
+        Rgba::new(1.0, 1.0, 1.0, 0.92)
+    };
+    let stroke = (1.2 * s).max(1.0);
+    r.draw_rounded_rect(
+        bx + 0.5,
+        by + 0.5,
+        bw - 1.0,
+        bh - 1.0,
+        2.5 * s,
+        stroke,
+        col.with_alpha(0.88),
+    );
+    // Crisp battery positive terminal nub centered vertically
+    let nub_h = (4.0 * s).round().max(3.0);
+    r.fill_rounded_rect(
+        bx + bw + 1.0,
+        (by + (bh - nub_h) * 0.5).round(),
+        (1.8 * s).round().max(1.5),
+        nub_h,
+        0.8,
+        col.with_alpha(0.82),
+    );
+    let inset = (2.2 * s).round().max(2.0);
+    let inner_w = (bw - inset * 2.0).max(2.0);
+    let inner_h = (bh - inset * 2.0).max(2.0);
+    let fill_w = (inner_w * (percent.min(100) as f32 / 100.0)).max(2.0);
+    r.fill_rounded_rect(
+        bx + inset,
+        by + inset,
+        fill_w,
+        inner_h,
+        1.1 * s,
+        col,
+    );
 }
 
 fn format_clock_now(is24h: bool) -> String {

@@ -1214,6 +1214,201 @@ impl NativeRenderer {
         text.len() as f32 * size * 0.55
     }
 
+    /// Draws an authentic Apple Liquid Glass circular button with vertical refraction gradient,
+    /// luminous top-lit specular glass bevel, and smooth hover/active glow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_glass_circle_btn(
+        &self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        hovered: bool,
+        active: bool,
+        primary: bool,
+        accent: Rgba,
+    ) {
+        let ell = D2D1_ELLIPSE {
+            point: D2D_POINT_2F { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        let (top_col, mid_col, bot_col, rim_top, rim_bot) = if primary {
+            let h: f32 = if hovered { 0.09 } else { 0.0 };
+            (
+                Rgba::new(1.0, 1.0, 1.0, (0.38f32 + h).min(0.55)),
+                Rgba::new(
+                    0.75 + accent.r * 0.25,
+                    0.75 + accent.g * 0.25,
+                    0.75 + accent.b * 0.25,
+                    0.22 + h * 0.6,
+                ),
+                Rgba::new(1.0, 1.0, 1.0, 0.14 + h * 0.5),
+                Rgba::new(1.0, 1.0, 1.0, if hovered { 0.82 } else { 0.68 }),
+                Rgba::new(1.0, 1.0, 1.0, 0.22),
+            )
+        } else if active {
+            let h = if hovered { 0.08 } else { 0.0 };
+            (
+                accent.with_alpha(0.38 + h),
+                accent.with_alpha(0.24 + h),
+                accent.with_alpha(0.16 + h),
+                accent.with_alpha(0.88),
+                Rgba::new(1.0, 1.0, 1.0, 0.28),
+            )
+        } else {
+            let h = if hovered { 0.11 } else { 0.0 };
+            (
+                Rgba::new(1.0, 1.0, 1.0, 0.22 + h),
+                Rgba::new(1.0, 1.0, 1.0, 0.11 + h * 0.7),
+                Rgba::new(1.0, 1.0, 1.0, 0.06 + h * 0.5),
+                Rgba::new(1.0, 1.0, 1.0, if hovered { 0.52 } else { 0.34 }),
+                Rgba::new(1.0, 1.0, 1.0, 0.10),
+            )
+        };
+
+        unsafe {
+            let fill_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: top_col.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.48, color: mid_col.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: bot_col.to_d2d() },
+            ];
+            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                &fill_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: cx, y: cy - r },
+                    endPoint: D2D_POINT_2F { x: cx, y: cy + r },
+                };
+                if let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &sc) {
+                    self.dc.FillEllipse(&ell, &brush);
+                }
+            }
+
+            // Crisp top-lit Liquid Glass specular rim
+            let rim_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rim_top.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.52, color: rim_bot.to_d2d() },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: Rgba::new(1.0, 1.0, 1.0, if primary { 0.38 } else { 0.22 }).to_d2d(),
+                },
+            ];
+            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                &rim_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x: cx, y: cy - r },
+                    endPoint: D2D_POINT_2F { x: cx, y: cy + r },
+                };
+                if let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &sc) {
+                    let rim_ell = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: (r - 0.55).max(1.0),
+                        radiusY: (r - 0.55).max(1.0),
+                    };
+                    self.dc.DrawEllipse(&rim_ell, &brush, if primary { 1.25 } else { 1.0 }, None);
+                }
+            }
+        }
+    }
+
+    /// Draws an authentic Apple Liquid Glass pill/badge surface with vertical sheen & specular rim.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_glass_pill_btn(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        hovered: bool,
+        active: bool,
+        accent: Rgba,
+    ) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            radiusX: rad,
+            radiusY: rad,
+        };
+        let (top_col, bot_col, rim_top, rim_bot) = if active {
+            let hv = if hovered { 0.08 } else { 0.0 };
+            (
+                accent.with_alpha(0.32 + hv),
+                accent.with_alpha(0.14 + hv),
+                accent.with_alpha(0.72),
+                Rgba::new(1.0, 1.0, 1.0, 0.18),
+            )
+        } else {
+            let hv = if hovered { 0.10 } else { 0.0 };
+            (
+                Rgba::new(1.0, 1.0, 1.0, 0.18 + hv),
+                Rgba::new(1.0, 1.0, 1.0, 0.07 + hv * 0.6),
+                Rgba::new(1.0, 1.0, 1.0, if hovered { 0.44 } else { 0.28 }),
+                Rgba::new(1.0, 1.0, 1.0, 0.10),
+            )
+        };
+        unsafe {
+            let fill_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: top_col.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: bot_col.to_d2d() },
+            ];
+            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                &fill_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x, y },
+                    endPoint: D2D_POINT_2F { x, y: y + h },
+                };
+                if let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &sc) {
+                    self.dc.FillRoundedRectangle(&rr, &brush);
+                }
+            }
+            let rim_stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: rim_top.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.55, color: rim_bot.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.18).to_d2d() },
+            ];
+            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.dc,
+                &rim_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F { x, y },
+                    endPoint: D2D_POINT_2F { x, y: y + h },
+                };
+                if let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &sc) {
+                    let inner_rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: x + 0.5,
+                            top: y + 0.5,
+                            right: x + w - 0.5,
+                            bottom: y + h - 0.5,
+                        },
+                        radiusX: (rad - 0.5).max(1.0),
+                        radiusY: (rad - 0.5).max(1.0),
+                    };
+                    self.dc.DrawRoundedRectangle(&inner_rr, &brush, 1.0, None);
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &mut self,

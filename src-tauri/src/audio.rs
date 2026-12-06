@@ -1,17 +1,20 @@
+use std::ffi::c_void;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::core::{implement, GUID, PCWSTR};
+use windows::core::{implement, IUnknown, Interface, GUID, PCWSTR, PWSTR};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
+    IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
+    MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -19,6 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 /// Context GUID passed on our own SetMasterVolumeLevelScalar/SetMute calls so OnNotify
 /// can skip redundant self-triggered UI refreshes (per Microsoft Learn Core Audio guidance).
 const APP_AUDIO_CTX_GUID: GUID = GUID::from_u128(0x9a4d_2f1c_8e3b_4c7a_9d21_6b5e_3c8a_7f01);
+
+/// Undocumented Windows CoreAudio PolicyConfig COM CLSID & IID for switching default audio output.
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870A_F99C_171D_4F9E_AF0D_E63D_F40C_2BC9);
+const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xF867_9F50_850A_41CF_9C72_430F_2902_90C8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VolumeState {
@@ -32,6 +39,185 @@ impl Default for VolumeState {
             level: 50,
             muted: false,
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_headphone: bool,
+}
+
+#[repr(C)]
+struct PolicyConfigVtbl {
+    query_interface: *const c_void,
+    add_ref: *const c_void,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+    get_mix_format: *const c_void,
+    get_device_format: *const c_void,
+    reset_device_format: *const c_void,
+    set_device_format: *const c_void,
+    get_processing_period: *const c_void,
+    set_processing_period: *const c_void,
+    get_share_mode: *const c_void,
+    set_share_mode: *const c_void,
+    get_property_value: *const c_void,
+    set_property_value: *const c_void,
+    set_default_endpoint: unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32,
+    set_endpoint_visibility: *const c_void,
+}
+
+#[repr(C)]
+struct RawPolicyConfig {
+    vtbl: *const PolicyConfigVtbl,
+}
+
+struct OwnedPolicyConfig(*mut RawPolicyConfig);
+
+impl Drop for OwnedPolicyConfig {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let release = (*(*self.0).vtbl).release;
+                let _ = release(self.0.cast());
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+struct CoStrGuard(PWSTR);
+
+impl Drop for CoStrGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(self.0 .0.cast()));
+            }
+            self.0 = PWSTR::null();
+        }
+    }
+}
+
+fn read_device_id(device: &IMMDevice) -> String {
+    let Ok(pwstr) = (unsafe { device.GetId() }) else {
+        return String::new();
+    };
+    let guard = CoStrGuard(pwstr);
+    unsafe { guard.0.to_string().unwrap_or_default() }
+}
+
+fn read_friendly_name(device: &IMMDevice) -> String {
+    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
+        return String::new();
+    };
+    let Ok(prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
+        return String::new();
+    };
+    prop.to_string()
+}
+
+fn looks_like_headphone(name: &str) -> bool {
+    let l = name.to_lowercase();
+    l.contains("headphone")
+        || l.contains("headset")
+        || l.contains("earbud")
+        || l.contains("earphone")
+        || l.contains("airpods")
+        || l.contains("buds")
+        || l.contains("pods")
+        || l.contains("tai nghe")
+        || l.contains("bluetooth")
+        || l.contains("hands-free")
+        || l.contains("wh-")
+        || l.contains("wf-")
+        || l.contains("qc")
+        || l.contains("hyperx")
+        || l.contains("razer")
+        || l.contains("steelseries")
+        || l.contains("logitech g")
+}
+
+/// Enumerates all active audio playback (render) endpoints: speakers, headphones, monitors, Bluetooth.
+pub fn list_output_devices() -> Vec<AudioDevice> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()
+            .map(|d| read_device_id(&d))
+            .unwrap_or_default();
+        let Ok(collection): Result<IMMDeviceCollection, _> =
+            enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+        else {
+            return Vec::new();
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut devices = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else {
+                continue;
+            };
+            let id = read_device_id(&dev);
+            if id.is_empty() {
+                continue;
+            }
+            let name = read_friendly_name(&dev);
+            if name.is_empty() {
+                continue;
+            }
+            let is_default = !default_id.is_empty() && id == default_id;
+            let is_headphone = looks_like_headphone(&name);
+            devices.push(AudioDevice {
+                id,
+                name,
+                is_default,
+                is_headphone,
+            });
+        }
+        // Keep active device easy to spot while preserving stable alphabetical order
+        devices.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        devices
+    }
+}
+
+/// Switches Windows default audio output device across Console, Multimedia, and Communications roles.
+pub fn set_default_output_device(device_id: &str) -> bool {
+    if device_id.is_empty() || device_id.len() >= 512 {
+        return false;
+    }
+    let mut wide_z: Vec<u16> = device_id.encode_utf16().collect();
+    wide_z.push(0);
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(unk): Result<IUnknown, _> =
+            CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        let hr = unk.query(&IID_POLICY_CONFIG, &mut raw);
+        if hr.is_err() || raw.is_null() {
+            return false;
+        }
+        let owned = OwnedPolicyConfig(raw.cast());
+        let set_fn = (*(*owned.0).vtbl).set_default_endpoint;
+        let c = set_fn(owned.0.cast(), wide_z.as_ptr(), eConsole.0);
+        let m = set_fn(owned.0.cast(), wide_z.as_ptr(), eMultimedia.0);
+        let cm = set_fn(owned.0.cast(), wide_z.as_ptr(), eCommunications.0);
+        c >= 0 || m >= 0 || cm >= 0
     }
 }
 
@@ -75,7 +261,8 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
     }
 }
 
-/// Event-driven default audio device watcher so plugging/unplugging headphones rebinds seamlessly.
+/// Event-driven audio device watcher so plugging/unplugging speakers or headphones rebinds seamlessly
+/// and updates the Audio Output Switcher list with 0% idle CPU.
 #[implement(IMMNotificationClient)]
 struct DeviceChangeClient {
     rebind_tx: Sender<()>,
@@ -83,12 +270,15 @@ struct DeviceChangeClient {
 
 impl IMMNotificationClient_Impl for DeviceChangeClient_Impl {
     fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+        let _ = self.rebind_tx.send(());
         Ok(())
     }
     fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        let _ = self.rebind_tx.send(());
         Ok(())
     }
     fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        let _ = self.rebind_tx.send(());
         Ok(())
     }
     fn OnDefaultDeviceChanged(
@@ -97,7 +287,7 @@ impl IMMNotificationClient_Impl for DeviceChangeClient_Impl {
         role: ERole,
         _id: &PCWSTR,
     ) -> windows::core::Result<()> {
-        if flow == eRender && role == eMultimedia {
+        if flow == eRender && (role == eMultimedia || role == eConsole) {
             let _ = self.rebind_tx.send(());
         }
         Ok(())
@@ -177,11 +367,13 @@ pub fn toggle_mute() -> Result<VolumeState, String> {
     })
 }
 
-/// Starts a 100% event-driven Core Audio volume monitor (ZERO periodic polling, 0.00% idle CPU).
+/// Starts a 100% event-driven Core Audio volume & device monitor (ZERO periodic polling, 0.00% idle CPU).
 pub fn start_volume_monitor(
     hwnd_raw: isize,
-    msg_id: u32,
+    vol_msg_id: u32,
+    devices_msg_id: u32,
     latest: Arc<Mutex<VolumeState>>,
+    devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
 ) {
     std::thread::spawn(move || {
         unsafe {
@@ -198,7 +390,7 @@ pub fn start_volume_monitor(
 
             let vol_cb: IAudioEndpointVolumeCallback = VolumeCallback {
                 hwnd_raw,
-                msg_id,
+                msg_id: vol_msg_id,
                 latest: latest.clone(),
             }
             .into();
@@ -206,6 +398,24 @@ pub fn start_volume_monitor(
             let mut active_ep: Option<IAudioEndpointVolume> = None;
 
             loop {
+                // Refresh output device list on startup and whenever devices change
+                let next_devices = list_output_devices();
+                let mut devs_changed = false;
+                if let Ok(mut g) = devices_latest.lock() {
+                    if *g != next_devices {
+                        *g = next_devices;
+                        devs_changed = true;
+                    }
+                }
+                if devs_changed {
+                    let _ = PostMessageW(
+                        HWND(hwnd_raw as *mut _),
+                        devices_msg_id,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+
                 // Explicitly unregister previous callback before replacing endpoint to prevent refcount leaks
                 if let Some(prev) = active_ep.take() {
                     let _ = prev.UnregisterControlChangeNotify(&vol_cb);
@@ -216,11 +426,24 @@ pub fn start_volume_monitor(
                         if let (Ok(scalar), Ok(muted)) =
                             (ep.GetMasterVolumeLevelScalar(), ep.GetMute())
                         {
+                            let next_vol = VolumeState {
+                                level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
+                                muted: muted.as_bool(),
+                            };
+                            let mut vol_changed = false;
                             if let Ok(mut g) = latest.lock() {
-                                *g = VolumeState {
-                                    level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
-                                    muted: muted.as_bool(),
-                                };
+                                if *g != next_vol {
+                                    *g = next_vol;
+                                    vol_changed = true;
+                                }
+                            }
+                            if vol_changed {
+                                let _ = PostMessageW(
+                                    HWND(hwnd_raw as *mut _),
+                                    vol_msg_id,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
                             }
                         }
                         if ep.RegisterControlChangeNotify(&vol_cb).is_ok() {
@@ -229,7 +452,7 @@ pub fn start_volume_monitor(
                     }
                 }
 
-                // Block completely in kernel (0% CPU!) until default audio device changes
+                // Block completely in kernel (0% CPU!) until audio devices or default output changes
                 if active_ep.is_some() {
                     if rebind_rx.recv().is_err() {
                         break;

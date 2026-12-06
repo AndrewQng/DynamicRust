@@ -5,15 +5,17 @@ mod backdrop;
 mod config;
 mod i18n;
 mod media;
+mod notifications;
 mod perf;
 mod renderer;
 mod system;
 mod tray;
 mod ui;
 
-use audio::VolumeState;
+use audio::{AudioDevice, VolumeState};
 use config::AppConfig;
-use media::MediaController;
+use media::{MediaCommand, MediaController};
+use notifications::NotificationController;
 use perf::{HighResTimer, PerfState};
 use renderer::NativeRenderer;
 use std::cell::RefCell;
@@ -21,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use system::SystemController;
-use tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE, CMD_TRIM_RAM};
+use tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
 use ui::{RectF, UiEffect, UiState, CANVAS_H, CANVAS_W};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -45,8 +47,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE,
     PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, WDA_NONE, WM_APP, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEMOVE, WM_RBUTTONUP, WM_TIMER,
+    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CHAR, WM_COMMAND,
+    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER,
     WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -56,11 +59,14 @@ const WM_APP_VOLUME: u32 = WM_APP + 2;
 const WM_APP_STATS: u32 = WM_APP + 3;
 const WM_APP_HOVER: u32 = WM_APP + 4;
 const WM_APP_TRAY: u32 = WM_APP + 5;
+const WM_APP_AUDIO_DEVICES: u32 = WM_APP + 6;
+const WM_APP_NOTIFICATION: u32 = WM_APP + 7;
 
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_STUDIO_HW_ID: usize = 2;
 const TIMER_TOPMOST_ID: usize = 3;
 const TIMER_STARTUP_TRIM_ID: usize = 4;
+const TIMER_FULLSCREEN_ID: usize = 5;
 
 #[derive(Default)]
 struct DragState {
@@ -77,14 +83,17 @@ struct AppContext {
     ui: UiState,
     perf: PerfState,
     media_ctrl: MediaController,
+    notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
+    audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     hit_capsule: Arc<Mutex<RectF>>,
     dragging_flag: Arc<AtomicBool>,
     drag: DragState,
     pending_gpu_trim: bool,
     tray: TrayIcon,
     visible: bool,
+    hidden_by_fullscreen: bool,
 }
 
 thread_local! {
@@ -311,6 +320,17 @@ fn set_window_focusable(hwnd: HWND, focusable: bool) {
     }
 }
 
+fn apply_ghost_mode(hwnd: HWND, ghost: bool) {
+    unsafe {
+        let affinity = if ghost {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        let _ = SetWindowDisplayAffinity(hwnd, affinity);
+    }
+}
+
 fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
     for eff in effects {
         match eff {
@@ -322,8 +342,28 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     .sys_ctrl
                     .active_flag
                     .swap(ctx.ui.config.show_sys_stats, Ordering::Relaxed);
-                if ctx.ui.config.show_sys_stats && !prev_sys {
+                let prev_bat = ctx
+                    .sys_ctrl
+                    .battery_flag
+                    .swap(ctx.ui.config.show_battery, Ordering::Relaxed);
+                let prev_priv = ctx
+                    .sys_ctrl
+                    .privacy_flag
+                    .swap(ctx.ui.config.show_privacy_dots, Ordering::Relaxed);
+                ctx.notif_ctrl
+                    .enabled_flag
+                    .store(ctx.ui.config.show_notifications, Ordering::Relaxed);
+                if (ctx.ui.config.show_sys_stats && !prev_sys)
+                    || (ctx.ui.config.show_battery && !prev_bat)
+                    || (ctx.ui.config.show_privacy_dots && !prev_priv)
+                {
                     let _ = ctx.sys_ctrl.refresh_tx.send(());
+                }
+                if !ctx.ui.config.fullscreen_auto_hide && ctx.hidden_by_fullscreen && ctx.visible {
+                    ctx.hidden_by_fullscreen = false;
+                    unsafe {
+                        let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                    }
                 }
             }
             UiEffect::RepositionWindow => {
@@ -354,15 +394,82 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.volume = next;
                 }
             }
+            UiEffect::RefreshAudioDevices => {
+                let devs = audio::list_output_devices();
+                if let Ok(mut g) = ctx.audio_devices_latest.lock() {
+                    *g = devs.clone();
+                }
+                ctx.ui.audio_devices = devs;
+            }
+            UiEffect::SetAudioOutputDevice(id) => {
+                let hwnd_raw = ctx.hwnd.0 as isize;
+                let devs_ref = ctx.audio_devices_latest.clone();
+                let vol_ref = ctx.volume_latest.clone();
+                std::thread::spawn(move || {
+                    let _ = audio::set_default_output_device(&id);
+                    let devs = audio::list_output_devices();
+                    if let Ok(mut g) = devs_ref.lock() {
+                        *g = devs;
+                    }
+                    if let Ok(v) = audio::get_volume() {
+                        if let Ok(mut g) = vol_ref.lock() {
+                            *g = v;
+                        }
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_APP_AUDIO_DEVICES,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_APP_VOLUME,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                });
+            }
+            UiEffect::ApplyGhostMode(on) => {
+                apply_ghost_mode(ctx.hwnd, on);
+            }
+            UiEffect::ApplyStartWithWindows(on) => {
+                let _ = system::set_start_with_windows(on);
+                ctx.ui.config.start_with_windows = system::is_start_with_windows();
+            }
+            UiEffect::ActivateNotification {
+                target_hwnd,
+                app_match_hint,
+            } => {
+                notifications::activate_notification_target(target_hwnd, &app_match_hint);
+            }
             UiEffect::TrimRam => {
                 ctx.pending_gpu_trim = true;
                 perf::trim_process_working_set();
                 ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
             }
             UiEffect::ResetConfig => {
-                let def = AppConfig::default();
+                let mut def = AppConfig::default();
+                let _ = system::set_start_with_windows(false);
+                def.start_with_windows = false;
                 let _ = config::save_config(&def);
                 ctx.ui.config = def;
+                apply_ghost_mode(ctx.hwnd, false);
+                ctx.sys_ctrl
+                    .active_flag
+                    .store(ctx.ui.config.show_sys_stats, Ordering::Relaxed);
+                ctx.sys_ctrl
+                    .battery_flag
+                    .store(ctx.ui.config.show_battery, Ordering::Relaxed);
+                ctx.sys_ctrl
+                    .privacy_flag
+                    .store(ctx.ui.config.show_privacy_dots, Ordering::Relaxed);
+                ctx.notif_ctrl
+                    .enabled_flag
+                    .store(ctx.ui.config.show_notifications, Ordering::Relaxed);
+                let _ = ctx.sys_ctrl.refresh_tx.send(());
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
                 let (_, _, expand_up, align) = position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
@@ -597,6 +704,15 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_MBUTTONDOWN => {
+            // Quick gesture (inspired by V-Notch): middle-click anywhere on Island to Play / Pause!
+            APP_CTX.with(|cell| {
+                if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    let _ = ctx.media_ctrl.tx.send(MediaCommand::TogglePlay);
+                }
+            });
+            LRESULT(0)
+        }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
             APP_CTX.with(|cell| {
@@ -655,6 +771,33 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_AUDIO_DEVICES => {
+            APP_CTX.with(|cell| {
+                if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    if let Ok(devs) = ctx.audio_devices_latest.lock() {
+                        ctx.ui.audio_devices = devs.clone();
+                        ctx.ui.dirty = true;
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_NOTIFICATION => {
+            APP_CTX.with(|cell| {
+                if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    let banner = ctx
+                        .notif_ctrl
+                        .latest
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take());
+                    if let Some(b) = banner {
+                        ctx.ui.on_notification(b);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_STATS => {
             APP_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
@@ -684,6 +827,7 @@ unsafe extern "system" fn wnd_proc(
                         ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                     } else if wparam.0 == TIMER_TOPMOST_ID
                         && ctx.visible
+                        && !ctx.hidden_by_fullscreen
                         && ctx.ui.expand_up
                         && !ctx.drag.active
                     {
@@ -697,6 +841,23 @@ unsafe extern "system" fn wnd_proc(
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                         );
+                    } else if wparam.0 == TIMER_FULLSCREEN_ID
+                        && ctx.visible
+                        && !ctx.ui.settings_open
+                        && !ctx.drag.active
+                    {
+                        let should_hide = ctx.ui.config.fullscreen_auto_hide
+                            && system::is_fullscreen_app_active(ctx.hwnd);
+                        if should_hide && !ctx.hidden_by_fullscreen {
+                            ctx.hidden_by_fullscreen = true;
+                            ctx.ui.expanded = false;
+                            ctx.ui.audio_picker_open = false;
+                            let _ = ShowWindow(ctx.hwnd, SW_HIDE);
+                        } else if !should_hide && ctx.hidden_by_fullscreen {
+                            ctx.hidden_by_fullscreen = false;
+                            let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                            ctx.ui.dirty = true;
+                        }
                     }
                 }
             });
@@ -714,13 +875,15 @@ unsafe extern "system" fn wnd_proc(
             } else if event == WM_LBUTTONUP {
                 APP_CTX.with(|cell| {
                     if let Some(ctx) = cell.borrow_mut().as_mut() {
-                        if !ctx.visible {
+                        if !ctx.visible || ctx.hidden_by_fullscreen {
                             let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
                             ctx.visible = true;
+                            ctx.hidden_by_fullscreen = false;
                         }
                         ctx.ui.expanded = !ctx.ui.expanded;
                         if !ctx.ui.expanded {
                             ctx.ui.settings_open = false;
+                            ctx.ui.audio_picker_open = false;
                         }
                         ctx.ui.dirty = true;
                     }
@@ -735,6 +898,7 @@ unsafe extern "system" fn wnd_proc(
                     APP_CTX.with(|cell| {
                         if let Some(ctx) = cell.borrow_mut().as_mut() {
                             ctx.visible = !ctx.visible;
+                            ctx.hidden_by_fullscreen = false;
                             let _ = ShowWindow(
                                 ctx.hwnd,
                                 if ctx.visible {
@@ -750,23 +914,15 @@ unsafe extern "system" fn wnd_proc(
                 CMD_OPEN_STUDIO => {
                     APP_CTX.with(|cell| {
                         if let Some(ctx) = cell.borrow_mut().as_mut() {
-                            if !ctx.visible {
+                            if !ctx.visible || ctx.hidden_by_fullscreen {
                                 let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
                                 ctx.visible = true;
+                                ctx.hidden_by_fullscreen = false;
                             }
                             ctx.ui.expanded = true;
                             ctx.ui.settings_open = true;
+                            ctx.ui.audio_picker_open = false;
                             ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
-                            ctx.ui.dirty = true;
-                        }
-                    });
-                }
-                CMD_TRIM_RAM => {
-                    APP_CTX.with(|cell| {
-                        if let Some(ctx) = cell.borrow_mut().as_mut() {
-                            ctx.pending_gpu_trim = true;
-                            perf::trim_process_working_set();
-                            ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                             ctx.ui.dirty = true;
                         }
                     });
@@ -807,7 +963,8 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
-    let initial_cfg = config::load_config();
+    let mut initial_cfg = config::load_config();
+    initial_cfg.start_with_windows = system::is_start_with_windows();
     let perf_state = PerfState::new(&initial_cfg);
     let hw_profile = perf_state.profile(&initial_cfg);
     let hit_hz_ref = perf_state.hit_test_hz.clone();
@@ -859,8 +1016,8 @@ fn main() {
     };
 
     // Enable native Windows 10/11 HostBackdropBrush sampling & glass frame composition!
+    apply_ghost_mode(hwnd, initial_cfg.ghost_mode);
     unsafe {
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_NONE);
         let use_host_backdrop = BOOL(1);
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -884,11 +1041,31 @@ fn main() {
     // Start background native services
     let hwnd_raw = hwnd.0 as isize;
     let media_ctrl = media::start_media_service(hwnd_raw, WM_APP_MEDIA);
-    let sys_ctrl = system::start_system_monitor(hwnd_raw, WM_APP_STATS, initial_cfg.show_sys_stats);
+    let notif_ctrl = notifications::start_notification_service(
+        hwnd_raw,
+        WM_APP_NOTIFICATION,
+        initial_cfg.show_notifications,
+    );
+    let sys_ctrl = system::start_system_monitor(
+        hwnd_raw,
+        WM_APP_STATS,
+        initial_cfg.show_sys_stats,
+        initial_cfg.show_battery,
+        initial_cfg.show_privacy_dots,
+    );
     let volume_latest = Arc::new(Mutex::new(audio::get_volume().unwrap_or_default()));
-    audio::start_volume_monitor(hwnd_raw, WM_APP_VOLUME, volume_latest.clone());
+    let initial_devices = audio::list_output_devices();
+    let audio_devices_latest = Arc::new(Mutex::new(initial_devices.clone()));
+    audio::start_volume_monitor(
+        hwnd_raw,
+        WM_APP_VOLUME,
+        WM_APP_AUDIO_DEVICES,
+        volume_latest.clone(),
+        audio_devices_latest.clone(),
+    );
 
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
+    ui_state.audio_devices = initial_devices;
     ui_state.set_anchor(init_expand_up, init_align);
     let hit_capsule = Arc::new(Mutex::new(ui_state.capsule_rect));
     let dragging_flag = Arc::new(AtomicBool::new(false));
@@ -908,6 +1085,7 @@ fn main() {
         let _ = SetTimer(hwnd, TIMER_STUDIO_HW_ID, 2_000, None);
         let _ = SetTimer(hwnd, TIMER_TOPMOST_ID, 1_500, None);
         let _ = SetTimer(hwnd, TIMER_STARTUP_TRIM_ID, 3_000, None);
+        let _ = SetTimer(hwnd, TIMER_FULLSCREEN_ID, 600, None);
     }
 
     APP_CTX.with(|cell| {
@@ -917,14 +1095,17 @@ fn main() {
             ui: ui_state,
             perf: perf_state,
             media_ctrl,
+            notif_ctrl,
             sys_ctrl,
             volume_latest,
+            audio_devices_latest,
             hit_capsule: hit_capsule.clone(),
             dragging_flag,
             drag: DragState::default(),
             pending_gpu_trim: false,
             tray: tray_icon,
             visible: true,
+            hidden_by_fullscreen: false,
         });
     });
 

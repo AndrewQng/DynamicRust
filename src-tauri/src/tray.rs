@@ -13,7 +13,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const CMD_TOGGLE_VISIBLE: u32 = 1001;
 pub const CMD_OPEN_STUDIO: u32 = 1002;
-pub const CMD_TRIM_RAM: u32 = 1003;
 pub const CMD_QUIT: u32 = 1004;
 
 const ICON_BYTES: &[u8] = include_bytes!("../icons/icon.ico");
@@ -117,7 +116,6 @@ impl TrayIcon {
         };
         let w_toggle = to_w(s.tray_toggle);
         let w_studio = to_w(s.tray_studio);
-        let w_trim = to_w(s.tray_trim);
         let w_quit = to_w(s.tray_quit);
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
@@ -125,7 +123,6 @@ impl TrayIcon {
             };
             let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_VISIBLE as usize, PCWSTR(w_toggle.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_STUDIO as usize, PCWSTR(w_studio.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, CMD_TRIM_RAM as usize, PCWSTR(w_trim.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, PCWSTR(w_quit.as_ptr()));
 

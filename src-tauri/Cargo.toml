@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-rust"
-version = "1.0.3"
+version = "1.0.4"
 description = "Dynamic Rust — Native Rust Direct2D/DirectComposition Liquid Glass Dynamic Island for Windows"
 authors = ["Dynamic Rust"]
 edition = "2021"
@@ -13,6 +13,7 @@ serde_json = "1"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
+    "ApplicationModel",
     "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",
@@ -23,6 +24,9 @@ windows = { version = "0.58", features = [
     "UI_Composition",
     "UI_Composition_Desktop",
     "UI_Composition_Effects",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -39,11 +43,14 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio_Endpoints",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
     "Win32_System_WinRT_Graphics_Direct2D",

@@ -57,6 +57,12 @@ pub struct AppConfig {
     pub font_weight: u16,           // 400..700
     pub font_sharpness: String,     // "crisp" | "smooth" | "native"
     pub show_fps_overlay: bool,     // live FPS readout in Studio / idle
+    pub fullscreen_auto_hide: bool, // auto-hide when a fullscreen game or video is active
+    pub ghost_mode: bool,           // exclude Island from screenshots / screen capture
+    pub show_privacy_dots: bool,    // show green (camera) / orange (mic) privacy dots
+    pub show_notifications: bool,   // show Dynamic Island popups for IG/FB/Messenger/Windows toasts
+    pub notif_duration_ms: u32,     // 2000..15000ms auto-dismiss delay for notifications
+    pub start_with_windows: bool,   // launch automatically on Windows login
     pub language: String,           // "en" | "vi" | "zh"
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
@@ -106,6 +112,12 @@ impl Default for AppConfig {
             font_weight: 500,
             font_sharpness: "crisp".to_string(),
             show_fps_overlay: false,
+            fullscreen_auto_hide: true,
+            ghost_mode: false,
+            show_privacy_dots: true,
+            show_notifications: true,
+            notif_duration_ms: 5000,
+            start_with_windows: false,
             language: "en".to_string(),
             enabled_tabs: vec![
                 "media".to_string(),
