@@ -46,10 +46,25 @@ jobs:
           ./packaging/build-msix.ps1 -Version $ver -SkipBuild
           Copy-Item "dist/Rustamic_$($ver)_x64.msix" "Rustamic-$($ver)-x64.msix"
 
+      - name: Resolve release title
+        id: meta
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $subject = (git tag -l --format="%(contents:subject)" $tag | Select-Object -First 1)
+          if ($subject -and $subject.StartsWith("Rustamic $tag")) {
+            $title = $subject.Trim()
+          } else {
+            $title = "Rustamic $tag"
+          }
+          "title=$title" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Upload to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: ${{ steps.meta.outputs.title }}
           files: |
             DynamicRust-*-windows-x64.exe
             Rustamic-*-x64.msix
