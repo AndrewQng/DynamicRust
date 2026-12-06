@@ -52,6 +52,7 @@
   </Applications>
 
   <Capabilities>
+    <Capability Name="internetClient" />
     <uap3:Capability Name="userNotificationListener" />
     <rescap:Capability Name="runFullTrust" />
   </Capabilities>

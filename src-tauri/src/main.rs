@@ -4,6 +4,7 @@ mod audio;
 mod backdrop;
 mod config;
 mod i18n;
+mod lyrics;
 mod media;
 mod notifications;
 mod perf;
@@ -14,6 +15,7 @@ mod ui;
 
 use audio::{AudioDevice, VolumeState};
 use config::AppConfig;
+use lyrics::LyricsController;
 use media::{MediaCommand, MediaController};
 use notifications::{NotifWake, NotificationController};
 use perf::{HighResTimer, PerfState};
@@ -70,6 +72,7 @@ const WM_APP_STATS: u32 = WM_APP + 3;
 const WM_APP_TRAY: u32 = WM_APP + 5;
 const WM_APP_AUDIO_DEVICES: u32 = WM_APP + 6;
 const WM_APP_NOTIFICATION: u32 = WM_APP + 7;
+const WM_APP_LYRICS: u32 = WM_APP + 8;
 
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_STUDIO_HW_ID: usize = 2;
@@ -77,6 +80,7 @@ const TIMER_TOPMOST_ID: usize = 3;
 const TIMER_STARTUP_TRIM_ID: usize = 4;
 const TIMER_FULLSCREEN_ID: usize = 5;
 const TIMER_FALLBACK_HIT_ID: usize = 6;
+const TIMER_RAM_TRIM_ID: usize = 7;
 
 #[derive(Default)]
 struct DragState {
@@ -94,11 +98,13 @@ struct AppContext {
     ui: UiState,
     perf: PerfState,
     media_ctrl: MediaController,
+    lyrics_ctrl: LyricsController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     drag: DragState,
+    last_capsule_click: Option<(Instant, POINT, bool)>,
     click_through: bool,
     cursor_in_halo: bool,
     last_cursor_pt: Option<(i32, i32)>,
@@ -668,6 +674,23 @@ unsafe extern "system" fn win_event_proc(
     });
 }
 
+fn sync_lyrics_request(ctx: &mut AppContext) {
+    if ctx.ui.config.show_lyrics
+        && ctx.ui.media.has_session
+        && !ctx.ui.media.is_apple_music
+        && !ctx.ui.media.title.trim().is_empty()
+    {
+        ctx.lyrics_ctrl.request(
+            &ctx.ui.media.title,
+            &ctx.ui.media.artist,
+            &ctx.ui.media.album,
+            ctx.ui.media.duration_secs,
+        );
+    } else {
+        ctx.lyrics_ctrl.clear();
+    }
+}
+
 fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
     for eff in effects {
         match eff {
@@ -706,6 +729,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                         let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
                     }
                 }
+                sync_lyrics_request(ctx);
                 sync_timers(ctx);
             }
             UiEffect::RepositionWindow => {
@@ -799,6 +823,16 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 app_match_hint,
             } => {
                 notifications::activate_notification_target(target_hwnd, &app_match_hint);
+            }
+            UiEffect::ActivateMediaSource => {
+                if ctx.ui.media.has_session {
+                    notifications::activate_media_target(
+                        &ctx.ui.media.raw_app_id,
+                        &ctx.ui.media.app_name,
+                        &ctx.ui.media.title,
+                        &ctx.ui.media.artist,
+                    );
+                }
             }
             UiEffect::TrimRam => {
                 ctx.pending_gpu_trim = true;
@@ -902,9 +936,6 @@ unsafe extern "system" fn wnd_proc(
                 let (x, y) = mouse_xy(lparam, ctx.dpi);
                 let eff = ctx.ui.on_mouse_move(x, y);
                 apply_effects(ctx, eff);
-                if ctx.ui.expanded {
-                    ctx.ui.dirty = true;
-                }
             });
             LRESULT(0)
         }
@@ -939,12 +970,47 @@ unsafe extern "system" fn wnd_proc(
                     let was_dragging = ctx.drag.active;
                     ctx.drag = DragState::default();
                     if was_dragging {
+                        ctx.last_capsule_click = None;
                         finalize_drag_drop(ctx);
                     } else {
-                        ctx.ui.on_pill_click();
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let now = Instant::now();
+                        let is_dbl_click = ctx
+                            .last_capsule_click
+                            .map(|(prev_at, prev_pt, _)| {
+                                now.duration_since(prev_at)
+                                    <= std::time::Duration::from_millis(520)
+                                    && (pt.x - prev_pt.x).abs() <= 14
+                                    && (pt.y - prev_pt.y).abs() <= 14
+                            })
+                            .unwrap_or(false);
+
+                        if is_dbl_click {
+                            let was_collapsed =
+                                ctx.last_capsule_click.map(|(_, _, c)| c).unwrap_or(false);
+                            ctx.last_capsule_click = None;
+                            if ctx.ui.media.has_session && !ctx.ui.show_studio() {
+                                notifications::activate_media_target(
+                                    &ctx.ui.media.raw_app_id,
+                                    &ctx.ui.media.app_name,
+                                    &ctx.ui.media.title,
+                                    &ctx.ui.media.artist,
+                                );
+                                if was_collapsed && !ctx.ui.config.hover_to_open {
+                                    ctx.ui.expanded = false;
+                                    ctx.ui.dirty = true;
+                                }
+                            }
+                        } else {
+                            let was_collapsed = !ctx.ui.expanded;
+                            ctx.last_capsule_click = Some((now, pt, was_collapsed));
+                            ctx.ui.on_pill_click();
+                        }
                     }
                     return;
                 }
+                ctx.last_capsule_click = None;
                 let (x, _) = mouse_xy(lparam, ctx.dpi);
                 let eff = ctx.ui.on_mouse_up(x);
                 apply_effects(ctx, eff);
@@ -977,26 +1043,45 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_MEDIA => {
             with_ctx(|ctx| {
-                if let Ok(mut m) = ctx.media_ctrl.latest.lock() {
+                let next_info = ctx.media_ctrl.latest.lock().ok().map(|mut m| {
                     let mut info = m.clone();
                     // Consume raw bytes immediately so `latest` holds ZERO compressed image RAM!
                     info.thumbnail_bytes = m.thumbnail_bytes.take();
-                    drop(m);
+                    info
+                });
+                if let Some(info) = next_info {
                     if !info.has_session {
                         ctx.ui.art = None;
                         ctx.ui.art_id = 0;
                     }
                     ctx.ui.on_media_update(info);
+                    sync_lyrics_request(ctx);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_LYRICS => {
+            with_ctx(|ctx| {
+                if let Ok(lyr) = ctx.lyrics_ctrl.latest.lock() {
+                    let data = lyr.clone();
+                    drop(lyr);
+                    ctx.ui.on_lyrics_update(data);
                 }
             });
             LRESULT(0)
         }
         WM_APP_VOLUME => {
+            let silent_sync = wparam.0 != 0;
             with_ctx(|ctx| {
                 if let Ok(v) = ctx.volume_latest.lock() {
                     let vol = *v;
                     drop(v);
-                    ctx.ui.on_volume_external(vol);
+                    if silent_sync {
+                        ctx.ui.volume = vol;
+                        ctx.ui.dirty = true;
+                    } else {
+                        ctx.ui.on_volume_external(vol);
+                    }
                 }
             });
             LRESULT(0)
@@ -1070,6 +1155,16 @@ unsafe extern "system" fn wnd_proc(
                     ctx.pending_gpu_trim = true;
                     perf::trim_process_working_set();
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+                } else if wparam.0 == TIMER_RAM_TRIM_ID {
+                    // Only run heavy OS/DXGI page eviction when music is paused/idle so active lyric
+                    // transitions NEVER suffer a soft-page-fault or GPU driver stall!
+                    if !ctx.ui.expanded
+                        && !ctx.ui.media.is_playing
+                        && ctx.ui.config.memory_mode != "performance"
+                    {
+                        ctx.pending_gpu_trim = true;
+                        perf::trim_process_working_set();
+                    }
                 } else if wparam.0 == TIMER_TOPMOST_ID
                     && ctx.visible
                     && !ctx.hidden_by_fullscreen
@@ -1342,6 +1437,7 @@ fn main() {
     // Start background native services (NON-BLOCKING startup — zero duplicate sync Core Audio calls!)
     let hwnd_raw = hwnd.0 as isize;
     let media_ctrl = media::start_media_service(hwnd_raw, WM_APP_MEDIA);
+    let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,
         WM_APP_NOTIFICATION,
@@ -1370,6 +1466,8 @@ fn main() {
 
     unsafe {
         let _ = SetTimer(hwnd, TIMER_STARTUP_TRIM_ID, 3_000, None);
+        // Gentle 45s idle working-set trim (reclaims transient WinHTTP TLS, WIC & UIA pages -> ~10-15 MB RAM!)
+        let _ = SetTimer(hwnd, TIMER_RAM_TRIM_ID, 45_000, None);
     }
 
     APP_CTX.with(|cell| {
@@ -1380,11 +1478,13 @@ fn main() {
             ui: ui_state,
             perf: perf_state,
             media_ctrl,
+            lyrics_ctrl,
             notif_ctrl,
             sys_ctrl,
             volume_latest,
             audio_devices_latest,
             drag: DragState::default(),
+            last_capsule_click: None,
             click_through: true,
             cursor_in_halo: false,
             last_cursor_pt: None,
@@ -1437,8 +1537,13 @@ fn main() {
             if let Some(ctx) = cell.borrow_mut().as_mut() {
                 if ctx.pending_gpu_trim {
                     ctx.pending_gpu_trim = false;
-                    renderer.trim_gpu_memory();
-                    perf::trim_process_working_set();
+                    if ctx.ui.media.is_playing && !ctx.ui.show_studio() {
+                        // Playing music/lyrics: drop only transient WIC decoder (0ms, zero stutter!)
+                        renderer.trim_transient_caches();
+                    } else {
+                        renderer.trim_gpu_memory();
+                        perf::trim_process_working_set();
+                    }
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                 }
 
@@ -1451,15 +1556,20 @@ fn main() {
                 let deadline_due = ctx
                     .ui
                     .next_deadline_us()
-                    .map(|us| us <= 1_000)
+                    .map(|us| us <= 1_500)
                     .unwrap_or(false);
 
                 if animating || ctx.ui.dirty || deadline_due {
                     let now = Instant::now();
-                    let dt = now
-                        .duration_since(last_frame)
-                        .as_secs_f32()
-                        .clamp(0.001, 0.05);
+                    // When waking from static kernel sleep (`!animating`), start frame 0 with a crisp
+                    // 120Hz `dt` instead of a clamped 50ms jump so lyric transitions NEVER skip their opening frames!
+                    let dt = if animating {
+                        now.duration_since(last_frame)
+                            .as_secs_f32()
+                            .clamp(0.001, 0.033)
+                    } else {
+                        1.0 / 120.0
+                    };
                     last_frame = now;
 
                     let prev_cap = ctx.ui.capsule_rect;
@@ -1526,6 +1636,9 @@ fn main() {
                                 QS_ALLINPUT,
                                 MWMO_INPUTAVAILABLE,
                             );
+                            if us > 50_000 {
+                                last_frame = Instant::now();
+                            }
                         }
                     }
                 }

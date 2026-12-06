@@ -1,5 +1,6 @@
 # Rust build artifacts
 src-tauri/target/
+src-tauri/screenshots/
 *.exe
 
 # MSIX packaging output & local test certificates

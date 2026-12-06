@@ -29,7 +29,14 @@ pub struct MediaInfo {
     pub artist: String,
     pub album: String,
     pub app_name: String,
+    pub raw_app_id: String,
+    /// True for Apple Music (Windows app, iTunes, or Apple Music Web in browser) — lyrics disabled.
+    pub is_apple_music: bool,
     pub position_secs: f64,
+    pub position_updated_at: Option<Instant>,
+    /// False when the player (e.g. Apple Music Windows) reports a frozen/missing SMTC timeline
+    /// so the UI keeps its smooth monotonic clock instead of snapping backwards!
+    pub has_valid_position: bool,
     pub duration_secs: f64,
     /// Raw encoded image bytes (PNG/JPEG/WebP) delivered ONCE on track change and immediately released after GPU decode.
     pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
@@ -46,6 +53,7 @@ impl PartialEq for MediaInfo {
             && self.artist == other.artist
             && self.album == other.album
             && self.app_name == other.app_name
+            && self.is_apple_music == other.is_apple_music
             && self.position_secs == other.position_secs
             && self.duration_secs == other.duration_secs
             && self.thumbnail_id == other.thumbnail_id
@@ -127,7 +135,10 @@ fn prettify_app_id(raw: &str) -> String {
     if contains_ascii_ci(raw, "vlc") {
         return "VLC".to_string();
     }
-    if contains_ascii_ci(raw, "applemusic") || contains_ascii_ci(raw, "itunes") {
+    if contains_ascii_ci(raw, "applemusic")
+        || contains_ascii_ci(raw, "itunes")
+        || (contains_ascii_ci(raw, "apple") && contains_ascii_ci(raw, "music"))
+    {
         return "Apple Music".to_string();
     }
     if contains_ascii_ci(raw, "youtube") {
@@ -225,7 +236,11 @@ fn detect_youtube_window_fallback() -> Option<MediaInfo> {
         artist: "YouTube Browser Tab".to_string(),
         album: String::new(),
         app_name: source,
+        raw_app_id: "chrome.exe".to_string(),
+        is_apple_music: false,
         position_secs: 0.0,
+        position_updated_at: None,
+        has_valid_position: false,
         duration_secs: 0.0,
         thumbnail_bytes: None,
         thumbnail_id: 0,
@@ -257,12 +272,47 @@ fn read_thumbnail_from_props(
     Some(Arc::new(buf))
 }
 
+/// Filters out Windows system utility ghost SMTC sessions (like Snipping Tool `ScreenSketch`,
+/// Game Bar, ShellExperienceHost, etc.) that expose empty non-media playback slots.
+fn is_ignored_ghost_app(raw_app_id: &str) -> bool {
+    contains_ascii_ci(raw_app_id, "screensketch")
+        || contains_ascii_ci(raw_app_id, "snippingtool")
+        || contains_ascii_ci(raw_app_id, "shellexperiencehost")
+        || contains_ascii_ci(raw_app_id, "startmenuexperiencehost")
+        || contains_ascii_ci(raw_app_id, "searchhost")
+        || contains_ascii_ci(raw_app_id, "searchapp")
+        || contains_ascii_ci(raw_app_id, "lockapp")
+        || contains_ascii_ci(raw_app_id, "xboxgamingoverlay")
+        || contains_ascii_ci(raw_app_id, "windows.internal")
+}
+
+fn collect_real_sessions(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Result<Vec<GlobalSystemMediaTransportControlsSession>, ()> {
+    let sessions = manager.GetSessions().map_err(|_| ())?;
+    let raw_count = sessions.Size().unwrap_or(0) as usize;
+    let mut real = Vec::with_capacity(raw_count);
+    for i in 0..raw_count {
+        if let Ok(s) = sessions.GetAt(i as u32) {
+            let id = s
+                .SourceAppUserModelId()
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            if is_ignored_ghost_app(&id) {
+                continue;
+            }
+            real.push(s);
+        }
+    }
+    Ok(real)
+}
+
 fn pick_session(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     pinned_index: &mut Option<usize>,
 ) -> Result<(Option<GlobalSystemMediaTransportControlsSession>, usize, usize), ()> {
-    let sessions = manager.GetSessions().map_err(|_| ())?;
-    let count = sessions.Size().unwrap_or(0) as usize;
+    let sessions = collect_real_sessions(manager)?;
+    let count = sessions.len();
     if count == 0 {
         *pinned_index = None;
         return Ok((None, 0, 0));
@@ -270,59 +320,57 @@ fn pick_session(
 
     if let Some(idx) = *pinned_index {
         if idx < count {
-            if let Ok(s) = sessions.GetAt(idx as u32) {
-                return Ok((Some(s), idx, count));
-            }
+            return Ok((Some(sessions[idx].clone()), idx, count));
         } else {
             *pinned_index = None;
         }
     }
 
-    for i in 0..count {
-        if let Ok(s) = sessions.GetAt(i as u32) {
-            if let Ok(info) = s.GetPlaybackInfo() {
-                if info.PlaybackStatus().ok()
-                    == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                {
-                    return Ok((Some(s), i, count));
-                }
+    for (i, s) in sessions.iter().enumerate() {
+        if let Ok(info) = s.GetPlaybackInfo() {
+            if info.PlaybackStatus().ok()
+                == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+            {
+                return Ok((Some(s.clone()), i, count));
             }
         }
     }
 
     if let Ok(curr) = manager.GetCurrentSession() {
         let curr_id = curr.SourceAppUserModelId().ok().map(|s| s.to_string());
-        for i in 0..count {
-            if let Ok(s) = sessions.GetAt(i as u32) {
-                if s.SourceAppUserModelId().ok().map(|v| v.to_string()) == curr_id {
-                    return Ok((Some(s), i, count));
+        if let Some(ref cid) = curr_id {
+            if !is_ignored_ghost_app(cid) {
+                for (i, s) in sessions.iter().enumerate() {
+                    if s.SourceAppUserModelId().ok().map(|v| v.to_string()).as_deref()
+                        == Some(cid.as_str())
+                    {
+                        return Ok((Some(s.clone()), i, count));
+                    }
                 }
             }
         }
-        return Ok((Some(curr), 0, count));
     }
 
-    Ok((sessions.GetAt(0).ok(), 0, count))
+    Ok((Some(sessions[0].clone()), 0, count))
 }
 
 fn execute_command(
     cmd: MediaCommand,
     manager: &Option<GlobalSystemMediaTransportControlsSessionManager>,
     pinned_index: &mut Option<usize>,
+    active_index: usize,
 ) {
     let mut handled_by_smtc = false;
     if let Some(ref mgr) = manager {
         match cmd {
             MediaCommand::SwitchSession(delta) => {
-                let count = mgr
-                    .GetSessions()
-                    .ok()
-                    .and_then(|s| s.Size().ok())
-                    .unwrap_or(0) as usize;
+                let count = collect_real_sessions(mgr).map(|v| v.len()).unwrap_or(0);
                 if count > 1 {
-                    let cur = pinned_index.unwrap_or(0) as i32;
+                    let cur = pinned_index.unwrap_or(active_index) as i32;
                     let next = (cur + delta).rem_euclid(count as i32) as usize;
                     *pinned_index = Some(next);
+                } else {
+                    *pinned_index = None;
                 }
                 handled_by_smtc = true;
             }
@@ -495,6 +543,7 @@ fn spawn_media_thread(
             let mut mgr_events_ok = false;
             let mut watched_session: Option<WatchedSession> = None;
             let mut pinned_index: Option<usize> = None;
+            let mut active_index: usize = 0;
             let mut cached_track_key = String::new();
             let mut next_thumb_id: u64 = 0;
             let mut cached_thumb_id: u64 = 0;
@@ -503,6 +552,12 @@ fn spawn_media_thread(
             let mut session_lost_at: Option<Instant> = None;
             let mut empty_title_since: Option<Instant> = None;
             let mut pending_msg: Option<MediaMsg> = None;
+            // Track raw SMTC timeline snapshots `(raw_pos_ticks, end_ticks, last_updated_ticks)`
+            // so apps with frozen/stale SMTC timelines (like Apple Music Windows) never snap lyrics backwards!
+            let mut last_raw_tl: Option<(i64, i64, i64)> = None;
+            let mut prev_track_tl_sig: Option<(i64, i64)> = None;
+            let mut prev_was_playing = false;
+            let mut cached_is_apple_music = false;
 
             loop {
                 if manager.is_none() {
@@ -517,25 +572,31 @@ fn spawn_media_thread(
 
                 let mut had_command = false;
                 let mut props_changed = false;
+                let mut had_smtc_event = false;
                 let mut handle_msg = |msg: MediaMsg,
                                       mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>,
-                                      pinned: &mut Option<usize>| match msg {
+                                      pinned: &mut Option<usize>,
+                                      cur_idx: usize| match msg {
                     MediaMsg::Cmd(cmd) => {
-                        execute_command(cmd, mgr, pinned);
+                        execute_command(cmd, mgr, pinned, cur_idx);
                         had_command = true;
                         props_changed = true;
+                        had_smtc_event = true;
                     }
                     MediaMsg::PropsChanged => {
                         props_changed = true;
+                        had_smtc_event = true;
                     }
-                    MediaMsg::SmcEvent => {}
+                    MediaMsg::SmcEvent => {
+                        had_smtc_event = true;
+                    }
                 };
 
                 if let Some(msg) = pending_msg.take() {
-                    handle_msg(msg, &manager, &mut pinned_index);
+                    handle_msg(msg, &manager, &mut pinned_index, active_index);
                 }
                 while let Ok(msg) = rx.try_recv() {
-                    handle_msg(msg, &manager, &mut pinned_index);
+                    handle_msg(msg, &manager, &mut pinned_index, active_index);
                 }
                 if had_command {
                     std::thread::sleep(Duration::from_millis(45));
@@ -548,6 +609,7 @@ fn spawn_media_thread(
                 if let Some(ref mgr) = manager {
                     match pick_session(mgr, &mut pinned_index) {
                         Ok((Some(session), idx, count)) => {
+                            active_index = idx;
                             session_lost_at = None;
                             let raw_app_id = session
                                 .SourceAppUserModelId()
@@ -572,12 +634,21 @@ fn spawn_media_thread(
                             next_info.session_index = idx;
                             next_info.session_count = count;
                             next_info.app_name = prettify_app_id(&raw_app_id);
+                            next_info.raw_app_id = raw_app_id.clone();
 
+                            let mut playback_rate = 1.0f64;
                             if let Ok(pb) = session.GetPlaybackInfo() {
                                 next_info.is_playing = pb.PlaybackStatus().ok()
                                     == Some(
                                         GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
                                     );
+                                if let Ok(rate_ref) = pb.PlaybackRate() {
+                                    if let Ok(r) = rate_ref.Value() {
+                                        if r > 0.1 && r <= 4.0 {
+                                            playback_rate = r;
+                                        }
+                                    }
+                                }
                             }
                             let media_props = session
                                 .TryGetMediaPropertiesAsync()
@@ -592,6 +663,20 @@ fn spawn_media_thread(
                                     .AlbumTitle()
                                     .map(|s| s.to_string())
                                     .unwrap_or_default();
+                                // Apple Music Windows packs "Artist — Album" inside Artist and often leaves AlbumTitle empty!
+                                for dash in [" \u{2014} ", " \u{2013} "] {
+                                    if let Some((art_part, alb_part)) = next_info.artist.split_once(dash) {
+                                        let a = art_part.trim().to_string();
+                                        let alb = alb_part.trim().to_string();
+                                        if !a.is_empty() {
+                                            next_info.artist = a;
+                                            if next_info.album.trim().is_empty() && !alb.is_empty() {
+                                                next_info.album = alb;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
                             }
 
                             // Chrome/YouTube briefly creates a new SMTC session with empty title
@@ -606,46 +691,126 @@ fn spawn_media_thread(
                             }
 
                             if !hold_previous_ui {
-                                if let Ok(tl) = session.GetTimelineProperties() {
-                                    let start =
-                                        tl.StartTime().map(|t| t.Duration).unwrap_or(0) as f64;
-                                    let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0) as f64;
-                                    let raw_pos =
-                                        tl.Position().map(|t| t.Duration).unwrap_or(0) as f64;
-                                    let dur_secs = ((end - start).max(0.0)) / 10_000_000.0;
-                                    let mut pos_secs = ((raw_pos - start).max(0.0)) / 10_000_000.0;
-
-                                    if next_info.is_playing && dur_secs > 0.0 {
-                                        if let Ok(updated) = tl.LastUpdatedTime() {
-                                            if updated.UniversalTime > 0 {
-                                                let elapsed = (current_winrt_ticks()
-                                                    - updated.UniversalTime)
-                                                    as f64
-                                                    / 10_000_000.0;
-                                                if elapsed > 0.0 && elapsed < dur_secs + 5.0 {
-                                                    pos_secs = (pos_secs + elapsed).min(dur_secs);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    next_info.duration_secs = dur_secs.floor();
-                                    next_info.position_secs = pos_secs.floor();
-                                }
-
-                                // Re-check thumbnail whenever track changes, MediaPropertiesChanged fires
-                                // (e.g. Chrome replaces temporary Chrome logo with real YouTube art!),
-                                // or during the first ~2s after switching tracks — while retaining 0 raw bytes in RAM!
                                 let key = format!(
                                     "{}|{}|{}",
                                     next_info.app_name, next_info.title, next_info.artist
                                 );
                                 let track_changed = key != cached_track_key;
+                                let play_toggled = next_info.is_playing != prev_was_playing;
                                 if track_changed {
+                                    prev_track_tl_sig = last_raw_tl.map(|(p, e, _)| (p, e));
+                                    last_raw_tl = None;
                                     cached_track_key = key;
                                     // Do NOT clear cached_thumb_id here so UI seamlessly holds the previous
                                     // artwork with ZERO blank gap until the new track's real artwork arrives!
                                     post_track_thumb_checks = 0;
                                 }
+                                // Exclude Apple Music (desktop app, iTunes, and Apple Music Web in browsers) from lyrics
+                                if next_info.app_name == "Apple Music" {
+                                    cached_is_apple_music = true;
+                                } else if track_changed || props_changed || play_toggled {
+                                    cached_is_apple_music =
+                                        crate::notifications::is_browser_playing_apple_music(
+                                            &next_info.raw_app_id,
+                                            &next_info.app_name,
+                                            &next_info.title,
+                                            &next_info.artist,
+                                        );
+                                }
+                                next_info.is_apple_music = cached_is_apple_music;
+
+                                if let Ok(tl) = session.GetTimelineProperties() {
+                                    let start_ticks =
+                                        tl.StartTime().map(|t| t.Duration).unwrap_or(0);
+                                    let end_ticks = tl.EndTime().map(|t| t.Duration).unwrap_or(0);
+                                    let raw_pos_ticks =
+                                        tl.Position().map(|t| t.Duration).unwrap_or(0);
+                                    let last_upd_ticks = tl
+                                        .LastUpdatedTime()
+                                        .map(|t| t.UniversalTime)
+                                        .unwrap_or(0);
+
+                                    let dur_secs =
+                                        ((end_ticks - start_ticks).max(0) as f64) / 10_000_000.0;
+                                    let mut pos_secs = ((raw_pos_ticks - start_ticks).max(0) as f64)
+                                        / 10_000_000.0;
+
+                                    // Guard 1: Right after switching tracks, Apple Music Windows can still report
+                                    // the PREVIOUS track's old Position/EndTime for ~300-800ms. Ignore stale data!
+                                    let stale_prev_track = prev_track_tl_sig
+                                        .map(|(pp, pe)| {
+                                            pp == raw_pos_ticks
+                                                && pe == end_ticks
+                                                && raw_pos_ticks > 20_000_000
+                                        })
+                                        .unwrap_or(false);
+                                    if !stale_prev_track {
+                                        prev_track_tl_sig = None;
+                                    }
+
+                                    // Compute elapsed since SMTC LastUpdatedTime (works even if EndTime == 0!)
+                                    let mut live_extrapolated = false;
+                                    if next_info.is_playing && last_upd_ticks > 0 {
+                                        let elapsed = (current_winrt_ticks() - last_upd_ticks)
+                                            as f64
+                                            / 10_000_000.0;
+                                        let max_elapsed = if dur_secs > 0.0 {
+                                            dur_secs + 5.0
+                                        } else {
+                                            3600.0
+                                        };
+                                        if elapsed >= -0.25 && elapsed < max_elapsed {
+                                            let adv = elapsed.max(0.0) * playback_rate;
+                                            pos_secs = if dur_secs > 0.0 {
+                                                (pos_secs + adv).min(dur_secs)
+                                            } else {
+                                                pos_secs + adv
+                                            };
+                                            live_extrapolated = true;
+                                        }
+                                    }
+
+                                    let cur_raw = (raw_pos_ticks, end_ticks, last_upd_ticks);
+                                    let raw_unchanged = last_raw_tl
+                                        .map(|(p, _, u)| p == raw_pos_ticks && u == last_upd_ticks)
+                                        .unwrap_or(false);
+                                    let playing_state_changed =
+                                        next_info.is_playing != prev_was_playing;
+
+                                    // Guard 2: Apps like Apple Music Windows often leave Position=0 (or last seek)
+                                    // with LastUpdatedTime=0 (or stale/local) without advancing between polls.
+                                    // Detect frozen timeline so we NEVER snap the UI progress/lyrics backwards!
+                                    let timeline_frozen = next_info.is_playing
+                                        && !track_changed
+                                        && !playing_state_changed
+                                        && !live_extrapolated
+                                        && (raw_unchanged
+                                            || (raw_pos_ticks == 0 && last_upd_ticks <= 0));
+
+                                    let has_any_tl = dur_secs > 0.0 || pos_secs > 0.0;
+                                    if stale_prev_track {
+                                        next_info.duration_secs = 0.0;
+                                        next_info.position_secs = 0.0;
+                                        next_info.has_valid_position = false;
+                                    } else {
+                                        next_info.duration_secs = dur_secs.round();
+                                        next_info.position_secs =
+                                            (pos_secs * 100.0).round() / 100.0;
+                                        next_info.position_updated_at = Some(Instant::now());
+                                        next_info.has_valid_position = has_any_tl
+                                            && !timeline_frozen
+                                            && (live_extrapolated
+                                                || raw_pos_ticks > 0
+                                                || track_changed
+                                                || !next_info.is_playing);
+                                        last_raw_tl = Some(cur_raw);
+                                    }
+                                    prev_was_playing = next_info.is_playing;
+                                }
+
+                                // Re-check thumbnail whenever track changes, MediaPropertiesChanged fires
+                                // (e.g. Chrome replaces temporary Chrome logo with real YouTube art!),
+                                // or during the first ~2s after switching tracks — while retaining 0 raw bytes in RAM!
                                 let should_check_thumb =
                                     track_changed || props_changed || post_track_thumb_checks < 8;
                                 let mut fresh_thumb: Option<Arc<Vec<u8>>> = None;
@@ -684,6 +849,7 @@ fn spawn_media_thread(
                             if !hold_previous_ui {
                                 session_lost_at = None;
                                 cached_track_key.clear();
+                                cached_is_apple_music = false;
                                 cached_thumb_id = 0;
                                 cached_thumb_hash = 0;
                                 post_track_thumb_checks = 8;
@@ -711,9 +877,44 @@ fn spawn_media_thread(
                         let had_pending_bytes = guard.thumbnail_id == next_info.thumbnail_id
                             && next_info.thumbnail_bytes.is_none()
                             && guard.thumbnail_bytes.is_some();
-                        if *guard != next_info || next_info.thumbnail_bytes.is_some() {
+                        let metadata_changed = guard.has_session != next_info.has_session
+                            || guard.is_playing != next_info.is_playing
+                            || guard.title != next_info.title
+                            || guard.artist != next_info.artist
+                            || guard.album != next_info.album
+                            || guard.app_name != next_info.app_name
+                            || guard.is_apple_music != next_info.is_apple_music
+                            || guard.duration_secs != next_info.duration_secs
+                            || guard.thumbnail_id != next_info.thumbnail_id
+                            || guard.session_index != next_info.session_index
+                            || guard.session_count != next_info.session_count;
+
+                        let pos_drifted = if !next_info.has_valid_position {
+                            false
+                        } else if had_smtc_event {
+                            (guard.position_secs - next_info.position_secs).abs() >= 0.05
+                        } else if guard.is_playing {
+                            let expected = guard.position_secs
+                                + guard
+                                    .position_updated_at
+                                    .map(|t| t.elapsed().as_secs_f64())
+                                    .unwrap_or(0.0);
+                            (expected - next_info.position_secs).abs() >= 0.30
+                        } else {
+                            (guard.position_secs - next_info.position_secs).abs() >= 0.10
+                        };
+
+                        if metadata_changed || pos_drifted || next_info.thumbnail_bytes.is_some() {
                             if had_pending_bytes {
                                 next_info.thumbnail_bytes = guard.thumbnail_bytes.take();
+                            }
+                            // Preserve running position if this update was metadata/art-only with frozen timeline
+                            if !next_info.has_valid_position
+                                && guard.title == next_info.title
+                                && guard.artist == next_info.artist
+                            {
+                                next_info.position_secs = guard.position_secs;
+                                next_info.position_updated_at = guard.position_updated_at;
                             }
                             *guard = next_info;
                             changed = true;
@@ -743,7 +944,7 @@ fn spawn_media_thread(
                 } else if !mgr_events_ok {
                     if playing { 1500 } else { 4000 }
                 } else if playing {
-                    10_000 // Sparse timeline drift resync; UI extrapolates smoothly & events fire instantly
+                    2_000 // Tight 2s Spotify/Chrome drift resync (only notifies UI if drift >= 300ms!)
                 } else if has_sess {
                     30_000 // Paused session: 100% event-driven wake on resume/track change
                 } else {

@@ -1,6 +1,7 @@
 use crate::audio::{AudioDevice, VolumeState};
 use crate::config::AppConfig;
 use crate::i18n::{self, Lang};
+use crate::lyrics::{LyricStatus, TrackLyrics};
 use crate::media::{MediaCommand, MediaInfo};
 use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
@@ -35,8 +36,9 @@ pub enum StudioTab {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldId {
     TargetFps,
-    HitTestHz,
     AnimSpeed,
+    LyricsTransSpeed,
+    LyricsOffset,
     FontScale,
     FontWeight,
     GlassOpacity,
@@ -53,6 +55,8 @@ pub enum SliderId {
     Seek,
     Volume,
     AnimSpeed,
+    LyricsTransSpeed,
+    LyricsOffset,
     FontScale,
     FontWeight,
     GlassOpacity,
@@ -70,6 +74,7 @@ pub enum WidgetAction {
     MediaToggle,
     MediaNext,
     MediaSwitch,
+    ActivateMediaSource,
     ToggleMute,
     ToggleAudioPicker,
     SelectAudioDevice(String),
@@ -80,7 +85,6 @@ pub enum WidgetAction {
     TrimRam,
     ResetConfig,
     SetTargetFpsAuto,
-    SetHitTestAuto,
     SetMemoryMode(&'static str),
     ToggleUncap,
     ToggleReduceMotion,
@@ -93,6 +97,12 @@ pub enum WidgetAction {
     SetDockPosition(&'static str),
     ToggleHoverOpen,
     ToggleInstantCollapse,
+    ToggleLyrics,
+    ToggleLyricsIcon,
+    SetLyricsIdleLines(u8),
+    ToggleLyricsDynamicWidth,
+    SetLyricsAlign(&'static str),
+    SetLyricsTransition(&'static str),
     ToggleClock,
     ToggleClock24h,
     ToggleSysStats,
@@ -134,6 +144,7 @@ pub enum UiEffect {
         target_hwnd: isize,
         app_match_hint: String,
     },
+    ActivateMediaSource,
     TrimRam,
     ResetConfig,
 }
@@ -153,10 +164,18 @@ struct IdleTextMetrics {
     right_total: f32,
 }
 
+#[derive(Clone, Default)]
+struct WrappedBlock {
+    lines: Vec<String>,
+    widths: Vec<f32>,
+    fit_sz: f32,
+}
+
 pub struct UiState {
     pub config: AppConfig,
     pub hardware: HardwareProfile,
     pub media: MediaInfo,
+    pub lyrics: TrackLyrics,
     pub volume: VolumeState,
     pub audio_devices: Vec<AudioDevice>,
     pub stats: SystemStats,
@@ -192,6 +211,34 @@ pub struct UiState {
     pub last_pos_tick: Instant,
     pub seek_hold_until: Option<Instant>,
 
+    // Live synced lyric pill animation & marquee state
+    lyric_line_idx: Option<usize>,
+    lyric_cur_text: String,
+    lyric_prev_text: String,
+    lyric_is_real: bool,
+    lyric_anim: f32,
+    lyric_line_started_at: Instant,
+    lyric_cur_w: f32,
+    lyric_prev_w: f32,
+    lyric_prev_scroll_px: f32,
+    lyric_overflow_px: f32,
+    lyric_scroll_px: f32,
+    lyric_pill_measured_w: f32,
+    lyric_pill_w_sig: u64,
+    lyric_prev_sublines: u8,
+    lyric_active_sublines: u8,
+    lyric_next_sublines: u8,
+    lyric_cache_prev2: WrappedBlock,
+    lyric_cache_prev: WrappedBlock,
+    lyric_cache_cur: WrappedBlock,
+    lyric_cache_next: WrappedBlock,
+    lyric_cache_prev_anim: WrappedBlock,
+    lyric_fixed_col_w: f32,
+    lyric_fixed_h: f32,
+    lyric_fixed_song_key: String,
+    title_marquee_secs: f32,
+    title_has_overflow: bool,
+
     // Interaction state
     pub mouse_x: f32,
     pub mouse_y: f32,
@@ -226,6 +273,7 @@ impl UiState {
             config,
             hardware,
             media: MediaInfo::default(),
+            lyrics: TrackLyrics::default(),
             volume: VolumeState::default(),
             audio_devices: Vec::new(),
             stats: SystemStats::default(),
@@ -255,6 +303,32 @@ impl UiState {
             display_pos_secs: 0.0,
             last_pos_tick: Instant::now(),
             seek_hold_until: None,
+            lyric_line_idx: None,
+            lyric_cur_text: String::new(),
+            lyric_prev_text: String::new(),
+            lyric_is_real: false,
+            lyric_anim: 1.0,
+            lyric_line_started_at: Instant::now(),
+            lyric_cur_w: 0.0,
+            lyric_prev_w: 0.0,
+            lyric_prev_scroll_px: 0.0,
+            lyric_overflow_px: 0.0,
+            lyric_scroll_px: 0.0,
+            lyric_pill_measured_w: 280.0,
+            lyric_pill_w_sig: 0,
+            lyric_prev_sublines: 1,
+            lyric_active_sublines: 1,
+            lyric_next_sublines: 1,
+            lyric_cache_prev2: WrappedBlock::default(),
+            lyric_cache_prev: WrappedBlock::default(),
+            lyric_cache_cur: WrappedBlock::default(),
+            lyric_cache_next: WrappedBlock::default(),
+            lyric_cache_prev_anim: WrappedBlock::default(),
+            lyric_fixed_col_w: 0.0,
+            lyric_fixed_h: 0.0,
+            lyric_fixed_song_key: String::new(),
+            title_marquee_secs: 0.0,
+            title_has_overflow: false,
             mouse_x: -100.0,
             mouse_y: -100.0,
             active_slider: None,
@@ -347,13 +421,129 @@ impl UiState {
         self.expanded && self.settings_open
     }
 
+    /// True ONLY when synced lyrics are actually available for the playing track — if no lyrics
+    /// are found (e.g. non-music YouTube video, podcast, or 90s preview), automatically hides lyrics
+    /// and reverts to the original compact Dynamic Island pill (album art + EQ + clock/widgets)!
+    pub fn is_lyric_pill_active(&self) -> bool {
+        self.config.show_media_in_idle
+            && self.media.is_playing
+            && self.has_expanded_lyrics()
+    }
+
+    /// True when the expanded Now Playing card should show the centered 3-line Live Lyrics stage.
+    pub fn has_expanded_lyrics(&self) -> bool {
+        if !self.config.show_lyrics
+            || !self.media.has_session
+            || self.media.is_apple_music
+            || self.media.title.trim().is_empty()
+        {
+            return false;
+        }
+        let expected_key = format!("{}|{}", self.media.title.trim(), self.media.artist.trim());
+        self.lyrics.status == LyricStatus::Ready
+            && self.lyrics.track_key == expected_key
+            && !self.lyrics.lines.is_empty()
+    }
+
+    pub fn on_lyrics_update(&mut self, lyrics: TrackLyrics) {
+        self.lyrics = lyrics;
+        self.sync_active_lyric(Instant::now(), 0.0);
+        self.dirty = true;
+    }
+
+    fn lyric_fallback_text(&self) -> String {
+        let title = self.media.title.trim();
+        format!("\u{266A}  {title}")
+    }
+
+    fn lyric_text_align(&self) -> TextAlign {
+        match self.config.lyrics_align.as_str() {
+            "left" => TextAlign::Left,
+            "right" => TextAlign::Right,
+            _ => TextAlign::Center,
+        }
+    }
+
+    fn sync_active_lyric(&mut self, now: Instant, dt: f32) {
+        let want_lyrics =
+            self.is_lyric_pill_active() || (self.show_now_playing() && self.has_expanded_lyrics());
+        if !want_lyrics {
+            return;
+        }
+        let offset = self.config.lyrics_offset_secs as f64;
+        let expected_key = format!("{}|{}", self.media.title.trim(), self.media.artist.trim());
+        let (next_idx, next_text, is_real) =
+            if self.lyrics.status == LyricStatus::Ready && self.lyrics.track_key == expected_key {
+                match self.lyrics.line_at(self.display_pos_secs, offset).0 {
+                    Some((idx, line)) => (Some(idx), line.to_string(), true),
+                    None => (None, self.lyric_fallback_text(), false),
+                }
+            } else {
+                (None, self.lyric_fallback_text(), false)
+            };
+
+        if next_idx != self.lyric_line_idx
+            || next_text != self.lyric_cur_text
+            || is_real != self.lyric_is_real
+        {
+            if !self.lyric_cur_text.is_empty() && next_text != self.lyric_cur_text {
+                self.lyric_prev_text = std::mem::take(&mut self.lyric_cur_text);
+                self.lyric_prev_w = self.lyric_cur_w;
+                self.lyric_prev_scroll_px = self.lyric_scroll_px;
+            }
+            self.lyric_line_idx = next_idx;
+            self.lyric_cur_text = next_text;
+            self.lyric_is_real = is_real;
+            let instant_1line = !self.expanded
+                && self.config.lyrics_idle_lines.clamp(1, 3) == 1
+                && self.config.lyrics_transition == "none";
+            self.lyric_anim =
+                if self.config.reduce_motion || instant_1line || self.lyric_prev_text.is_empty() {
+                    1.0
+                } else {
+                    0.0
+                };
+            self.lyric_line_started_at = now;
+            self.lyric_cur_w = 0.0;
+            self.lyric_prev_w = 0.0;
+            self.lyric_prev_scroll_px = 0.0;
+            self.lyric_overflow_px = 0.0;
+            self.lyric_scroll_px = 0.0;
+            self.dirty = true;
+        } else if dt > 0.0 && now.duration_since(self.lyric_line_started_at).as_micros() > 500 {
+            if self.lyric_anim < 1.0 {
+                if self.config.reduce_motion {
+                    self.lyric_anim = 1.0;
+                } else {
+                    let speed = 3.1 * self.config.lyrics_transition_speed.clamp(0.3, 2.5);
+                    self.lyric_anim = (self.lyric_anim + dt * speed).min(1.0);
+                }
+                self.dirty = true;
+            }
+            if self.lyric_overflow_px > 0.5
+                && now.duration_since(self.lyric_line_started_at).as_secs_f32() > 0.65
+                && self.lyric_scroll_px < self.lyric_overflow_px
+            {
+                let s = self.config.scale.clamp(0.85, 1.25);
+                self.lyric_scroll_px =
+                    (self.lyric_scroll_px + dt * 32.0 * s).min(self.lyric_overflow_px);
+                self.dirty = true;
+            }
+        }
+    }
+
     pub fn target_size(&self) -> (f32, f32, f32) {
         let scale = self.config.scale.clamp(0.85, 1.25);
         if self.show_studio() {
             // Keep Studio at crisp 1.0x so controls never shrink or clip
             (536.0, 412.0, 26.0)
         } else if self.show_now_playing() {
-            let base_h = 164.0 * scale;
+            let lyrics_extra = if self.has_expanded_lyrics() {
+                92.0 * scale
+            } else {
+                0.0
+            };
+            let base_h = 164.0 * scale + lyrics_extra;
             let picker_extra = if self.audio_picker_open {
                 let count = self.audio_devices.len().clamp(1, 5) as f32;
                 34.0 + count * 34.0 + 10.0
@@ -377,6 +567,66 @@ impl UiState {
                 (72.0 * scale).min(CANVAS_H - 16.0),
                 24.0 * scale,
             )
+        } else if self.is_lyric_pill_active() {
+            // Uniform Spotify-style compact column width: normal/long lyric sentences wrap into
+            // 1, 2, or 3 balanced sub-lines with generous breathing room between sentences 1 / 2 / 3!
+            let eff_fscale = self.config.font_scale.clamp(0.85, 1.35) * scale;
+            let active_lh = (12.8 * eff_fscale * 1.15).max(14.0 * scale);
+            let sub_lh = (11.0 * eff_fscale * 1.15).max(12.5 * scale);
+            let sentence_gap = 7.5 * scale;
+
+            let lines = if self.has_expanded_lyrics() && self.lyric_is_real {
+                self.config.lyrics_idle_lines.clamp(1, 3)
+            } else {
+                1
+            };
+            let (h, r) = if self.has_expanded_lyrics() && self.lyric_is_real {
+                if !self.config.lyrics_dynamic_width && self.lyric_fixed_h > 20.0 {
+                    let rad = if lines >= 2 { 16.0 * scale } else { 18.0 * scale };
+                    (self.lyric_fixed_h.round(), rad)
+                } else {
+                    let a_n = self.lyric_active_sublines.clamp(1, 4) as f32;
+                    let n_n = self.lyric_next_sublines.clamp(1, 4) as f32;
+                    let p_n = self.lyric_prev_sublines.clamp(1, 4) as f32;
+                    let active_h = (active_lh * a_n).max(16.5 * scale);
+                    let next_h = (sub_lh * n_n).max(14.0 * scale);
+                    let prev_h = (sub_lh * p_n).max(14.0 * scale);
+                    match lines {
+                        3 => (
+                            (prev_h
+                                + sentence_gap
+                                + active_h
+                                + sentence_gap
+                                + next_h
+                                + 28.0 * scale)
+                                .round(),
+                            16.0 * scale,
+                        ),
+                        2 => (
+                            (active_h + sentence_gap + next_h + 26.0 * scale).round(),
+                            16.0 * scale,
+                        ),
+                        _ => (
+                            (active_h + 26.0 * scale).max(40.0 * scale).round(),
+                            20.0 * scale,
+                        ),
+                    }
+                }
+            } else {
+                ((40.0 * scale).round(), 20.0 * scale)
+            };
+            let cap_w = (if self.config.lyrics_show_icon {
+                480.0 * scale
+            } else {
+                460.0 * scale
+            })
+            .min(CANVAS_W - 24.0);
+            (
+                self.lyric_pill_measured_w
+                    .clamp(150.0 * scale, cap_w),
+                h.min(CANVAS_H - 20.0),
+                r,
+            )
         } else {
             // idle_measured_w already includes exact `scale`!
             (
@@ -398,23 +648,40 @@ impl UiState {
     pub fn is_spring_moving(&self) -> bool {
         let (tw, th, tr) = self.target_size();
         let tx = self.target_x(tw);
-        (self.cur_w - tw).abs() > 0.2
-            || (self.cur_h - th).abs() > 0.2
-            || (self.cur_r - tr).abs() > 0.15
-            || (self.cur_x - tx).abs() > 0.2
+        (self.cur_w - tw).abs() > 0.35
+            || (self.cur_h - th).abs() > 0.35
+            || (self.cur_r - tr).abs() > 0.25
+            || (self.cur_x - tx).abs() > 0.35
     }
 
-    /// Returns true ONLY when pixels actually change every frame (springs, live EQ, FPS overlay, blinking caret).
-    /// Static deadline timers (Volume HUD, notification banner, hover/collapse delay, idle trim) do NOT spin the GPU!
+    /// Returns true ONLY when pixels actually change every frame (springs, live EQ, lyric transitions, FPS overlay, blinking caret).
+    /// Static deadline timers (Volume HUD, notification banner, hover/collapse delay, steady lyric lines, idle trim) do NOT spin the GPU!
     pub fn is_animating(&self) -> bool {
+        let lyric_mode = !self.expanded && self.is_lyric_pill_active();
         let eq_active = self.media.has_session
             && self.media.is_playing
-            && (self.show_now_playing() || (!self.expanded && self.config.show_media_in_idle));
+            && (self.show_now_playing()
+                || (!self.expanded && self.config.show_media_in_idle && !lyric_mode));
+
+        let lyric_animating = (lyric_mode
+            && (self.lyric_anim < 0.999
+                || (self.lyric_overflow_px > 0.5
+                    && self.lyric_scroll_px + 0.25 < self.lyric_overflow_px
+                    && Instant::now()
+                        .duration_since(self.lyric_line_started_at)
+                        .as_secs_f32()
+                        >= 0.65)))
+            || (self.show_now_playing() && self.has_expanded_lyrics() && self.lyric_anim < 0.999);
+
+        let title_marquee_active = (self.show_now_playing() && self.title_has_overflow)
+            || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5);
 
         let fps_live = self.config.show_fps_overlay;
 
         self.is_spring_moving()
             || eq_active
+            || lyric_animating
+            || title_marquee_active
             || fps_live
             || self.focused_field.is_some()
     }
@@ -440,6 +707,36 @@ impl UiState {
         }
         consider(self.idle_trim_at);
 
+        // Schedule exact zero-CPU wakeup for the next synced lyric sentence (or marquee start)!
+        if !self.expanded && self.is_lyric_pill_active() {
+            let expected_key = format!("{}|{}", self.media.title.trim(), self.media.artist.trim());
+            if self.lyrics.status == LyricStatus::Ready && self.lyrics.track_key == expected_key {
+                let offset = self.config.lyrics_offset_secs as f64;
+                let elapsed = now.duration_since(self.last_pos_tick).as_secs_f64();
+                let est_pos = self.display_pos_secs + elapsed;
+                let (cur_at_est, next_t) = self.lyrics.line_at(est_pos, offset);
+                let est_idx = cur_at_est.map(|(i, _)| i);
+                if est_idx != self.lyric_line_idx {
+                    // Line boundary already crossed -> trigger immediate deadline_due wakeup!
+                    consider(Some(now));
+                } else if let Some(nt) = next_t {
+                    let delta = nt - est_pos;
+                    if delta <= 0.002 {
+                        consider(Some(now));
+                    } else {
+                        consider(Some(
+                            now + std::time::Duration::from_micros((delta * 1_000_000.0) as u64),
+                        ));
+                    }
+                }
+            }
+            if self.lyric_overflow_px > 0.5 && self.lyric_scroll_px < 0.1 {
+                consider(Some(
+                    self.lyric_line_started_at + std::time::Duration::from_millis(650),
+                ));
+            }
+        }
+
         soonest.map(|t| {
             if t <= now {
                 500
@@ -450,20 +747,47 @@ impl UiState {
     }
 
     /// Returns desired frame interval in microseconds for continuous animations only:
-    /// - Full monitor Hz (e.g. 240Hz = 4166us) ONLY during spring morphs, slider drags, or FPS overlay
-    /// - 24Hz/45Hz when ONLY tiny EQ bars are moving, 4Hz for blinking caret (ultra-low CPU!)
+    /// - Caps collapsed lyric transitions to 60Hz (4x less GPU vs 240Hz!) and Auto springs to 120Hz
+    ///   unless the user explicitly selects higher `target_fps`, `uncap_fps`, or `show_fps_overlay`
+    /// - 20Hz/30Hz when ONLY tiny EQ bars are moving, 4Hz for blinking caret (near-0% GPU/CPU!)
     pub fn desired_frame_us(&self, effective_hz: u32) -> u64 {
+        let explicit_high_hz =
+            self.config.target_fps > 0 || self.config.uncap_fps || self.config.show_fps_overlay;
         let full_us = (1_000_000 / effective_hz.clamp(30, 500) as u64).max(1800);
-        if self.is_spring_moving()
-            || self.active_slider.is_some()
-            || self.config.show_fps_overlay
-        {
+        let auto_spring_us = if explicit_high_hz {
             full_us
+        } else {
+            full_us.max(8_333) // Cap Auto springs at 120Hz (half GPU frames on 240Hz panels!)
+        };
+        let lyric_trans_us = if explicit_high_hz {
+            full_us
+        } else {
+            full_us.max(8_333) // 120Hz exact 1/2 VSync lock on 240Hz monitors -> zero beat judder, half GPU!
+        };
+
+        if self.active_slider.is_some() || self.config.show_fps_overlay {
+            full_us
+        } else if !self.expanded
+            && self.is_lyric_pill_active()
+            && (self.lyric_anim < 0.999 || self.is_spring_moving())
+        {
+            lyric_trans_us
+        } else if self.is_spring_moving() {
+            auto_spring_us
+        } else if self.show_now_playing() && self.has_expanded_lyrics() && self.lyric_anim < 0.999
+        {
+            lyric_trans_us
+        } else if (!self.expanded
+            && self.is_lyric_pill_active()
+            && self.lyric_overflow_px > 0.5)
+            || (self.show_now_playing() && self.title_has_overflow)
+        {
+            16_666 // 60Hz silky horizontal marquee scroll (long titles/artists or fallback title)
         } else if self.media.has_session && self.media.is_playing {
             if self.expanded {
-                22_222 // 45Hz smooth EQ when expanded
+                33_333 // 30Hz smooth EQ when expanded
             } else {
-                41_666 // 24Hz ultra-low-CPU EQ when collapsed pill
+                50_000 // 20Hz ultra-low-GPU EQ when collapsed pill
             }
         } else {
             // Caret blink only
@@ -476,13 +800,23 @@ impl UiState {
         let mut effects = Vec::new();
         let now = Instant::now();
 
-        // Count live FPS when actively rendering frames
-        self.fps_frames += 1;
+        // Count live FPS ONLY during continuous animation bursts (demand-driven idle sleep = 0% GPU, not "1 FPS"!)
         let fps_elapsed = now.duration_since(self.fps_last_sample).as_secs_f32();
-        if fps_elapsed >= 0.45 {
-            self.live_fps = ((self.fps_frames as f32) / fps_elapsed).round() as u32;
-            self.fps_frames = 0;
+        if fps_elapsed > 0.85 {
+            self.live_fps = 0;
+            self.fps_frames = 1;
             self.fps_last_sample = now;
+        } else {
+            self.fps_frames += 1;
+            if fps_elapsed >= 0.45 {
+                if self.fps_frames >= 4 {
+                    self.live_fps = ((self.fps_frames as f32) / fps_elapsed).round() as u32;
+                } else {
+                    self.live_fps = 0;
+                }
+                self.fps_frames = 0;
+                self.fps_last_sample = now;
+            }
         }
 
         // Hover-to-open timer
@@ -537,13 +871,13 @@ impl UiState {
             }
         }
 
-        // Smooth playback timeline ticker while expanded
+        // Smooth sub-10ms playback timeline ticker (drives exact Spotify/YouTube lyric sync!)
         if self.media.is_playing
             && self.active_slider.map(|s| s.0) != Some(SliderId::Seek)
             && self.seek_hold_until.map(|t| now > t).unwrap_or(true)
         {
             let elapsed = now.duration_since(self.last_pos_tick).as_secs_f64();
-            if elapsed >= 0.25 {
+            if elapsed > 0.0 {
                 self.last_pos_tick = now;
                 if self.media.duration_secs > 0.0 {
                     self.display_pos_secs =
@@ -554,6 +888,15 @@ impl UiState {
             }
         } else {
             self.last_pos_tick = now;
+        }
+
+        self.sync_active_lyric(now, dt);
+
+        // Ping-pong marquee clock for long song titles/artists (Now Playing or fallback lyric pill)
+        if self.show_now_playing() || (self.is_lyric_pill_active() && !self.lyric_is_real) {
+            self.title_marquee_secs = (self.title_marquee_secs + dt) % 3600.0;
+        } else {
+            self.title_marquee_secs = 0.0;
         }
 
         // Equalizer phase
@@ -576,16 +919,16 @@ impl UiState {
             self.cur_h += (th - self.cur_h) * alpha;
             self.cur_r += (tr - self.cur_r) * alpha;
             self.cur_x += (tx - self.cur_x) * alpha;
-            if (self.cur_w - tw).abs() < 0.18 {
+            if (self.cur_w - tw).abs() < 0.35 {
                 self.cur_w = tw;
             }
-            if (self.cur_h - th).abs() < 0.18 {
+            if (self.cur_h - th).abs() < 0.35 {
                 self.cur_h = th;
             }
-            if (self.cur_r - tr).abs() < 0.12 {
+            if (self.cur_r - tr).abs() < 0.25 {
                 self.cur_r = tr;
             }
-            if (self.cur_x - tx).abs() < 0.18 {
+            if (self.cur_x - tx).abs() < 0.35 {
                 self.cur_x = tx;
             }
         }
@@ -662,25 +1005,90 @@ impl UiState {
     }
 
     pub fn on_media_update(&mut self, media: MediaInfo) {
+        let track_changed =
+            media.title.trim() != self.media.title.trim()
+                || media.artist.trim() != self.media.artist.trim();
         let seek_locked = self
             .seek_hold_until
             .map(|t| Instant::now() < t)
             .unwrap_or(false);
-        if self.active_slider.map(|s| s.0) != Some(SliderId::Seek) && !seek_locked {
-            self.display_pos_secs = media.position_secs;
-            self.last_pos_tick = Instant::now();
+        let now = Instant::now();
+        if self.active_slider.map(|s| s.0) != Some(SliderId::Seek)
+            && !seek_locked
+            && (track_changed || media.has_valid_position)
+        {
+            if track_changed && !media.has_valid_position {
+                self.display_pos_secs = 0.0;
+                self.last_pos_tick = now;
+            } else {
+                let hop = if media.is_playing {
+                    media
+                        .position_updated_at
+                        .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                        .unwrap_or(0.0)
+                        .min(1.0)
+                } else {
+                    0.0
+                };
+                let pos = if media.duration_secs > 0.0 {
+                    (media.position_secs + hop).min(media.duration_secs)
+                } else {
+                    media.position_secs + hop
+                };
+                // Keep timeline strictly monotonic during normal playback so minor SMTC timestamp jitter
+                // (-0.85s..0.0s) NEVER snaps backwards across a lyric boundary and double-triggers a line!
+                let diff = pos - self.display_pos_secs;
+                let accept_pos = track_changed
+                    || !media.is_playing
+                    || !self.media.is_playing
+                    || !(-0.85..0.0).contains(&diff);
+                if accept_pos {
+                    self.display_pos_secs = pos;
+                    self.last_pos_tick = now;
+                }
+            }
+        }
+        if track_changed {
+            self.lyric_line_idx = None;
+            self.lyric_cur_text.clear();
+            self.lyric_prev_text.clear();
+            self.title_marquee_secs = 0.0;
+            self.title_has_overflow = false;
+            self.lyric_is_real = false;
+            self.lyric_anim = 1.0;
+            self.lyric_cur_w = 0.0;
+            self.lyric_prev_w = 0.0;
+            self.lyric_prev_scroll_px = 0.0;
+            self.lyric_overflow_px = 0.0;
+            self.lyric_scroll_px = 0.0;
         }
         self.media = media;
+        self.sync_active_lyric(now, 0.0);
         self.dirty = true;
     }
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> Vec<UiEffect> {
+        let prev_hov = if self.expanded && self.active_slider.is_none() {
+            self.widgets
+                .iter()
+                .rposition(|w| w.rect.contains(self.mouse_x, self.mouse_y))
+        } else {
+            None
+        };
         self.mouse_x = x;
         self.mouse_y = y;
         let mut effects = Vec::new();
         if let Some((sid, rect, min, max)) = self.active_slider {
             self.apply_slider_pos(sid, rect, min, max, x, &mut effects, false);
             self.dirty = true;
+        } else if self.expanded {
+            let next_hov = self
+                .widgets
+                .iter()
+                .rposition(|w| w.rect.contains(x, y));
+            if next_hov != prev_hov {
+                self.dirty = true;
+            }
         }
         effects
     }
@@ -719,6 +1127,9 @@ impl UiState {
                 WidgetAction::MediaNext => effects.push(UiEffect::MediaCmd(MediaCommand::Next)),
                 WidgetAction::MediaSwitch => {
                     effects.push(UiEffect::MediaCmd(MediaCommand::SwitchSession(1)))
+                }
+                WidgetAction::ActivateMediaSource => {
+                    effects.push(UiEffect::ActivateMediaSource);
                 }
                 WidgetAction::ToggleMute => effects.push(UiEffect::ToggleMute),
                 WidgetAction::ToggleAudioPicker => {
@@ -761,10 +1172,6 @@ impl UiState {
                 WidgetAction::ResetConfig => effects.push(UiEffect::ResetConfig),
                 WidgetAction::SetTargetFpsAuto => {
                     self.config.target_fps = 0;
-                    effects.push(UiEffect::SaveConfig);
-                }
-                WidgetAction::SetHitTestAuto => {
-                    self.config.hit_test_hz = 0;
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SetMemoryMode(m) => {
@@ -814,6 +1221,39 @@ impl UiState {
                 }
                 WidgetAction::ToggleInstantCollapse => {
                     self.config.instant_collapse = !self.config.instant_collapse;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleLyrics => {
+                    self.config.show_lyrics = !self.config.show_lyrics;
+                    if self.config.show_lyrics {
+                        self.sync_active_lyric(Instant::now(), 0.0);
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleLyricsIcon => {
+                    self.config.lyrics_show_icon = !self.config.lyrics_show_icon;
+                    self.lyric_cur_w = 0.0;
+                    self.lyric_scroll_px = 0.0;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetLyricsIdleLines(n) => {
+                    self.config.lyrics_idle_lines = n.clamp(1, 3);
+                    self.lyric_cur_w = 0.0;
+                    self.lyric_scroll_px = 0.0;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleLyricsDynamicWidth => {
+                    self.config.lyrics_dynamic_width = !self.config.lyrics_dynamic_width;
+                    self.lyric_cur_w = 0.0;
+                    self.lyric_scroll_px = 0.0;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetLyricsAlign(align) => {
+                    self.config.lyrics_align = align.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetLyricsTransition(mode) => {
+                    self.config.lyrics_transition = mode.to_string();
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::ToggleClock => {
@@ -902,6 +1342,8 @@ impl UiState {
             if matches!(
                 sid,
                 SliderId::AnimSpeed
+                    | SliderId::LyricsTransSpeed
+                    | SliderId::LyricsOffset
                     | SliderId::FontScale
                     | SliderId::FontWeight
                     | SliderId::GlassOpacity
@@ -965,8 +1407,12 @@ impl UiState {
             return effects;
         }
         let allowed = match field {
-            FieldId::AnimSpeed => {
+            FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
+            }
+            FieldId::LyricsOffset => {
+                (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+')
+                    && self.edit_buffer.len() < 6
             }
             _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
         };
@@ -992,8 +1438,15 @@ impl UiState {
         let val = min + ratio * (max - min);
         match id {
             SliderId::Seek => {
-                if self.media.duration_secs > 0.0 {
-                    let target = (ratio as f64 * self.media.duration_secs).round();
+                let eff_dur = if self.media.duration_secs > 0.0 {
+                    self.media.duration_secs
+                } else if self.has_expanded_lyrics() {
+                    self.lyrics.duration_secs.unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                if eff_dur > 0.0 {
+                    let target = (ratio as f64 * eff_dur).round();
                     self.display_pos_secs = target;
                     if is_release {
                         self.seek_hold_until =
@@ -1016,6 +1469,13 @@ impl UiState {
             }
             SliderId::AnimSpeed => {
                 self.config.animation_speed = ((val * 20.0).round() / 20.0).clamp(0.3, 2.0);
+            }
+            SliderId::LyricsTransSpeed => {
+                self.config.lyrics_transition_speed = ((val * 20.0).round() / 20.0).clamp(0.3, 2.5);
+            }
+            SliderId::LyricsOffset => {
+                self.config.lyrics_offset_secs = ((val * 10.0).round() / 10.0).clamp(-2.0, 2.0);
+                self.sync_active_lyric(Instant::now(), 0.0);
             }
             SliderId::FontScale => {
                 self.config.font_scale = (val.round() / 100.0).clamp(0.85, 1.35);
@@ -1059,14 +1519,9 @@ impl UiState {
                     self.config.target_fps.to_string()
                 }
             }
-            FieldId::HitTestHz => {
-                if self.config.hit_test_hz == 0 {
-                    self.hardware.effective_hit_test_hz.to_string()
-                } else {
-                    self.config.hit_test_hz.to_string()
-                }
-            }
             FieldId::AnimSpeed => format!("{:.2}", self.config.animation_speed),
+            FieldId::LyricsTransSpeed => format!("{:.2}", self.config.lyrics_transition_speed),
+            FieldId::LyricsOffset => format!("{:.1}", self.config.lyrics_offset_secs),
             FieldId::FontScale => format!("{}", (self.config.font_scale * 100.0).round() as u32),
             FieldId::FontWeight => self.config.font_weight.to_string(),
             FieldId::GlassOpacity => {
@@ -1102,16 +1557,24 @@ impl UiState {
                     changed = false;
                 }
             }
-            FieldId::HitTestHz => {
-                if let Ok(v) = raw.parse::<u32>() {
-                    self.config.hit_test_hz = if v == 0 { 0 } else { v.clamp(30, 500) };
+            FieldId::AnimSpeed => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.animation_speed = v.clamp(0.3, 2.0);
                 } else {
                     changed = false;
                 }
             }
-            FieldId::AnimSpeed => {
+            FieldId::LyricsTransSpeed => {
                 if let Ok(v) = raw.parse::<f32>() {
-                    self.config.animation_speed = v.clamp(0.3, 2.0);
+                    self.config.lyrics_transition_speed = v.clamp(0.3, 2.5);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::LyricsOffset => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.lyrics_offset_secs = ((v * 10.0).round() / 10.0).clamp(-2.0, 2.0);
+                    self.sync_active_lyric(Instant::now(), 0.0);
                 } else {
                     changed = false;
                 }
@@ -1249,6 +1712,36 @@ impl UiState {
                 self.idle_width_sig = sig;
                 self.update_idle_width(r);
             }
+
+            // Compute Lyric Pill width: dynamic per-sentence spring OR fixed per-song longest line!
+            if self.is_lyric_pill_active() {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.config.lyrics_show_icon.hash(&mut h);
+                self.config.lyrics_idle_lines.hash(&mut h);
+                self.config.lyrics_dynamic_width.hash(&mut h);
+                self.config.lyrics_align.hash(&mut h);
+                (self.lyrics.status as u8).hash(&mut h);
+                self.lyrics.lines.len().hash(&mut h);
+                self.lyrics.track_key.hash(&mut h);
+                self.media.title.hash(&mut h);
+                self.media.artist.hash(&mut h);
+                // Always re-evaluate width & wrap state when active sentence changes!
+                self.lyric_line_idx.hash(&mut h);
+                self.lyric_is_real.hash(&mut h);
+                self.lyric_cur_text.hash(&mut h);
+                (self.config.scale * 100.0).round().to_bits().hash(&mut h);
+                (self.config.font_scale * 100.0)
+                    .round()
+                    .to_bits()
+                    .hash(&mut h);
+                self.config.font_family.hash(&mut h);
+                let lyr_sig = h.finish();
+                if lyr_sig != self.lyric_pill_w_sig {
+                    self.lyric_pill_w_sig = lyr_sig;
+                    self.update_lyric_pill_width(r);
+                }
+            }
         }
 
         let accent = Rgba::from_hex(&self.config.accent_color, 1.0);
@@ -1309,6 +1802,318 @@ impl UiState {
         r.pop_rect_clip();
         r.end_frame_dirty(!self.config.uncap_fps, cx, cy, cw, ch);
         self.dirty = false;
+    }
+
+    /// Resolves `(prev2, prev, cur, next)` non-empty lyric texts around active playback time (0 allocs!).
+    fn resolve_lyric_window(&self) -> (&str, &str, &str, &str) {
+        let lines = &self.lyrics.lines;
+        let find_prev_ne = |from: usize, skip: usize| -> &str {
+            let mut rem = skip;
+            for i in (0..from).rev() {
+                let txt = lines[i].text.trim();
+                if !txt.is_empty() {
+                    if rem == 0 {
+                        return txt;
+                    }
+                    rem -= 1;
+                }
+            }
+            ""
+        };
+        let find_next_ne = |from_inclusive: usize, skip: usize| -> &str {
+            let mut rem = skip;
+            for l in lines.iter().skip(from_inclusive) {
+                let txt = l.text.trim();
+                if !txt.is_empty() {
+                    if rem == 0 {
+                        return txt;
+                    }
+                    rem -= 1;
+                }
+            }
+            ""
+        };
+
+        if let Some(idx) = self.lyric_line_idx {
+            let cur = lines.get(idx).map(|l| l.text.trim()).unwrap_or("");
+            (
+                find_prev_ne(idx, 1),
+                find_prev_ne(idx, 0),
+                cur,
+                find_next_ne(idx + 1, 0),
+            )
+        } else {
+            let total_delay = 0.35 + self.config.lyrics_offset_secs as f64;
+            let next_start = lines
+                .partition_point(|l| l.time_secs <= (self.display_pos_secs - total_delay).max(0.0));
+            let intro_label = if !self.lyric_cur_text.is_empty() {
+                self.lyric_cur_text.as_str()
+            } else {
+                self.media.title.trim()
+            };
+            (
+                find_prev_ne(next_start, 1),
+                find_prev_ne(next_start, 0),
+                intro_label,
+                find_next_ne(next_start, 0),
+            )
+        }
+    }
+
+    fn update_lyric_pill_width(&mut self, r: &mut NativeRenderer) {
+        let s = self.config.scale.clamp(0.85, 1.25);
+        let family = self.config.font_family.clone();
+        let eff_fscale = self.config.font_scale.clamp(0.85, 1.35) * s;
+        let active_sz = 12.8 * eff_fscale;
+        let sub_sz = 11.0 * eff_fscale;
+
+        let extra = if self.config.lyrics_show_icon {
+            66.0 * s
+        } else {
+            40.0 * s
+        };
+        let min_w = if self.config.lyrics_show_icon {
+            170.0 * s
+        } else {
+            145.0 * s
+        };
+        let max_w = (if self.config.lyrics_show_icon {
+            480.0 * s
+        } else {
+            460.0 * s
+        })
+        .min(CANVAS_W - 24.0);
+        let max_text_w = (max_w - extra).max(150.0);
+        let has_ready = self.has_expanded_lyrics();
+        let cfg_lines = self.config.lyrics_idle_lines.clamp(1, 3);
+        let vis_lines = if has_ready && self.lyric_is_real {
+            cfg_lines
+        } else {
+            1
+        };
+        // Sleek horizontal column (`280 * eff_fscale` in 1-line mode, `258 * eff_fscale` in 2/3-line mode)
+        // so medium 45-85 char lyrics ALWAYS stay on 2 balanced lines instead of splitting into 3!
+        let base_col_w = (if cfg_lines == 1 {
+            280.0 * eff_fscale
+        } else {
+            258.0 * eff_fscale
+        })
+        .min(max_text_w);
+
+        // In Fixed Width mode, compute BOTH column width (preserving 2-line wraps & full font size!)
+        // AND fixed box height ONCE per song so the card stays rock-solid!
+        let col_w = if !self.config.lyrics_dynamic_width && has_ready {
+            let song_sig = format!(
+                "{}|{}|{}|{:.2}|{:.2}",
+                self.lyrics.track_key, family, cfg_lines, eff_fscale, base_col_w
+            );
+            if self.lyric_fixed_song_key != song_sig || self.lyric_fixed_col_w < 10.0 {
+                let non_empty: Vec<&str> = self
+                    .lyrics
+                    .lines
+                    .iter()
+                    .map(|l| l.text.trim())
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                let active_wt = if cfg_lines == 1 { 600 } else { 700 };
+                let mut widths: Vec<f32> = Vec::with_capacity(non_empty.len());
+                let mut min_preserve_wrap_w = 0.0f32;
+                for &txt in &non_empty {
+                    let blk = score_wrap_lyric_dp(
+                        r, txt, base_col_w, max_text_w, &family, active_sz, active_wt,
+                    );
+                    let w = blk.widths.iter().copied().fold(0.0f32, f32::max);
+                    if w > 1.0 {
+                        widths.push(w);
+                        // Preserve enough column width so sentences that fit on 2 balanced lines
+                        // NEVER get squeezed into 3 short lines inside Fixed mode!
+                        if blk.lines.len() >= 2 && w > min_preserve_wrap_w {
+                            min_preserve_wrap_w = w;
+                        }
+                    }
+                }
+                let compact_w = if widths.is_empty() {
+                    base_col_w
+                } else {
+                    widths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let p90_idx = ((widths.len() - 1) * 9) / 10;
+                    widths[p90_idx]
+                        .max(min_preserve_wrap_w + 2.0)
+                        .clamp(185.0 * eff_fscale, base_col_w)
+                };
+
+                // Precompute exact fixed height across every real 1/2/3-sentence window of the song
+                let active_lh = (12.8 * eff_fscale * 1.15).max(14.0 * s);
+                let sub_lh = (11.0 * eff_fscale * 1.15).max(12.5 * s);
+                let sentence_gap = 7.5 * s;
+                let fit_lim = compact_w.max(150.0 * s);
+                let mut act_counts: Vec<u8> = Vec::with_capacity(non_empty.len());
+                let mut sub_counts: Vec<u8> = Vec::with_capacity(non_empty.len());
+                for &txt in &non_empty {
+                    let ba = score_wrap_lyric_dp(
+                        r, txt, compact_w, fit_lim, &family, active_sz, active_wt,
+                    );
+                    act_counts.push(ba.lines.len().clamp(1, 4) as u8);
+                    if cfg_lines >= 2 {
+                        let bs =
+                            score_wrap_lyric_dp(r, txt, compact_w, fit_lim, &family, sub_sz, 500);
+                        sub_counts.push(bs.lines.len().clamp(1, 4) as u8);
+                    }
+                }
+                let mut win_heights: Vec<f32> = Vec::with_capacity(non_empty.len());
+                for i in 0..non_empty.len() {
+                    let ah = (active_lh * act_counts[i] as f32).max(16.5 * s);
+                    let wh = match cfg_lines {
+                        3 => {
+                            let ph = if i > 0 {
+                                (sub_lh * sub_counts[i - 1] as f32).max(14.0 * s)
+                            } else {
+                                14.0 * s
+                            };
+                            let nh = if i + 1 < non_empty.len() {
+                                (sub_lh * sub_counts[i + 1] as f32).max(14.0 * s)
+                            } else {
+                                14.0 * s
+                            };
+                            ph + sentence_gap + ah + sentence_gap + nh + 24.0 * s
+                        }
+                        2 => {
+                            let nh = if i + 1 < non_empty.len() {
+                                (sub_lh * sub_counts[i + 1] as f32).max(14.0 * s)
+                            } else {
+                                14.0 * s
+                            };
+                            ah + sentence_gap + nh + 24.0 * s
+                        }
+                        _ => (ah + 26.0 * s).max(40.0 * s),
+                    };
+                    win_heights.push(wh);
+                }
+                let fixed_h = if win_heights.is_empty() {
+                    40.0 * s
+                } else {
+                    win_heights
+                        .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    // For 1-line mode use P95 + generous 86 DIP cap so 3-4 line rap bars NEVER crowd the border!
+                    // For 2/3-line mode keep P80 so normal windows stay snug without tall voids.
+                    let idx = if cfg_lines == 1 {
+                        ((win_heights.len() - 1) * 19) / 20
+                    } else {
+                        ((win_heights.len() - 1) * 4) / 5
+                    };
+                    let max_cap = match cfg_lines {
+                        3 => 132.0 * eff_fscale,
+                        2 => 96.0 * eff_fscale,
+                        _ => 86.0 * eff_fscale,
+                    };
+                    win_heights[idx].clamp(40.0 * s, max_cap)
+                };
+                self.lyric_fixed_col_w = compact_w;
+                self.lyric_fixed_h = fixed_h.min(CANVAS_H - 20.0).ceil();
+                self.lyric_fixed_song_key = song_sig;
+            }
+            self.lyric_fixed_col_w
+        } else {
+            base_col_w
+        };
+
+        let mut max_line_w = 0.0f32;
+        let mut prev_sub: u8 = 1;
+        let mut active_sub: u8 = 1;
+        let mut next_sub: u8 = 1;
+        let active_wt = if vis_lines == 1 { 600 } else { 700 };
+
+        if has_ready && self.lyric_is_real {
+            let (prev2_txt, prev_txt, cur_txt, next_txt) = self.resolve_lyric_window();
+            let prev2_s = prev2_txt.to_string();
+            let prev_s = prev_txt.to_string();
+            let cur_s = cur_txt.to_string();
+            let next_s = next_txt.to_string();
+            let prev_anim_s = self.lyric_prev_text.clone();
+
+            let fit_lim = if self.config.lyrics_dynamic_width {
+                max_text_w
+            } else {
+                col_w.max(140.0 * s)
+            };
+
+            let blk_cur =
+                score_wrap_lyric_dp(r, &cur_s, col_w, fit_lim, &family, active_sz, active_wt);
+            let cur_w = blk_cur.widths.iter().copied().fold(0.0f32, f32::max);
+            active_sub = blk_cur.lines.len().clamp(1, 4) as u8;
+
+            let blk_next = if vis_lines >= 2 && !next_s.is_empty() {
+                score_wrap_lyric_dp(r, &next_s, col_w, fit_lim, &family, sub_sz, 500)
+            } else {
+                WrappedBlock::default()
+            };
+            let next_w = blk_next.widths.iter().copied().fold(0.0f32, f32::max);
+            next_sub = blk_next.lines.len().clamp(1, 4) as u8;
+
+            let blk_prev = if vis_lines >= 2 && !prev_s.is_empty() {
+                let (psz, pwt) = if vis_lines == 2 {
+                    (12.4 * eff_fscale, 700)
+                } else {
+                    (sub_sz, 500)
+                };
+                score_wrap_lyric_dp(r, &prev_s, col_w, fit_lim, &family, psz, pwt)
+            } else {
+                WrappedBlock::default()
+            };
+            let prev_w = if vis_lines >= 3 {
+                blk_prev.widths.iter().copied().fold(0.0f32, f32::max)
+            } else {
+                0.0
+            };
+            prev_sub = blk_prev.lines.len().clamp(1, 4) as u8;
+
+            let blk_prev2 = if vis_lines >= 3 && !prev2_s.is_empty() {
+                score_wrap_lyric_dp(r, &prev2_s, col_w, fit_lim, &family, sub_sz, 500)
+            } else {
+                WrappedBlock::default()
+            };
+
+            let blk_prev_anim = if vis_lines == 1 && !prev_anim_s.is_empty() {
+                score_wrap_lyric_dp(r, &prev_anim_s, col_w, fit_lim, &family, active_sz, 600)
+            } else {
+                WrappedBlock::default()
+            };
+
+            self.lyric_cache_prev2 = blk_prev2;
+            self.lyric_cache_prev = blk_prev;
+            self.lyric_cache_cur = blk_cur;
+            self.lyric_cache_next = blk_next;
+            self.lyric_cache_prev_anim = blk_prev_anim;
+
+            // Chromium Step C: shrink-wrap container tightly to `max(line_widths)` (zero empty right/left space!)
+            if self.config.lyrics_dynamic_width {
+                max_line_w = (cur_w.max(next_w).max(prev_w) + 2.0 * s).min(max_text_w);
+            } else {
+                max_line_w = (col_w.max(cur_w).max(next_w).max(prev_w) + 2.0 * s).min(max_text_w);
+            }
+        } else {
+            self.lyric_cache_prev2 = WrappedBlock::default();
+            self.lyric_cache_prev = WrappedBlock::default();
+            self.lyric_cache_cur = WrappedBlock::default();
+            self.lyric_cache_next = WrappedBlock::default();
+            self.lyric_cache_prev_anim = WrappedBlock::default();
+        }
+        if max_line_w < 10.0 {
+            // Fallback song title: NEVER 2-line wrap, NEVER truncate — expands cleanly or ping-pong scrolls!
+            let fb = self.lyric_fallback_text();
+            let w = r.measure_text_width(&fb, &family, active_sz, 600).ceil();
+            max_line_w = (w + 10.0 * s).min(max_text_w);
+            prev_sub = 1;
+            active_sub = 1;
+            next_sub = 1;
+        }
+
+        self.lyric_prev_sublines = prev_sub;
+        self.lyric_active_sublines = active_sub;
+        self.lyric_next_sublines = next_sub;
+        self.lyric_pill_measured_w = (max_line_w + extra).clamp(min_w, max_w).ceil();
+        self.lyric_cur_w = 0.0;
+        self.lyric_scroll_px = 0.0;
     }
 
     fn update_idle_width(&mut self, r: &mut NativeRenderer) {
@@ -1490,6 +2295,405 @@ impl UiState {
         let left_w = thumb_sz + media_gap + eq_w;
         let left_pad = 9.0 * s;
         let group_gap = 12.0 * s;
+
+        // Dedicated Fixed-Width Compact Live Synced Lyrics Pill:
+        // Auto-split sentences centered cleanly inside the pill; optional album art icon on left
+        // (hides EQ bars & all right-side status widgets as requested!).
+        if self.is_lyric_pill_active() {
+            let (tx, tw) = if self.config.lyrics_show_icon {
+                let art_x = cx + left_pad;
+                let ty = mid_y - thumb_sz * 0.5;
+                if let Some(ref art) = self.art {
+                    r.draw_art_cover(art, art_x, ty, thumb_sz, thumb_sz, thumb_r);
+                } else {
+                    r.fill_rounded_rect(
+                        art_x,
+                        ty,
+                        thumb_sz,
+                        thumb_sz,
+                        thumb_r,
+                        Rgba::new(1.0, 1.0, 1.0, 0.14),
+                    );
+                    draw_music_icon(r, art_x + thumb_sz * 0.5, mid_y, 5.5 * s, accent);
+                }
+                let start = art_x + thumb_sz + 11.0 * s;
+                (start, (cx + cw - 18.0 * s - start).max(24.0))
+            } else {
+                // Generous 20 DIP horizontal inset so 1-line & multi-line text never feels cramped near borders!
+                let pad_x = 20.0 * s;
+                (cx + pad_x, (cw - pad_x * 2.0).max(24.0))
+            };
+            let font_sz = 12.8 * eff_fscale;
+            let lyr_align = self.lyric_text_align();
+            let vis_lines = if self.has_expanded_lyrics() && self.lyric_is_real {
+                self.config.lyrics_idle_lines.clamp(1, 3)
+            } else {
+                1
+            };
+
+            // Multi-line compact mode (2 or 3 rolling lines inside the collapsed pill — ZERO per-frame DirectWrite measuring!)
+            if vis_lines >= 2 {
+                let t = self.lyric_anim.clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                // Clip strictly inside the flat vertical region so scrolling lines NEVER poke into rounded corner arcs!
+                r.push_rect_clip(tx, cy + 10.0 * s, tw, (ch - 20.0 * s).max(1.0));
+
+                let active_lh = (12.8 * eff_fscale * 1.15).max(14.0 * s);
+                let sub_lh = (11.0 * eff_fscale * 1.15).max(12.5 * s);
+                let sentence_gap = 7.5 * s;
+
+                if vis_lines == 2 {
+                    let active_h = (active_lh * self.lyric_active_sublines.clamp(1, 4) as f32)
+                        .max(16.5 * s);
+                    let next_h =
+                        (sub_lh * self.lyric_next_sublines.clamp(1, 4) as f32).max(14.0 * s);
+                    let avail_h = (ch - 20.0 * s).max(24.0);
+                    let gap = if active_h + sentence_gap + next_h > avail_h {
+                        (avail_h - active_h - next_h).clamp(2.5 * s, sentence_gap)
+                    } else {
+                        sentence_gap
+                    };
+                    let total_h = active_h + gap + next_h;
+                    let top_y = cy + (ch - total_h) * 0.5;
+                    let shift = (18.0 * s) * (1.0 - ease);
+                    if t < 0.999 && !self.lyric_cache_prev.lines.is_empty() {
+                        let a = 0.96 * (1.0 - ease);
+                        if a > 0.02 {
+                            draw_wrapped_block(
+                                r,
+                                &self.lyric_cache_prev,
+                                tx,
+                                top_y - active_lh - gap + shift,
+                                tw,
+                                active_lh,
+                                family,
+                                700,
+                                Rgba::new(1.0, 1.0, 1.0, a),
+                                lyr_align,
+                                crisp,
+                            );
+                        }
+                    }
+                    if !self.lyric_cache_cur.lines.is_empty() {
+                        let a = 0.46 + (0.98 - 0.46) * ease;
+                        draw_wrapped_block(
+                            r,
+                            &self.lyric_cache_cur,
+                            tx,
+                            top_y + shift,
+                            tw,
+                            active_h,
+                            family,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, a),
+                            lyr_align,
+                            crisp,
+                        );
+                    }
+                    if !self.lyric_cache_next.lines.is_empty() {
+                        let a = 0.46 * ease;
+                        if a > 0.02 {
+                            draw_wrapped_block(
+                                r,
+                                &self.lyric_cache_next,
+                                tx,
+                                top_y + active_h + gap + shift,
+                                tw,
+                                next_h,
+                                family,
+                                500,
+                                Rgba::new(1.0, 1.0, 1.0, a),
+                                lyr_align,
+                                crisp,
+                            );
+                        }
+                    }
+                } else {
+                    let prev_h =
+                        (sub_lh * self.lyric_prev_sublines.clamp(1, 4) as f32).max(14.0 * s);
+                    let active_h = (active_lh * self.lyric_active_sublines.clamp(1, 4) as f32)
+                        .max(16.5 * s);
+                    let next_h =
+                        (sub_lh * self.lyric_next_sublines.clamp(1, 4) as f32).max(14.0 * s);
+                    let avail_h = (ch - 20.0 * s).max(36.0);
+                    let content_h = prev_h + active_h + next_h;
+                    let gap = if content_h + sentence_gap * 2.0 > avail_h {
+                        ((avail_h - content_h) * 0.5).clamp(2.5 * s, sentence_gap)
+                    } else {
+                        sentence_gap
+                    };
+                    let total_h = content_h + gap * 2.0;
+                    let top_y = cy + (ch - total_h) * 0.5;
+                    let prev_y = top_y;
+                    let active_y = prev_y + prev_h + gap;
+                    let next_y = active_y + active_h + gap;
+                    let shift = (18.0 * s) * (1.0 - ease);
+                    if t < 0.999 && !self.lyric_cache_prev2.lines.is_empty() {
+                        let a = 0.34 * (1.0 - ease).powi(3);
+                        if a > 0.02 {
+                            draw_wrapped_block(
+                                r,
+                                &self.lyric_cache_prev2,
+                                tx,
+                                prev_y - sub_lh - gap + shift,
+                                tw,
+                                sub_lh,
+                                family,
+                                500,
+                                Rgba::new(1.0, 1.0, 1.0, a),
+                                lyr_align,
+                                crisp,
+                            );
+                        }
+                    }
+                    if !self.lyric_cache_prev.lines.is_empty() {
+                        let a = 0.38 + (0.96 - 0.38) * (1.0 - ease);
+                        draw_wrapped_block(
+                            r,
+                            &self.lyric_cache_prev,
+                            tx,
+                            prev_y + shift,
+                            tw,
+                            prev_h,
+                            family,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, a),
+                            lyr_align,
+                            crisp,
+                        );
+                    }
+                    if !self.lyric_cache_cur.lines.is_empty() {
+                        let a = 0.44 + (0.98 - 0.44) * ease;
+                        draw_wrapped_block(
+                            r,
+                            &self.lyric_cache_cur,
+                            tx,
+                            active_y + shift,
+                            tw,
+                            active_h,
+                            family,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, a),
+                            lyr_align,
+                            crisp,
+                        );
+                    }
+                    if !self.lyric_cache_next.lines.is_empty() {
+                        let a = 0.44 * ease;
+                        if a > 0.02 {
+                            draw_wrapped_block(
+                                r,
+                                &self.lyric_cache_next,
+                                tx,
+                                next_y + shift,
+                                tw,
+                                next_h,
+                                family,
+                                500,
+                                Rgba::new(1.0, 1.0, 1.0, a),
+                                lyr_align,
+                                crisp,
+                            );
+                        }
+                    }
+                }
+                r.pop_rect_clip();
+                return;
+            }
+
+            // Fallback song title (intro / instrumental break in 1-line mode):
+            // NEVER 2-line wrap, NEVER truncate with "..."! Full width or smooth ping-pong scroll!
+            if !self.lyric_is_real {
+                let fb = if self.lyric_cur_text.is_empty() {
+                    self.lyric_fallback_text()
+                } else {
+                    self.lyric_cur_text.clone()
+                };
+                let fb_w = r.measure_text_width(&fb, family, font_sz, 600).ceil();
+                let ov = (fb_w - tw + 8.0).max(0.0);
+                self.lyric_overflow_px = ov;
+                r.push_rect_clip(tx, cy + 2.0, tw, (ch - 4.0).max(1.0));
+                if ov > 0.5 {
+                    let off = ping_pong_offset(self.title_marquee_secs, ov, 26.0 * s);
+                    r.draw_text(
+                        &fb,
+                        tx - off,
+                        cy,
+                        fb_w + 24.0,
+                        ch,
+                        family,
+                        font_sz,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.78),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                } else {
+                    let box_w = tw.max(fb_w + 16.0);
+                    let draw_x = match lyr_align {
+                        TextAlign::Left => tx,
+                        TextAlign::Right => tx + tw - box_w,
+                        TextAlign::Center => tx - (box_w - tw) * 0.5,
+                    };
+                    r.draw_text(
+                        &fb,
+                        draw_x,
+                        cy,
+                        box_w,
+                        ch,
+                        family,
+                        font_sz,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.78),
+                        lyr_align,
+                        crisp,
+                    );
+                }
+                r.pop_rect_clip();
+                return;
+            }
+
+            // Compact 1-line mode (uses cached DP-wrapped lines — ZERO per-frame DirectWrite measuring!)
+            self.lyric_overflow_px = 0.0;
+            self.lyric_scroll_px = 0.0;
+            let t = self.lyric_anim.clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(4);
+            let trans = self.config.lyrics_transition.as_str();
+            let base_alpha = if self.lyric_is_real { 0.96 } else { 0.72 };
+
+            r.push_rect_clip(tx, cy + 6.0 * s, tw, (ch - 12.0 * s).max(1.0));
+            match trans {
+                "none" => {
+                    if !self.lyric_cache_cur.lines.is_empty() {
+                        draw_wrapped_block(
+                            r,
+                            &self.lyric_cache_cur,
+                            tx,
+                            cy,
+                            tw,
+                            ch,
+                            family,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, base_alpha),
+                            lyr_align,
+                            crisp,
+                        );
+                    }
+                }
+                "slide" => {
+                    let slide_dist = 6.5 * s;
+                    if t < 0.999 && !self.lyric_cache_prev_anim.lines.is_empty() {
+                        let out_alpha = 0.92 * (1.0 - ease).powf(1.3);
+                        if out_alpha > 0.02 {
+                            draw_wrapped_block(
+                                r,
+                                &self.lyric_cache_prev_anim,
+                                tx,
+                                cy - slide_dist * ease,
+                                tw,
+                                ch,
+                                family,
+                                600,
+                                Rgba::new(1.0, 1.0, 1.0, out_alpha),
+                                lyr_align,
+                                crisp,
+                            );
+                        }
+                    }
+                    if !self.lyric_cache_cur.lines.is_empty() {
+                        draw_wrapped_block(
+                            r,
+                            &self.lyric_cache_cur,
+                            tx,
+                            cy + slide_dist * (1.0 - ease),
+                            tw,
+                            ch,
+                            family,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, base_alpha * ease),
+                            lyr_align,
+                            crisp,
+                        );
+                    }
+                }
+                "wipe" => {
+                    if t < 0.999 && !self.lyric_cache_prev_anim.lines.is_empty() {
+                        let out_alpha = 0.70 * (1.0 - ease).powf(1.5);
+                        if out_alpha > 0.02 {
+                            draw_wrapped_block(
+                                r,
+                                &self.lyric_cache_prev_anim,
+                                tx,
+                                cy,
+                                tw,
+                                ch,
+                                family,
+                                600,
+                                Rgba::new(1.0, 1.0, 1.0, out_alpha),
+                                lyr_align,
+                                crisp,
+                            );
+                        }
+                    }
+                    if !self.lyric_cache_cur.lines.is_empty() {
+                        let reveal_w = (tw * ease).max(1.0);
+                        r.push_rect_clip(tx, cy + 2.0, reveal_w, (ch - 4.0).max(1.0));
+                        draw_wrapped_block(
+                            r,
+                            &self.lyric_cache_cur,
+                            tx,
+                            cy,
+                            tw,
+                            ch,
+                            family,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, base_alpha * (0.25 + 0.75 * ease)),
+                            lyr_align,
+                            crisp,
+                        );
+                        r.pop_rect_clip();
+                    }
+                }
+                _ => {
+                    // Default "fade": silky zero-jitter pure crossfade!
+                    if t < 0.999 && !self.lyric_cache_prev_anim.lines.is_empty() {
+                        let out_alpha = 0.92 * (1.0 - ease).powf(1.4);
+                        if out_alpha > 0.02 {
+                            draw_wrapped_block(
+                                r,
+                                &self.lyric_cache_prev_anim,
+                                tx,
+                                cy,
+                                tw,
+                                ch,
+                                family,
+                                600,
+                                Rgba::new(1.0, 1.0, 1.0, out_alpha),
+                                lyr_align,
+                                crisp,
+                            );
+                        }
+                    }
+                    if !self.lyric_cache_cur.lines.is_empty() {
+                        draw_wrapped_block(
+                            r,
+                            &self.lyric_cache_cur,
+                            tx,
+                            cy,
+                            tw,
+                            ch,
+                            family,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, base_alpha * ease),
+                            lyr_align,
+                            crisp,
+                        );
+                    }
+                }
+            }
+            r.pop_rect_clip();
+            return;
+        }
 
         let draw_media_group = |r: &mut NativeRenderer,
                                 start_x: f32,
@@ -1929,6 +3133,13 @@ impl UiState {
         let art_y = cy + pad_y;
         let art_r = 14.0 * s;
 
+        let art_rect = RectF {
+            x: art_x,
+            y: art_y,
+            w: art_sz,
+            h: art_sz,
+        };
+        let art_hov = self.media.has_session && art_rect.contains(self.mouse_x, self.mouse_y);
         if let Some(ref art) = self.art {
             r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, art_r);
             r.draw_rounded_rect(
@@ -1937,12 +3148,22 @@ impl UiState {
                 art_sz,
                 art_sz,
                 art_r,
-                1.0,
-                Rgba::new(1.0, 1.0, 1.0, 0.28),
+                if art_hov { 1.5 } else { 1.0 },
+                if art_hov {
+                    accent.with_alpha(0.75)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.28)
+                },
             );
         } else {
-            r.draw_glass_pill_btn(art_x, art_y, art_sz, art_sz, art_r, false, false, accent);
+            r.draw_glass_pill_btn(art_x, art_y, art_sz, art_sz, art_r, art_hov, false, accent);
             draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 13.0 * s, accent);
+        }
+        if self.media.has_session {
+            self.widgets.push(HitItem {
+                rect: art_rect,
+                action: WidgetAction::ActivateMediaSource,
+            });
         }
 
         // Metadata column
@@ -1965,7 +3186,23 @@ impl UiState {
             .ceil();
         let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
         let badge_h = 19.0;
-        r.draw_glass_pill_btn(meta_x, art_y, badge_w, badge_h, badge_h * 0.5, false, false, accent);
+        let badge_rect = RectF {
+            x: meta_x,
+            y: art_y,
+            w: badge_w,
+            h: badge_h,
+        };
+        let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_pill_btn(
+            meta_x,
+            art_y,
+            badge_w,
+            badge_h,
+            badge_h * 0.5,
+            badge_hov,
+            false,
+            accent,
+        );
         r.draw_text(
             &source_txt,
             meta_x,
@@ -1979,6 +3216,12 @@ impl UiState {
             TextAlign::Center,
             crisp,
         );
+        if self.media.has_session {
+            self.widgets.push(HitItem {
+                rect: badge_rect,
+                action: WidgetAction::ActivateMediaSource,
+            });
+        }
 
         if self.media.session_count > 1 {
             let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
@@ -2104,38 +3347,255 @@ impl UiState {
             tr.ready_sub
         };
 
-        r.draw_text(
-            title,
-            meta_x,
-            art_y + 22.0,
-            (meta_w - 64.0).max(80.0),
-            21.0,
-            family,
-            14.2 * fscale,
-            700,
-            Rgba::new(1.0, 1.0, 1.0, 0.98),
-            TextAlign::Left,
-            crisp,
-        );
-        r.draw_text(
-            artist,
-            meta_x,
-            art_y + 43.0,
-            meta_w,
-            17.0,
-            family,
-            11.8 * fscale,
-            base_w,
-            Rgba::new(1.0, 1.0, 1.0, 0.74),
-            TextAlign::Left,
-            crisp,
-        );
+        // Ping-pong horizontal marquee for long song titles & artists so NOTHING EVER gets truncated with "..."!
+        let title_avail_w = (meta_w - 64.0).max(80.0);
+        let title_sz = 14.2 * fscale;
+        let title_w = r.measure_text_width(title, family, title_sz, 700).ceil();
+        let title_overflow = (title_w - title_avail_w + 8.0).max(0.0);
+        r.push_rect_clip(meta_x, art_y + 21.0, title_avail_w, 23.0);
+        if title_overflow > 0.5 {
+            let off = ping_pong_offset(self.title_marquee_secs, title_overflow, 26.0 * s);
+            r.draw_text(
+                title,
+                meta_x - off,
+                art_y + 22.0,
+                title_w + 24.0,
+                21.0,
+                family,
+                title_sz,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.98),
+                TextAlign::Left,
+                crisp,
+            );
+        } else {
+            r.draw_text(
+                title,
+                meta_x,
+                art_y + 22.0,
+                title_avail_w.max(title_w + 20.0),
+                21.0,
+                family,
+                title_sz,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.98),
+                TextAlign::Left,
+                crisp,
+            );
+        }
+        r.pop_rect_clip();
 
-        // Tight, balanced vertical rhythm: seekbar sits cleanly right under art/artist (zero void!)
-        let media_base_h = (164.0 * self.config.scale.clamp(0.85, 1.25)).min(ch);
-        let seek_y = cy + 86.0 * s;
+        let artist_sz = 11.8 * fscale;
+        let artist_w = r.measure_text_width(artist, family, artist_sz, base_w).ceil();
+        let artist_overflow = (artist_w - meta_w + 8.0).max(0.0);
+        r.push_rect_clip(meta_x, art_y + 42.0, meta_w, 19.0);
+        if artist_overflow > 0.5 {
+            let off = ping_pong_offset(self.title_marquee_secs, artist_overflow, 24.0 * s);
+            r.draw_text(
+                artist,
+                meta_x - off,
+                art_y + 43.0,
+                artist_w + 24.0,
+                17.0,
+                family,
+                artist_sz,
+                base_w,
+                Rgba::new(1.0, 1.0, 1.0, 0.74),
+                TextAlign::Left,
+                crisp,
+            );
+        } else {
+            r.draw_text(
+                artist,
+                meta_x,
+                art_y + 43.0,
+                meta_w.max(artist_w + 20.0),
+                17.0,
+                family,
+                artist_sz,
+                base_w,
+                Rgba::new(1.0, 1.0, 1.0, 0.74),
+                TextAlign::Left,
+                crisp,
+            );
+        }
+        r.pop_rect_clip();
+        self.title_has_overflow = title_overflow > 0.5 || artist_overflow > 0.5;
+
+        // Tight, balanced vertical rhythm + optional centered 3-line Liquid Glass Live Lyrics stage!
+        let show_lyr = self.has_expanded_lyrics();
+        let lyrics_extra_h = if show_lyr { 92.0 * s } else { 0.0 };
+        if show_lyr {
+            let stage_x = cx + pad_x;
+            let stage_y = cy + 82.0 * s;
+            let stage_w = (cw - pad_x * 2.0).max(80.0);
+            let stage_h = 84.0 * s;
+            let panel_tint = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
+            r.draw_liquid_glass_panel(
+                stage_x,
+                stage_y,
+                stage_w,
+                stage_h,
+                15.0 * s,
+                panel_tint,
+                self.config.specular_intensity,
+            );
+
+            // Resolve (prev2, prev, current, next) non-empty lines around active playback position (ZERO heap allocs!)
+            let (prev2_txt, prev_txt, cur_txt, next_txt) = self.resolve_lyric_window();
+
+            let tx = stage_x + 12.0 * s;
+            let tw = (stage_w - 24.0 * s).max(40.0);
+            let cur_sz = 13.0 * fscale;
+            let sub_sz = 11.0 * fscale;
+            let prev_wraps = !prev_txt.is_empty()
+                && r.measure_text_width(prev_txt, family, sub_sz, 500) > tw + 1.0;
+            let cur_wraps =
+                !cur_txt.is_empty() && r.measure_text_width(cur_txt, family, cur_sz, 700) > tw + 1.0;
+            let next_wraps = !next_txt.is_empty()
+                && r.measure_text_width(next_txt, family, sub_sz, 500) > tw + 1.0;
+
+            let row_h = 16.5 * s;
+            let prev_h = if prev_wraps { 25.5 * s } else { row_h };
+            let active_h = if cur_wraps { 29.0 * s } else { 19.0 * s };
+            let next_h = if next_wraps { 25.5 * s } else { row_h };
+            let exp_gap = if prev_wraps || cur_wraps || next_wraps {
+                3.5 * s
+            } else {
+                5.5 * s
+            };
+            let total_h = prev_h + active_h + next_h + exp_gap * 2.0;
+            let top_y = stage_y + (stage_h - total_h) * 0.5;
+            let prev_y = top_y;
+            let active_y = prev_y + prev_h + exp_gap;
+            let next_y = active_y + active_h + exp_gap;
+            let t = self.lyric_anim.clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let shift = row_h * (1.0 - ease);
+
+            let lyr_align = self.lyric_text_align();
+            r.push_rect_clip(tx, stage_y + 2.0 * s, tw, (stage_h - 4.0 * s).max(1.0));
+            if !self.lyric_is_real {
+                // Intro / instrumental break: show ONLY the song title cleanly (no dim lines above/below!)
+                let intro_title = if !self.lyric_cur_text.is_empty() {
+                    self.lyric_cur_text.as_str()
+                } else {
+                    self.media.title.trim()
+                };
+                draw_lyric_wrapped(
+                    r,
+                    intro_title,
+                    tx,
+                    stage_y + 6.0 * s,
+                    tw,
+                    tw,
+                    tw,
+                    (stage_h - 12.0 * s).max(20.0),
+                    family,
+                    cur_sz,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.92),
+                    lyr_align,
+                    crisp,
+                );
+            } else {
+                if t < 0.999 && !prev2_txt.is_empty() {
+                    let a = 0.36 * (1.0 - ease);
+                    if a > 0.02 {
+                        draw_lyric_wrapped(
+                            r,
+                            prev2_txt,
+                            tx,
+                            prev_y - row_h + shift,
+                            tw,
+                            tw,
+                            tw,
+                            row_h,
+                            family,
+                            sub_sz,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, a),
+                            lyr_align,
+                            crisp,
+                        );
+                    }
+                }
+                if !prev_txt.is_empty() {
+                    let a = 0.38 + (0.96 - 0.38) * (1.0 - ease);
+                    draw_lyric_wrapped(
+                        r,
+                        prev_txt,
+                        tx,
+                        prev_y + shift,
+                        tw,
+                        tw,
+                        tw,
+                        prev_h,
+                        family,
+                        sub_sz,
+                        500,
+                        Rgba::new(1.0, 1.0, 1.0, a),
+                        lyr_align,
+                        crisp,
+                    );
+                }
+                if !cur_txt.is_empty() {
+                    let a = 0.44 + (0.98 - 0.44) * ease;
+                    draw_lyric_wrapped(
+                        r,
+                        cur_txt,
+                        tx,
+                        active_y + shift,
+                        tw,
+                        tw,
+                        tw,
+                        active_h,
+                        family,
+                        cur_sz,
+                        700,
+                        Rgba::new(1.0, 1.0, 1.0, a),
+                        lyr_align,
+                        crisp,
+                    );
+                }
+                if !next_txt.is_empty() {
+                    let a = 0.44 * ease;
+                    if a > 0.02 {
+                        draw_lyric_wrapped(
+                            r,
+                            next_txt,
+                            tx,
+                            next_y + shift,
+                            tw,
+                            tw,
+                            tw,
+                            next_h,
+                            family,
+                            sub_sz,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, a),
+                            lyr_align,
+                            crisp,
+                        );
+                    }
+                }
+            }
+            r.pop_rect_clip();
+        }
+
+        let media_base_h =
+            ((164.0 + if show_lyr { 92.0 } else { 0.0 }) * self.config.scale.clamp(0.85, 1.25))
+                .min(ch);
+        let seek_y = cy + 86.0 * s + lyrics_extra_h;
+        let eff_dur = if self.media.duration_secs > 0.0 {
+            self.media.duration_secs
+        } else if self.has_expanded_lyrics() {
+            self.lyrics.duration_secs.unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let pos_txt = format_duration(self.display_pos_secs);
-        let dur_txt = format_duration(self.media.duration_secs);
+        let dur_txt = format_duration(eff_dur);
         r.draw_text(
             &pos_txt,
             cx + pad_x,
@@ -2155,13 +3615,13 @@ impl UiState {
             w: (cw - pad_x * 2.0 - 84.0).max(40.0),
             h: 20.0,
         };
-        let pct = if self.media.duration_secs > 0.0 {
-            (self.display_pos_secs / self.media.duration_secs).clamp(0.0, 1.0) as f32
+        let pct = if eff_dur > 0.0 {
+            (self.display_pos_secs / eff_dur).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
         draw_slider(r, track_rect, pct, accent);
-        if self.media.has_session && self.media.duration_secs > 0.0 {
+        if self.media.has_session && eff_dur > 0.0 {
             self.widgets.push(HitItem {
                 rect: track_rect,
                 action: WidgetAction::DragSlider {
@@ -2186,7 +3646,7 @@ impl UiState {
         );
 
         // Bottom controls row: Prev, Play/Pause, Next, EQ, and inline volume (all Liquid Glass!)
-        let ctrl_y = cy + 131.0 * s;
+        let ctrl_y = cy + 131.0 * s + lyrics_extra_h;
         let prev_rect = RectF {
             x: cx + pad_x,
             y: ctrl_y - 16.0,
@@ -2662,15 +4122,19 @@ impl UiState {
                 let strip_h = 36.0;
                 r.fill_rounded_rect(inner_x, y, row_w, strip_h, 12.0, accent.with_alpha(0.14));
                 r.draw_rounded_rect(inner_x, y, row_w, strip_h, 12.0, 1.0, accent.with_alpha(0.32));
-                let fps_now = if self.live_fps > 0 {
-                    self.live_fps
+                let fps_label = if self.live_fps > 0 {
+                    format!("{} FPS", self.live_fps)
                 } else {
-                    self.hardware.effective_fps_target
+                    match lang {
+                        Lang::Vi => "Nghỉ (0% GPU)".to_string(),
+                        Lang::Zh => "休眠 (0% GPU)".to_string(),
+                        Lang::En => "Idle (0% GPU)".to_string(),
+                    }
                 };
                 let hw_txt = format!(
-                    "{}Hz · {} FPS  |  RAM: {:.1} MB  |  {}C · {:.0}GB",
+                    "{}Hz · {}  |  RAM: {:.1} MB  |  {}C · {:.0}GB",
                     self.hardware.detected_refresh_hz,
-                    fps_now,
+                    fps_label,
                     self.hardware.app_ram_mb,
                     self.hardware.cpu_cores,
                     self.hardware.total_ram_gb,
@@ -2750,31 +4214,6 @@ impl UiState {
                     fps_auto,
                     WidgetAction::SetTargetFpsAuto,
                     FieldId::TargetFps,
-                    "Hz",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                // Hit-Test Polling Rate (Hz)
-                let eff_hit = self.hardware.effective_hit_test_hz;
-                let hit_sub = i18n::hit_test_sub(lang, self.config.hit_test_hz, eff_hit);
-                let hit_auto = self.config.hit_test_hz == 0;
-                y = self.draw_auto_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.hit_test_title,
-                    &hit_sub,
-                    tr.auto,
-                    hit_auto,
-                    WidgetAction::SetHitTestAuto,
-                    FieldId::HitTestHz,
                     "Hz",
                     accent,
                     family,
@@ -3173,28 +4612,6 @@ impl UiState {
             }
 
             StudioTab::Island => {
-                // Language selector (English / Tiếng Việt / 中文)
-                y = self.draw_pills_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.language_title,
-                    tr.language_sub,
-                    &[
-                        ("English", lang == Lang::En, WidgetAction::SetLanguage("en")),
-                        ("Tiếng Việt", lang == Lang::Vi, WidgetAction::SetLanguage("vi")),
-                        ("中文", lang == Lang::Zh, WidgetAction::SetLanguage("zh")),
-                    ],
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
                 let pos = self.config.dock_position.clone();
                 y = self.draw_pills_row(
                     r,
@@ -3253,29 +4670,31 @@ impl UiState {
                     crisp,
                 );
 
-                let hd = self.config.hover_open_delay_ms as f32;
-                let hd_sub = i18n::hover_delay_sub(lang, self.config.hover_open_delay_ms);
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.hover_delay_title,
-                    &hd_sub,
-                    SliderId::HoverDelay,
-                    hd,
-                    0.0,
-                    800.0,
-                    FieldId::HoverDelay,
-                    "ms",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
+                if hover_open {
+                    let hd = self.config.hover_open_delay_ms as f32;
+                    let hd_sub = i18n::hover_delay_sub(lang, self.config.hover_open_delay_ms);
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.hover_delay_title,
+                        &hd_sub,
+                        SliderId::HoverDelay,
+                        hd,
+                        0.0,
+                        800.0,
+                        FieldId::HoverDelay,
+                        "ms",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
 
                 let inst = self.config.instant_collapse;
                 y = self.draw_toggle_row(
@@ -3348,6 +4767,193 @@ impl UiState {
                     base_w,
                     crisp,
                 );
+
+                // Live Synced Lyrics + optional Icon row
+                let lyrics_on = self.config.show_lyrics;
+                let lyrics_icon = self.config.lyrics_show_icon;
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.lyrics_title,
+                    tr.lyrics_sub,
+                    &[
+                        (tr.lyrics_icon, lyrics_icon, WidgetAction::ToggleLyricsIcon),
+                        (
+                            if lyrics_on { tr.clock_shown } else { tr.clock_hidden },
+                            lyrics_on,
+                            WidgetAction::ToggleLyrics,
+                        ),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                if lyrics_on {
+                    let idle_lines = self.config.lyrics_idle_lines.clamp(1, 3);
+                    let dyn_w = self.config.lyrics_dynamic_width;
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_style_title,
+                        tr.lyrics_style_sub,
+                        &[
+                            ("1", idle_lines == 1, WidgetAction::SetLyricsIdleLines(1)),
+                            ("2", idle_lines == 2, WidgetAction::SetLyricsIdleLines(2)),
+                            ("3", idle_lines == 3, WidgetAction::SetLyricsIdleLines(3)),
+                            (
+                                if dyn_w {
+                                    tr.lyrics_width_dyn
+                                } else {
+                                    tr.lyrics_width_fixed
+                                },
+                                dyn_w,
+                                WidgetAction::ToggleLyricsDynamicWidth,
+                            ),
+                        ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    // 1-line transition style selector (ONLY shown & applied for 1-line mode; 2-3 lines use default!)
+                    if idle_lines == 1 {
+                        let lt = self.config.lyrics_transition.clone();
+                        y = self.draw_pills_row(
+                            r,
+                            inner_x,
+                            y,
+                            row_w,
+                            view_y,
+                            view_h,
+                            tr.lyrics_trans_title,
+                            tr.lyrics_trans_sub,
+                            &[
+                                (
+                                    tr.trans_fade,
+                                    lt == "fade",
+                                    WidgetAction::SetLyricsTransition("fade"),
+                                ),
+                                (
+                                    tr.trans_slide,
+                                    lt == "slide",
+                                    WidgetAction::SetLyricsTransition("slide"),
+                                ),
+                                (
+                                    tr.trans_wipe,
+                                    lt == "wipe",
+                                    WidgetAction::SetLyricsTransition("wipe"),
+                                ),
+                                (
+                                    tr.trans_none,
+                                    lt == "none",
+                                    WidgetAction::SetLyricsTransition("none"),
+                                ),
+                            ],
+                            accent,
+                            family,
+                            fscale,
+                            base_w,
+                            crisp,
+                        );
+                    }
+
+                    // Lyric text alignment selector (Left | Center | Right)
+                    let la = self.config.lyrics_align.clone();
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_align_title,
+                        tr.lyrics_align_sub,
+                        &[
+                            (
+                                tr.lyrics_align_left,
+                                la == "left",
+                                WidgetAction::SetLyricsAlign("left"),
+                            ),
+                            (
+                                tr.lyrics_align_center,
+                                la != "left" && la != "right",
+                                WidgetAction::SetLyricsAlign("center"),
+                            ),
+                            (
+                                tr.lyrics_align_right,
+                                la == "right",
+                                WidgetAction::SetLyricsAlign("right"),
+                            ),
+                        ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    // Lyric transition speed slider + exact numeric input
+                    let lspd = self.config.lyrics_transition_speed.clamp(0.3, 2.5);
+                    let lspd_sub = i18n::lyrics_speed_sub(lang, lspd);
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_speed_title,
+                        &lspd_sub,
+                        SliderId::LyricsTransSpeed,
+                        lspd,
+                        0.3,
+                        2.5,
+                        FieldId::LyricsTransSpeed,
+                        "x",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                    // Lyric sync offset fine-tuner (-2.0s .. +2.0s)
+                    let loff = self.config.lyrics_offset_secs.clamp(-2.0, 2.0);
+                    let loff_sub = i18n::lyrics_offset_sub(lang, loff);
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_offset_title,
+                        &loff_sub,
+                        SliderId::LyricsOffset,
+                        loff,
+                        -2.0,
+                        2.0,
+                        FieldId::LyricsOffset,
+                        "s",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
 
                 // Clock + 24h row
                 let show_clk = self.config.show_clock;
@@ -4488,4 +6094,565 @@ fn format_duration(secs: f64) -> String {
     let m = total / 60;
     let s = total % 60;
     format!("{m}:{s:02}")
+}
+
+/// Smooth Apple Music-style ping-pong horizontal scroll offset (pause -> glide left -> pause -> glide back).
+fn ping_pong_offset(elapsed: f32, overflow: f32, speed: f32) -> f32 {
+    if overflow <= 0.5 || speed <= 1.0 {
+        return 0.0;
+    }
+    let pause_start = 1.3;
+    let pause_end = 1.1;
+    let travel = (overflow / speed).max(0.4);
+    let period = pause_start + travel + pause_end + travel;
+    let t = elapsed.rem_euclid(period);
+    if t < pause_start {
+        0.0
+    } else if t < pause_start + travel {
+        let p = ((t - pause_start) / travel).clamp(0.0, 1.0);
+        // Smoothstep S-curve for gentle acceleration/deceleration at ends
+        let s = p * p * (3.0 - 2.0 * p);
+        overflow * s
+    } else if t < pause_start + travel + pause_end {
+        overflow
+    } else {
+        let p = ((t - pause_start - travel - pause_end) / travel).clamp(0.0, 1.0);
+        let s = p * p * (3.0 - 2.0 * p);
+        overflow * (1.0 - s)
+    }
+}
+
+/// Zero-allocation Spotify-style balanced 2-line split at natural word/comma/parenthesis boundaries
+/// (visual wrapping ONLY — keeps the exact same LRC timestamp so sync never drifts!).
+fn split_balanced_two_lines(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let total_chars = trimmed.chars().count();
+    if total_chars < 14 {
+        return None;
+    }
+    let mid = total_chars as f32 * 0.5;
+    let mut best_byte: Option<usize> = None;
+    let mut best_score = f32::INFINITY;
+
+    let mut char_idx = 0usize;
+    let mut prev_char = '\0';
+    let mut iter = trimmed.char_indices().peekable();
+    while let Some((byte_idx, ch)) = iter.next() {
+        if ch == ' ' && char_idx >= 3 && total_chars.saturating_sub(char_idx) >= 3 {
+            let next_char = iter.peek().map(|&(_, c)| c).unwrap_or('\0');
+            let dist = (char_idx as f32 - mid).abs();
+            // Prefer splitting naturally after ','/';'/'!'/'?' or right before '(' (e.g. ad-lib parentheticals!)
+            let bonus = if prev_char == ','
+                || prev_char == ';'
+                || prev_char == '!'
+                || prev_char == '?'
+                || next_char == '('
+            {
+                4.5
+            } else {
+                0.0
+            };
+            let score = dist - bonus;
+            if score < best_score {
+                best_score = score;
+                best_byte = Some(byte_idx);
+            }
+        }
+        prev_char = ch;
+        char_idx += 1;
+    }
+
+    let split_at = best_byte?;
+    let a = trimmed[..split_at].trim();
+    let b = trimmed[split_at..].trim();
+    if a.is_empty() || b.is_empty() {
+        None
+    } else {
+        Some((a, b))
+    }
+}
+
+/// Zero-allocation Spotify-style balanced 3-line split at natural word/comma/parenthesis boundaries
+/// for extra-long sentences (e.g. > 2 lines at column width) so pill width stays sleek without wide side gaps!
+fn split_balanced_three_lines(text: &str) -> Option<(&str, &str, &str)> {
+    let trimmed = text.trim();
+    let total_chars = trimmed.chars().count();
+    if total_chars < 24 {
+        return None;
+    }
+    let target1 = total_chars as f32 / 3.0;
+    let mut best_byte1: Option<usize> = None;
+    let mut best_score1 = f32::INFINITY;
+
+    let mut char_idx = 0usize;
+    let mut prev_char = '\0';
+    let mut iter = trimmed.char_indices().peekable();
+    while let Some((byte_idx, ch)) = iter.next() {
+        if ch == ' ' && char_idx >= 4 && total_chars.saturating_sub(char_idx) >= 12 {
+            let next_char = iter.peek().map(|&(_, c)| c).unwrap_or('\0');
+            let dist = (char_idx as f32 - target1).abs();
+            let bonus = if prev_char == ','
+                || prev_char == ';'
+                || prev_char == '!'
+                || prev_char == '?'
+                || next_char == '('
+            {
+                4.5
+            } else {
+                0.0
+            };
+            let score = dist - bonus;
+            if score < best_score1 {
+                best_score1 = score;
+                best_byte1 = Some(byte_idx);
+            }
+        }
+        prev_char = ch;
+        char_idx += 1;
+    }
+
+    let s1 = best_byte1?;
+    let first = trimmed[..s1].trim();
+    let rest = trimmed[s1..].trim();
+    let (second, third) = split_balanced_two_lines(rest)?;
+    if first.is_empty() || second.is_empty() || third.is_empty() {
+        None
+    } else {
+        Some((first, second, third))
+    }
+}
+
+/// Wraps a lyric sentence into 1, 2, or 3 balanced sub-lines against `wrap_w` (ZERO heap allocs!).
+fn wrap_lyric_lines<'a>(
+    r: &mut NativeRenderer,
+    text: &'a str,
+    wrap_w: f32,
+    family: &str,
+    size: f32,
+    weight: u16,
+) -> ([&'a str; 3], usize) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (["", "", ""], 0);
+    }
+    let full_w = r.measure_text_width(trimmed, family, size, weight);
+    if full_w <= wrap_w + 1.0 {
+        return ([trimmed, "", ""], 1);
+    }
+    if let Some((a, b)) = split_balanced_two_lines(trimmed) {
+        let wa = r.measure_text_width(a, family, size, weight);
+        let wb = r.measure_text_width(b, family, size, weight);
+        if wa.max(wb) <= wrap_w + 8.0 {
+            return ([a, b, ""], 2);
+        }
+        if let Some((x, y, z)) = split_balanced_three_lines(trimmed) {
+            return ([x, y, z], 3);
+        }
+        return ([a, b, ""], 2);
+    }
+    ([trimmed, "", ""], 1)
+}
+
+/// Greedy word-wrapping (1..=3 sub-lines) that fills each line naturally up to `wrap_w`
+/// — matches Spotify's left/right lyric layout with ZERO wasted empty space on the trailing edge!
+fn wrap_lyric_greedy<'a>(
+    r: &mut NativeRenderer,
+    text: &'a str,
+    wrap_w: f32,
+    family: &str,
+    size: f32,
+    weight: u16,
+) -> ([&'a str; 3], usize) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (["", "", ""], 0);
+    }
+    if r.measure_text_width(trimmed, family, size, weight) <= wrap_w + 1.0 {
+        return ([trimmed, "", ""], 1);
+    }
+
+    let mut out = ["", "", ""];
+    let mut rem = trimmed;
+    let mut count = 0usize;
+
+    while !rem.is_empty() && count < 3 {
+        if count == 2 || r.measure_text_width(rem, family, size, weight) <= wrap_w + 1.0 {
+            out[count] = rem;
+            count += 1;
+            break;
+        }
+        // Greedily pick the longest prefix ending at a space that fits within `wrap_w`
+        let mut best_end: Option<usize> = None;
+        for (byte_idx, ch) in rem.char_indices() {
+            if ch == ' ' && byte_idx > 0 {
+                let candidate = rem[..byte_idx].trim_end();
+                if !candidate.is_empty() {
+                    if r.measure_text_width(candidate, family, size, weight) <= wrap_w + 1.0 {
+                        best_end = Some(byte_idx);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        let split_at = best_end.or_else(|| rem.find(' '));
+        if let Some(idx) = split_at {
+            let line = rem[..idx].trim();
+            let tail = rem[idx..].trim();
+            if line.is_empty() || tail.is_empty() {
+                out[count] = rem;
+                count += 1;
+                break;
+            }
+            out[count] = line;
+            count += 1;
+            rem = tail;
+        } else {
+            out[count] = rem;
+            count += 1;
+            break;
+        }
+    }
+    (out, count)
+}
+
+/// Alignment-aware lyric wrapper:
+/// - `Center`: symmetrical balanced 1 / 2 / 3-line splits
+/// - `Left` / `Right`: Spotify-style greedy word-wrap filling each line cleanly without empty side gaps!
+fn wrap_lyric_for_align<'a>(
+    r: &mut NativeRenderer,
+    text: &'a str,
+    wrap_w: f32,
+    family: &str,
+    size: f32,
+    weight: u16,
+    align: TextAlign,
+) -> ([&'a str; 3], usize) {
+    match align {
+        TextAlign::Center => wrap_lyric_lines(r, text, wrap_w, family, size, weight),
+        TextAlign::Left | TextAlign::Right => {
+            wrap_lyric_greedy(r, text, wrap_w, family, size, weight)
+        }
+    }
+}
+
+/// Chromium Blink `ScoreLineBreaker` + `ParagraphLineBreaker` DP optimal lyric line wrapper:
+/// - Minimizes squared raggedness `(target_w - line_w)^2` across 1..=3 lines so every line is
+///   compact & visually balanced (zero lopsided half-empty trailing space!)
+/// - Applies Chromium's `kOrphansPenalty` (`12_000`) to prevent stranding a lonely 1-word orphan
+/// - Prefers natural musical breaks after `,` / `;` / `!` / `?` or before `(`
+/// - Runs ONCE per sentence change and caches pre-measured widths -> ZERO per-frame DirectWrite allocs!
+fn score_wrap_lyric_dp(
+    r: &mut NativeRenderer,
+    text: &str,
+    max_col_w: f32,
+    max_fit_w: f32,
+    family: &str,
+    size: f32,
+    weight: u16,
+) -> WrappedBlock {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return WrappedBlock::default();
+    }
+    let full_w = r.measure_text_width(trimmed, family, size, weight).ceil();
+    if full_w <= max_col_w + 1.0 {
+        let fit_sz = if full_w > max_fit_w - 2.0 {
+            (size * ((max_fit_w - 2.0) / full_w)).clamp(9.0, size)
+        } else {
+            size
+        };
+        let eff_w = if (fit_sz - size).abs() > 0.05 {
+            r.measure_text_width(trimmed, family, fit_sz, weight).ceil()
+        } else {
+            full_w
+        };
+        return WrappedBlock {
+            lines: vec![trimmed.to_string()],
+            widths: vec![eff_w],
+            fit_sz,
+        };
+    }
+
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let m = words.len();
+    if m <= 1 {
+        let fit_sz = if full_w > max_fit_w - 2.0 {
+            (size * ((max_fit_w - 2.0) / full_w)).clamp(9.0, size)
+        } else {
+            size
+        };
+        let eff_w = r.measure_text_width(trimmed, family, fit_sz, weight).ceil();
+        return WrappedBlock {
+            lines: vec![trimmed.to_string()],
+            widths: vec![eff_w],
+            fit_sz,
+        };
+    }
+
+    // Measure individual word widths once + space advance
+    let sp = (r.measure_text_width("a a", family, size, weight)
+        - r.measure_text_width("aa", family, size, weight))
+    .max(size * 0.24);
+    let mut ww: Vec<f32> = Vec::with_capacity(m);
+    for &w in &words {
+        ww.push(r.measure_text_width(w, family, size, weight));
+    }
+
+    // Prefix sum of word widths for O(1) span width queries
+    let mut pref: Vec<f32> = Vec::with_capacity(m + 1);
+    pref.push(0.0);
+    for &w in &ww {
+        pref.push(pref.last().copied().unwrap_or(0.0) + w);
+    }
+    let span_w = |i: usize, j: usize| -> f32 {
+        if j <= i {
+            0.0
+        } else {
+            (pref[j] - pref[i]) + sp * ((j - i - 1) as f32)
+        }
+    };
+
+    let total_w = span_w(0, m);
+
+    // Chromium ScoreLineBreaker + ParagraphLineBreaker DP solver for `n_lines`:
+    // Try `n_lines = 2` FIRST, then `3`, then `4` — picking the SMALLEST `n_lines` whose actual
+    // DirectWrite-measured sub-lines fit `<= max_col_w + 3.0`! That guarantees medium 45-85 char
+    // sentences ALWAYS render on 2 balanced lines instead of splitting into 3 short lines!
+    let run_dp = |n_lines: usize| -> Vec<(usize, usize)> {
+        let target_w = (total_w / n_lines as f32).clamp(max_col_w * 0.45, max_col_w);
+        let mut dp = vec![vec![f32::INFINITY; m + 1]; n_lines + 1];
+        let mut prev = vec![vec![0usize; m + 1]; n_lines + 1];
+        dp[0][0] = 0.0;
+
+        for k in 1..=n_lines {
+            for j in k..=m {
+                if k == n_lines && j != m {
+                    continue;
+                }
+                for i in (k - 1)..j {
+                    let base = dp[k - 1][i];
+                    if !base.is_finite() {
+                        continue;
+                    }
+                    let lw = span_w(i, j);
+                    let mut penalty = 0.0f32;
+                    if lw > max_col_w + 3.0 && (j - i) > 1 {
+                        let over = lw - max_col_w;
+                        penalty += 50_000.0 + over * over * 50.0;
+                    }
+                    // Squared raggedness: equalizes line widths tightly!
+                    let diff = target_w - lw;
+                    penalty += diff * diff;
+                    // Chromium kOrphansPenalty: avoid stranding a single short word on the final line
+                    if k == n_lines && j == m && (j - i) == 1 && m >= 4 && lw < target_w * 0.48 {
+                        penalty += 12_000.0;
+                    }
+                    // Natural phrasing bonus for breaks right after punctuation or before parentheticals
+                    if j < m {
+                        let last_ch = words[j - 1].chars().last().unwrap_or('\0');
+                        let next_ch = words[j].chars().next().unwrap_or('\0');
+                        if matches!(last_ch, ',' | ';' | '!' | '?') || next_ch == '(' {
+                            penalty -= 400.0;
+                        }
+                    }
+                    let total = base + penalty;
+                    if total < dp[k][j] {
+                        dp[k][j] = total;
+                        prev[k][j] = i;
+                    }
+                }
+            }
+        }
+
+        let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(n_lines);
+        let mut cur = m;
+        for k in (1..=n_lines).rev() {
+            let start = prev[k][cur];
+            bounds.push((start, cur));
+            cur = start;
+        }
+        bounds.reverse();
+        bounds
+    };
+
+    let max_k = 4.min(m).max(2);
+    let mut lines: Vec<String> = Vec::new();
+    let mut widths: Vec<f32> = Vec::new();
+    let mut widest = 0.0f32;
+
+    for k_try in 2..=max_k {
+        let bounds = run_dp(k_try);
+        let mut cand_lines: Vec<String> = Vec::with_capacity(bounds.len());
+        let mut cand_widths: Vec<f32> = Vec::with_capacity(bounds.len());
+        let mut cand_widest = 0.0f32;
+        for (s_i, e_i) in bounds {
+            if s_i < e_i {
+                let line = words[s_i..e_i].join(" ");
+                let lw = r.measure_text_width(&line, family, size, weight).ceil();
+                if lw > cand_widest {
+                    cand_widest = lw;
+                }
+                cand_lines.push(line);
+                cand_widths.push(lw);
+            }
+        }
+        lines = cand_lines;
+        widths = cand_widths;
+        widest = cand_widest;
+        if widest <= max_col_w + 3.0 {
+            break;
+        }
+    }
+
+    let fit_sz = if widest > max_fit_w - 2.0 && widest > 1.0 {
+        (size * ((max_fit_w - 2.0) / widest)).clamp(9.0, size)
+    } else {
+        size
+    };
+    if (fit_sz - size).abs() > 0.05 {
+        for (line, w_slot) in lines.iter().zip(widths.iter_mut()) {
+            *w_slot = r.measure_text_width(line, family, fit_sz, weight).ceil();
+        }
+    }
+
+    WrappedBlock {
+        lines,
+        widths,
+        fit_sz,
+    }
+}
+
+/// Draws a pre-wrapped `WrappedBlock` with ZERO DirectWrite measuring or allocations per frame!
+#[allow(clippy::too_many_arguments)]
+fn draw_wrapped_block(
+    r: &mut NativeRenderer,
+    block: &WrappedBlock,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    family: &str,
+    weight: u16,
+    color: Rgba,
+    align: TextAlign,
+    crisp: bool,
+) {
+    let count = block.lines.len();
+    if count == 0 || w <= 2.0 || color.a <= 0.01 {
+        return;
+    }
+    let sz = block.fit_sz;
+    let draw_line = |r: &mut NativeRenderer, line: &str, lw: f32, dy: f32, dh: f32| {
+        let box_w = w.max(lw + 16.0);
+        let draw_x = match align {
+            TextAlign::Left => x,
+            TextAlign::Right => x + w - box_w,
+            TextAlign::Center => x - (box_w - w) * 0.5,
+        };
+        r.draw_text(
+            line,
+            draw_x,
+            dy,
+            box_w,
+            dh,
+            family,
+            sz,
+            weight,
+            color,
+            align,
+            crisp,
+        );
+    };
+    if count == 1 {
+        draw_line(r, &block.lines[0], block.widths[0], y, h);
+    } else {
+        let line_h = (sz * 1.15).max(12.0);
+        let top = y + (h - line_h * count as f32) * 0.5;
+        for (i, (line, &lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
+            draw_line(r, line, lw, top + line_h * i as f32, line_h);
+        }
+    }
+}
+
+/// Draws a lyric line aligned Left / Center / Right that automatically wraps into 1, 2, or 3
+/// sub-lines whenever it exceeds `wrap_w`, and gently auto-fits if any sub-line exceeds
+/// `fit_w` — guaranteeing ZERO "..." truncation and sleek compact pill width!
+#[allow(clippy::too_many_arguments)]
+fn draw_lyric_wrapped(
+    r: &mut NativeRenderer,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    wrap_w: f32,
+    fit_w: f32,
+    h: f32,
+    family: &str,
+    size: f32,
+    weight: u16,
+    color: Rgba,
+    align: TextAlign,
+    crisp: bool,
+) {
+    if text.is_empty() || w <= 2.0 || color.a <= 0.01 {
+        return;
+    }
+    let draw_untrimmed = |r: &mut NativeRenderer, line: &str, dy: f32, dh: f32, sz: f32| {
+        let lw = r.measure_text_width(line, family, sz, weight).ceil();
+        let box_w = w.max(lw + 16.0);
+        let draw_x = match align {
+            TextAlign::Left => x,
+            TextAlign::Right => x + w - box_w,
+            TextAlign::Center => x - (box_w - w) * 0.5,
+        };
+        r.draw_text(
+            line,
+            draw_x,
+            dy,
+            box_w,
+            dh,
+            family,
+            sz,
+            weight,
+            color,
+            align,
+            crisp,
+        );
+    };
+
+    let max_fit = fit_w.max(w).max(20.0);
+    let (parts, count) = wrap_lyric_for_align(
+        r,
+        text,
+        wrap_w.min(max_fit - 2.0),
+        family,
+        size,
+        weight,
+        align,
+    );
+    if count == 0 {
+        return;
+    }
+    let mut widest = 0.0f32;
+    for part in parts.iter().take(count) {
+        let pw = r.measure_text_width(part, family, size, weight);
+        if pw > widest {
+            widest = pw;
+        }
+    }
+    let fit_sz = if widest > max_fit - 2.0 {
+        (size * ((max_fit - 2.0) / widest)).clamp(9.0, size)
+    } else {
+        size
+    };
+    if count == 1 {
+        draw_untrimmed(r, parts[0], y, h, fit_sz);
+    } else {
+        let line_h = (fit_sz * 1.15).max(12.0);
+        let top = y + (h - line_h * count as f32) * 0.5;
+        for (i, part) in parts.iter().take(count).enumerate() {
+            draw_untrimmed(r, part, top + line_h * i as f32, line_h, fit_sz);
+        }
+    }
 }

@@ -33,7 +33,6 @@ pub struct Strings {
     pub trim_ram: &'static str,
     pub auto: &'static str,
     pub target_fps_title: &'static str,
-    pub hit_test_title: &'static str,
     pub ram_mode_title: &'static str,
     pub ram_mode_sub: &'static str,
     pub ram_ultra: &'static str,
@@ -69,8 +68,6 @@ pub struct Strings {
     pub accent_title: &'static str,
     pub accent_sub: &'static str,
 
-    pub language_title: &'static str,
-    pub language_sub: &'static str,
     pub align_title: &'static str,
     pub align_sub: &'static str,
     pub align_taskbar: &'static str,
@@ -86,6 +83,26 @@ pub struct Strings {
     pub auto_collapse_manual: &'static str,
     pub auto_collapse_sub: &'static str,
     pub scale_title: &'static str,
+    pub lyrics_title: &'static str,
+    pub lyrics_sub: &'static str,
+    pub lyrics_icon: &'static str,
+    pub lyrics_style_title: &'static str,
+    pub lyrics_style_sub: &'static str,
+    pub lyrics_width_dyn: &'static str,
+    pub lyrics_width_fixed: &'static str,
+    pub lyrics_align_title: &'static str,
+    pub lyrics_align_sub: &'static str,
+    pub lyrics_align_left: &'static str,
+    pub lyrics_align_center: &'static str,
+    pub lyrics_align_right: &'static str,
+    pub lyrics_trans_title: &'static str,
+    pub lyrics_trans_sub: &'static str,
+    pub trans_fade: &'static str,
+    pub trans_slide: &'static str,
+    pub trans_wipe: &'static str,
+    pub trans_none: &'static str,
+    pub lyrics_speed_title: &'static str,
+    pub lyrics_offset_title: &'static str,
     pub clock_title: &'static str,
     pub clock_sub: &'static str,
     pub clock_shown: &'static str,
@@ -134,7 +151,6 @@ const EN: Strings = Strings {
     trim_ram: "Trim RAM",
     auto: "Auto",
     target_fps_title: "Target Refresh Rate",
-    hit_test_title: "Hit-Test Polling Rate",
     ram_mode_title: "RAM Mode",
     ram_mode_sub: "Auto idle working-set trim",
     ram_ultra: "Ultra-Low",
@@ -170,8 +186,6 @@ const EN: Strings = Strings {
     accent_title: "Accent Color",
     accent_sub: "Visualizer, slider & highlights",
 
-    language_title: "Language",
-    language_sub: "Switch interface language instantly",
     align_title: "Island Position",
     align_sub: "Drag Island anywhere or pick preset",
     align_taskbar: "Taskbar",
@@ -187,6 +201,26 @@ const EN: Strings = Strings {
     auto_collapse_manual: "Manual collapse only",
     auto_collapse_sub: "Delay after leaving Island",
     scale_title: "Island Scale",
+    lyrics_title: "Live Synced Lyrics",
+    lyrics_sub: "Spotify & YouTube synced lyrics (no Apple Music)",
+    lyrics_icon: "Icon",
+    lyrics_style_title: "Compact Lyric Layout",
+    lyrics_style_sub: "Visible lines (1-3) & dynamic spring width",
+    lyrics_width_dyn: "Auto-Fit",
+    lyrics_width_fixed: "Fixed",
+    lyrics_align_title: "Lyric Text Alignment",
+    lyrics_align_sub: "Align lyrics left, center, or right",
+    lyrics_align_left: "Left",
+    lyrics_align_center: "Center",
+    lyrics_align_right: "Right",
+    lyrics_trans_title: "Lyric Transition (1-Line)",
+    lyrics_trans_sub: "Text animation when switching sentences",
+    trans_fade: "Fade",
+    trans_slide: "Slide",
+    trans_wipe: "Wipe",
+    trans_none: "Instant",
+    lyrics_speed_title: "Lyric Transition Speed",
+    lyrics_offset_title: "Lyric Sync Offset",
     clock_title: "Idle Clock",
     clock_sub: "Live clock inside collapsed pill",
     clock_shown: "Shown",
@@ -235,7 +269,6 @@ const VI: Strings = Strings {
     trim_ram: "Dọn RAM",
     auto: "Tự động",
     target_fps_title: "Tần số quét mục tiêu",
-    hit_test_title: "Tần số bắt chuột",
     ram_mode_title: "Chế độ RAM",
     ram_mode_sub: "Tự giải phóng RAM khi chờ",
     ram_ultra: "Siêu nhẹ",
@@ -271,8 +304,6 @@ const VI: Strings = Strings {
     accent_title: "Màu chủ đạo",
     accent_sub: "Sóng nhạc, thanh trượt & điểm nhấn",
 
-    language_title: "Ngôn ngữ",
-    language_sub: "Đổi ngôn ngữ giao diện ngay lập tức",
     align_title: "Vị trí Island",
     align_sub: "Kéo thả tự do mọi nơi hoặc chọn nhanh",
     align_taskbar: "Taskbar",
@@ -288,6 +319,26 @@ const VI: Strings = Strings {
     auto_collapse_manual: "Chỉ thu gọn thủ công",
     auto_collapse_sub: "Chờ sau khi rời khỏi Island",
     scale_title: "Kích thước Island",
+    lyrics_title: "Lời bài hát trực tiếp",
+    lyrics_sub: "Lời đồng bộ Spotify & YouTube (không gồm Apple Music)",
+    lyrics_icon: "Icon",
+    lyrics_style_title: "Bố cục lời thu gọn",
+    lyrics_style_sub: "Số dòng hiển thị (1-3) & tự giãn theo câu",
+    lyrics_width_dyn: "Tự giãn",
+    lyrics_width_fixed: "Cố định",
+    lyrics_align_title: "Căn lề lời bài hát",
+    lyrics_align_sub: "Căn chữ sang trái, chính giữa hoặc phải",
+    lyrics_align_left: "Trái",
+    lyrics_align_center: "Giữa",
+    lyrics_align_right: "Phải",
+    lyrics_trans_title: "Hiệu ứng đổi câu (1 dòng)",
+    lyrics_trans_sub: "Kiểu chuyển chữ giữa các câu nhạc",
+    trans_fade: "Mờ dần",
+    trans_slide: "Trượt dọc",
+    trans_wipe: "Quét ngang",
+    trans_none: "Tức thì",
+    lyrics_speed_title: "Tốc độ chuyển lời",
+    lyrics_offset_title: "Tinh chỉnh trễ lời",
     clock_title: "Đồng hồ thu gọn",
     clock_sub: "Hiện giờ trực tiếp khi thu gọn",
     clock_shown: "Hiện",
@@ -336,7 +387,6 @@ const ZH: Strings = Strings {
     trim_ram: "释放内存",
     auto: "自动",
     target_fps_title: "目标刷新率",
-    hit_test_title: "悬停检测频率",
     ram_mode_title: "内存模式",
     ram_mode_sub: "空闲时自动释放内存",
     ram_ultra: "超低",
@@ -372,8 +422,6 @@ const ZH: Strings = Strings {
     accent_title: "主题强调色",
     accent_sub: "频谱、滑块与高亮颜色",
 
-    language_title: "界面语言",
-    language_sub: "即时切换应用界面语言",
     align_title: "灵动岛位置",
     align_sub: "随意拖动灵动岛或选择预设位置",
     align_taskbar: "任务栏",
@@ -389,6 +437,26 @@ const ZH: Strings = Strings {
     auto_collapse_manual: "仅手动收起",
     auto_collapse_sub: "鼠标移出后的等待时间",
     scale_title: "灵动岛缩放",
+    lyrics_title: "实时同步歌词",
+    lyrics_sub: "支持 Spotify 与 YouTube 同步歌词（不含 Apple Music）",
+    lyrics_icon: "图标",
+    lyrics_style_title: "收起歌词布局",
+    lyrics_style_sub: "显示行数 (1-3) 与自适应弹性宽度",
+    lyrics_width_dyn: "自适应",
+    lyrics_width_fixed: "固定宽",
+    lyrics_align_title: "歌词对齐方式",
+    lyrics_align_sub: "设置歌词左对齐、居中或右对齐",
+    lyrics_align_left: "左对齐",
+    lyrics_align_center: "居中",
+    lyrics_align_right: "右对齐",
+    lyrics_trans_title: "歌词切换动效 (单行)",
+    lyrics_trans_sub: "单行模式切换歌词的过渡动画",
+    trans_fade: "淡入淡出",
+    trans_slide: "上下滑动",
+    trans_wipe: "横向扫入",
+    trans_none: "无动效",
+    lyrics_speed_title: "歌词切换速度",
+    lyrics_offset_title: "歌词同步微调",
     clock_title: "待机时钟",
     clock_sub: "收起状态下显示实时时钟",
     clock_shown: "显示",
@@ -443,27 +511,28 @@ pub fn target_fps_sub(lang: Lang, configured: u32, detected: u32) -> String {
     }
 }
 
-pub fn hit_test_sub(lang: Lang, configured: u32, effective: u32) -> String {
-    if configured == 0 {
-        match lang {
-            Lang::En => format!("Adaptive up to {effective}Hz near edge (0% idle CPU)"),
-            Lang::Vi => format!("Tự động tới {effective}Hz khi rê chuột (0% CPU chờ)"),
-            Lang::Zh => format!("靠近边缘自适应 {effective}Hz (空闲 0% CPU)"),
-        }
-    } else {
-        match lang {
-            Lang::En => format!("Custom active rate: {configured}Hz (0 = Auto)"),
-            Lang::Vi => format!("Tùy chỉnh: {configured}Hz (0 = Tự động)"),
-            Lang::Zh => format!("自定义检测率: {configured}Hz (0 = 自动)"),
-        }
-    }
-}
-
 pub fn anim_speed_sub(lang: Lang, speed: f32) -> String {
     match lang {
         Lang::En => format!("Spring snappiness ({speed:.2}x)"),
         Lang::Vi => format!("Độ nảy lò xo ({speed:.2}x)"),
         Lang::Zh => format!("弹性动画速度 ({speed:.2}x)"),
+    }
+}
+
+pub fn lyrics_speed_sub(lang: Lang, speed: f32) -> String {
+    match lang {
+        Lang::En => format!("Sentence transition pace ({speed:.2}x)"),
+        Lang::Vi => format!("Nhịp hiệu ứng đổi câu ({speed:.2}x)"),
+        Lang::Zh => format!("歌词过渡动画速度 ({speed:.2}x)"),
+    }
+}
+
+pub fn lyrics_offset_sub(lang: Lang, secs: f32) -> String {
+    let sign = if secs > 0.01 { "+" } else { "" };
+    match lang {
+        Lang::En => format!("Delay/advance lyrics vs audio ({sign}{secs:.1}s)"),
+        Lang::Vi => format!("Tăng (+) nếu lời nhanh hơn nhạc ({sign}{secs:.1}s)"),
+        Lang::Zh => format!("调整歌词延迟/提前 ({sign}{secs:.1}s)"),
     }
 }
 

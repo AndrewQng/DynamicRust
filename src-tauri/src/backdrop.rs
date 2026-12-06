@@ -79,7 +79,7 @@ impl IGraphicsEffectD2D1Interop_Impl for GaussianBlurEffect_Impl {
     fn GetProperty(&self, index: u32) -> windows::core::Result<IPropertyValue> {
         let insp = match index {
             0 => PropertyValue::CreateSingle(self.blur_amount)?, // StandardDeviation (px)
-            1 => PropertyValue::CreateUInt32(1)?,                // Optimization: Balanced
+            1 => PropertyValue::CreateUInt32(1)?,                // Optimization: Balanced (required for crisp DWM HostBackdrop blur!)
             2 => PropertyValue::CreateUInt32(1)?,                // BorderMode: Hard (clean edges!)
             _ => {
                 return Err(windows::core::Error::from(
@@ -376,11 +376,11 @@ impl CompositionBackdrop {
         let op = opacity.clamp(0.0, 1.0);
 
         let (lx, ly, lw, lh, lr, lo) = self.last_rect;
-        if (px - lx).abs() < 0.05
-            && (py - ly).abs() < 0.05
-            && (pw - lw).abs() < 0.05
-            && (ph - lh).abs() < 0.05
-            && (pr - lr).abs() < 0.05
+        if (px - lx).abs() < 0.2
+            && (py - ly).abs() < 0.2
+            && (pw - lw).abs() < 0.2
+            && (ph - lh).abs() < 0.2
+            && (pr - lr).abs() < 0.2
             && (op - lo).abs() < 0.005
         {
             return;

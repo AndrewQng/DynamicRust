@@ -2,6 +2,30 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.1.0] - 2026-12-07
+
+### Added
+- **Double-Click to Jump to Playing App / Browser Tab**: Double-clicking the Dynamic Island (collapsed pill or expanded Now Playing card — album art, title, lyrics stage, or empty surface) now restores and focuses the active music app or switches straight to the exact playing browser tab (Chrome, Edge, Cốc Cốc, Brave, Firefox, Opera, Vivaldi, Zen, Arc) via cached UI Automation TabStrip matching, plus native desktop/UWP support for Spotify, Apple Music, iTunes, VLC, Tidal, and more.
+- **Native Live Synced Lyrics**: Real-time synced lyrics for Spotify, YouTube Music, YouTube MVs, and compatible Windows/web players (excluding Apple Music), powered by Win32 WinHTTP + LRCLIB (zero extra crates, `< 1 MB` binary, 0% idle CPU kernel sleep between lines):
+  - Collapsed Lyric Pill with **1 / 2 / 3 visible lines**, **Auto-Fit / Fixed** box modes, **Left / Center / Right** text alignment, optional album art **Icon** toggle, **1-line transition styles** (`Fade`, `Slide`, `Wipe`, `Instant`), **Transition Speed** (`0.30x–2.50x`), and **Lyric Sync Offset** (`-2.0s..+2.0s`).
+  - Chromium `ScoreLineBreaker`-inspired DP optimal wrapping (prioritizing balanced 2-line breaks before 3–4 lines, avoiding 1-word orphans, keeping full font size) + expanded **3-line Liquid Glass Live Lyrics stage** inside Now Playing, aspect-preserving center-cropped ambient album backdrop, and smooth ping-pong horizontal marquee so neither lyrics nor long song titles/artists ever truncate with `...`.
+  - **Smart YouTube Music/MV Detection & Auto-Hide Fallback**: Automatically parses `"Song - Artist"` and `"Artist - Song"` YouTube MV titles (ignoring third-party uploader channel names and `| Official MV Lyrics` suffixes) with strict duration matching (`<= 22s`), and automatically reverts to the classic compact Dynamic Island pill (hiding lyrics) whenever no synced lyrics are found (e.g., podcasts or gaming videos) or when playing on Apple Music.
+
+### Fixed
+- **Playback Sync, Transitions & Window Activation Reliability**:
+  - Added frozen/stale SMTC timeline detection (`has_valid_position`) and monotonic playback jitter guards so minor SMTC timestamp jitter never snaps playback progress or lyrics backwards.
+  - Filtered out ghost Windows system SMTC sessions (such as Snipping Tool `ScreenSketch` and Xbox Game Bar) and fixed first-click session switching.
+  - Upgraded window/tab foreground activation (`bring_window_to_front` with `SwitchToThisWindow` + `AttachThreadInput`) and UIA multi-pattern tab selection so clicking notifications or double-clicking the Island reliably brings the target window/tab to the front from a `WS_EX_NOACTIVATE` overlay.
+
+### Credits
+- Huge thanks to **t_hoang487** for suggesting the double-click to jump straight to the playing tab/app feature! 🙏
+
+<p>
+  <img src="docs/credits/t_hoang487-doubleclick.png" alt="Credit to t_hoang487 for suggesting double-click to jump to playing tab" width="420" />
+</p>
+
+---
+
 ## [v1.0.9] - 2026-12-06
 
 ### Fixed

@@ -1,15 +1,18 @@
 # Privacy Policy: Rustamic (Dynamic Rust)
 
-_Last updated: December 6, 2026_
+_Last updated: December 7, 2026_
 
-Rustamic ("the app") is a Windows desktop utility that shows a Dynamic Island–style overlay with media playback, volume, clock and system information.
+Rustamic ("the app") is a Windows desktop utility that shows a Dynamic Island–style overlay with media playback, optional live synced lyrics, volume, clock and system information.
 
 ## Data collection
-**The app does not collect, store, transmit, sell or share any personal data.**
+**The app does not collect, store, sell or share any personal data.**
 
 - No account, sign-in or registration.
 - No analytics, telemetry, advertising or crash-reporting SDKs.
-- No network connections. The app runs entirely offline on your device.
+- No cookies, device identifiers, or tracking headers.
+
+## Optional Live Synced Lyrics lookup
+When **Live Synced Lyrics** is enabled (you can turn it off at any time in **Rustamic Studio → Island Behavior** for 100% offline operation), the app sends a read-only HTTPS GET request to the public [LRCLIB](https://lrclib.net) database containing **only** the currently playing track's title, artist, album name, and duration so it can display time-synced lyrics. No personal data, user identifiers, cookies, or browsing history are sent, and responses are kept only briefly in memory (up to 12 recent songs) and discarded on exit. Live Synced Lyrics is disabled for Apple Music.
 
 ## Information processed locally
 To provide its features, the app reads the following on your device only. None of it ever leaves your computer:

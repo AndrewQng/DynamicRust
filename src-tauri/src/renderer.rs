@@ -204,6 +204,16 @@ struct GlassBtnKey {
     accent_rgb: u32,
 }
 
+struct GlassPanelCache {
+    tint_rgb: u32,
+    spec_q: u8,
+    body: Option<ID2D1LinearGradientBrush>,
+    sheen: Option<ID2D1RadialGradientBrush>,
+    caustic: Option<ID2D1RadialGradientBrush>,
+    bevel: Option<ID2D1LinearGradientBrush>,
+    rim: Option<ID2D1LinearGradientBrush>,
+}
+
 pub struct NativeRenderer {
     _d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
@@ -222,6 +232,7 @@ pub struct NativeRenderer {
     brush: ID2D1SolidColorBrush,
     round_stroke: Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
     capsule_brushes: Option<CapsuleBrushCache>,
+    glass_panel_brushes: Option<GlassPanelCache>,
     btn_brushes: HashMap<GlassBtnKey, (ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>,
     format_cache: HashMap<TextFormatKey, IDWriteTextFormat>,
     /// Tracks previous frame dirty rect & full-present counter for DXGI `Present1` dirty-rect optimization.
@@ -402,6 +413,7 @@ impl NativeRenderer {
                 brush,
                 round_stroke,
                 capsule_brushes: None,
+                glass_panel_brushes: None,
                 btn_brushes: HashMap::with_capacity(16),
                 format_cache: HashMap::with_capacity(24),
                 prev_dirty_rect: None,
@@ -489,12 +501,24 @@ impl NativeRenderer {
         }
     }
 
+    /// Lightweight stall-free cleanup safe to call while music/lyrics are playing
+    /// (drops transient WIC decoder without evicting active DirectWrite fonts, GPU brushes, or VRAM!).
+    pub fn trim_transient_caches(&mut self) {
+        self.wic = None;
+        if self.btn_brushes.is_empty() {
+            self.btn_brushes.shrink_to_fit();
+        }
+    }
+
     /// Releases Direct2D/WIC caches, clears D3D11 immediate context bindings, and calls IDXGIDevice3::Trim()
-    /// to reclaim GPU staging buffers & driver working-set RAM when idle.
+    /// to reclaim GPU staging buffers & driver working-set RAM when genuinely idle/paused.
     pub fn trim_gpu_memory(&mut self) {
         self.format_cache.clear();
+        self.format_cache.shrink_to_fit();
         self.btn_brushes.clear();
+        self.btn_brushes.shrink_to_fit();
         self.capsule_brushes = None;
+        self.glass_panel_brushes = None;
         self.wic = None;
         unsafe {
             self.d3d_context.ClearState();
@@ -1085,15 +1109,19 @@ impl NativeRenderer {
                         } else {
                             ambient_opacity.clamp(0.0, 0.65)
                         };
-                        let sx = w / art.backdrop_w.max(1.0);
-                        let sy = h / art.backdrop_h.max(1.0);
+                        // Aspect-preserving center-crop ("cover") so the blurred album art NEVER
+                        // stretches when morphing between compact pill and expanded Now Playing!
+                        let scale =
+                            (w / art.backdrop_w.max(1.0)).max(h / art.backdrop_h.max(1.0));
+                        let drawn_w = art.backdrop_w * scale;
+                        let drawn_h = art.backdrop_h * scale;
                         let mat = Matrix3x2 {
-                            M11: sx,
+                            M11: scale,
                             M12: 0.0,
                             M21: 0.0,
-                            M22: sy,
-                            M31: x,
-                            M32: y,
+                            M22: scale,
+                            M31: x + (w - drawn_w) * 0.5,
+                            M32: y + (h - drawn_h) * 0.5,
                         };
                         bg_brush.SetTransform(&mat);
                         bg_brush.SetOpacity(bg_op);
@@ -1328,8 +1356,8 @@ impl NativeRenderer {
             let mut backdrop_brush: Option<ID2D1BitmapBrush> = None;
             let mut is_placeholder_icon = false;
 
-            const BW: u32 = 56;
-            const BH: u32 = 32;
+            const BW: u32 = 48;
+            const BH: u32 = 48;
             let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
                 extendModeX: D2D1_EXTEND_MODE_CLAMP,
                 extendModeY: D2D1_EXTEND_MODE_CLAMP,
@@ -1682,6 +1710,199 @@ impl NativeRenderer {
                 rim_b.SetStartPoint(D2D_POINT_2F { x, y });
                 rim_b.SetEndPoint(D2D_POINT_2F { x, y: y + h });
                 self.dc.DrawRoundedRectangle(&inner_rr, rim_b, 1.0, None);
+            }
+        }
+    }
+
+    /// Renders a multi-layer Apple Liquid Glass inner panel (translucent glass body, curved top
+    /// specular sheen, bottom album-art caustic glow, inner bevel & prismatic diagonal glass rim)
+    /// with ZERO per-frame COM allocations!
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_liquid_glass_panel(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rad: f32,
+        tint: Rgba,
+        specular_intensity: f32,
+    ) {
+        if w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let spec = specular_intensity.clamp(0.0, 1.0);
+        let tint_rgb = tint.rgb_key();
+        let spec_q = (spec * 100.0).round() as u8;
+
+        let need_rebuild = match self.glass_panel_brushes {
+            Some(ref c) => c.tint_rgb != tint_rgb || c.spec_q != spec_q,
+            None => true,
+        };
+        if need_rebuild {
+            let body = self.make_linear_brush(&[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: Rgba::new(
+                        0.72 + tint.r * 0.28,
+                        0.76 + tint.g * 0.24,
+                        0.82 + tint.b * 0.18,
+                        0.15 + 0.05 * spec,
+                    )
+                    .to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.48,
+                    color: Rgba::new(tint.r * 0.18, tint.g * 0.18, tint.b * 0.22, 0.22).to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: Rgba::new(
+                        0.50 + tint.r * 0.50,
+                        0.55 + tint.g * 0.45,
+                        0.62 + tint.b * 0.38,
+                        0.11 + 0.04 * spec,
+                    )
+                    .to_d2d(),
+                },
+            ]);
+            let sheen = self.make_radial_brush(&[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.22 * spec).to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.55,
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.06 * spec).to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d(),
+                },
+            ]);
+            let caustic = self.make_radial_brush(&[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: tint.with_alpha(0.18 * (0.4 + 0.6 * spec)).to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: tint.with_alpha(0.0).to_d2d(),
+                },
+            ]);
+            let bevel = self.make_linear_brush(&[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.22 * spec).to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.35,
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: Rgba::new(0.0, 0.0, 0.0, 0.12).to_d2d(),
+                },
+            ]);
+            let rim = self.make_linear_brush(&[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.16 + 0.36 * spec).to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.45,
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.08 + 0.06 * spec).to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.80,
+                    color: tint.with_alpha(0.12 + 0.18 * spec).to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.14 + 0.22 * spec).to_d2d(),
+                },
+            ]);
+            self.glass_panel_brushes = Some(GlassPanelCache {
+                tint_rgb,
+                spec_q,
+                body,
+                sheen,
+                caustic,
+                bevel,
+                rim,
+            });
+        }
+
+        let r_clamped = rad.min(w * 0.5).min(h * 0.5).max(1.0);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            },
+            radiusX: r_clamped,
+            radiusY: r_clamped,
+        };
+        let bevel_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x + 1.5,
+                top: y + 1.5,
+                right: x + w - 1.5,
+                bottom: y + h - 1.5,
+            },
+            radiusX: (r_clamped - 1.5).max(1.0),
+            radiusY: (r_clamped - 1.5).max(1.0),
+        };
+        let rim_rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: x + 0.5,
+                top: y + 0.5,
+                right: x + w - 0.5,
+                bottom: y + h - 0.5,
+            },
+            radiusX: (r_clamped - 0.5).max(1.0),
+            radiusY: (r_clamped - 0.5).max(1.0),
+        };
+
+        if let Some(ref c) = self.glass_panel_brushes {
+            unsafe {
+                if let Some(ref b) = c.body {
+                    b.SetStartPoint(D2D_POINT_2F { x, y });
+                    b.SetEndPoint(D2D_POINT_2F { x, y: y + h });
+                    self.dc.FillRoundedRectangle(&rr, b);
+                }
+                if let Some(ref sh) = c.sheen {
+                    sh.SetCenter(D2D_POINT_2F {
+                        x: x + w * 0.5,
+                        y: y - h * 0.15,
+                    });
+                    sh.SetRadiusX(w * 0.58);
+                    sh.SetRadiusY(h * 0.62);
+                    self.dc.FillRoundedRectangle(&rr, sh);
+                }
+                if let Some(ref ca) = c.caustic {
+                    ca.SetCenter(D2D_POINT_2F {
+                        x: x + w * 0.5,
+                        y: y + h * 1.15,
+                    });
+                    ca.SetRadiusX(w * 0.52);
+                    ca.SetRadiusY(h * 0.58);
+                    self.dc.FillRoundedRectangle(&rr, ca);
+                }
+                if let Some(ref bv) = c.bevel {
+                    bv.SetStartPoint(D2D_POINT_2F { x, y });
+                    bv.SetEndPoint(D2D_POINT_2F { x, y: y + h });
+                    self.dc.DrawRoundedRectangle(&bevel_rr, bv, 1.0, None);
+                }
+                if let Some(ref rm) = c.rim {
+                    rm.SetStartPoint(D2D_POINT_2F { x, y });
+                    rm.SetEndPoint(D2D_POINT_2F {
+                        x: x + w,
+                        y: y + h,
+                    });
+                    self.dc.DrawRoundedRectangle(&rim_rr, rm, 1.05, None);
+                }
             }
         }
     }

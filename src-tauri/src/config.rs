@@ -39,6 +39,14 @@ pub struct AppConfig {
     pub show_battery: bool,
     pub show_sys_stats: bool,
     pub show_media_in_idle: bool,
+    pub show_lyrics: bool,          // show live synced lyrics in collapsed pill (hides EQ & right widgets)
+    pub lyrics_show_icon: bool,     // show album art circle on left of lyric pill (false = pure centered lyrics)
+    pub lyrics_idle_lines: u8,      // 1..=3 lines visible in collapsed lyric pill
+    pub lyrics_dynamic_width: bool,   // true = spring-stretch pill width to each sentence; false = fixed per-song width
+    pub lyrics_align: String,         // "left" | "center" | "right"
+    pub lyrics_transition: String,    // "fade" | "slide" | "wipe" | "none" (1-line compact mode only)
+    pub lyrics_transition_speed: f32, // 0.3..2.5 (1.0 = normal ~320ms, <1 slower, >1 snappier)
+    pub lyrics_offset_secs: f32,      // -2.0..2.0s manual sync fine-tune (+delays lyrics, -advances)
     pub show_volume_hud: bool,
     pub ambient_glow: bool,
     pub enable_island: bool,
@@ -99,6 +107,14 @@ impl Default for AppConfig {
             show_battery: true,
             show_sys_stats: false,
             show_media_in_idle: true,
+            show_lyrics: true,
+            lyrics_show_icon: false,
+            lyrics_idle_lines: 1,
+            lyrics_dynamic_width: true,
+            lyrics_align: "center".to_string(),
+            lyrics_transition: "fade".to_string(),
+            lyrics_transition_speed: 1.0,
+            lyrics_offset_secs: 0.0,
             show_volume_hud: true,
             ambient_glow: true,
             enable_island: true,

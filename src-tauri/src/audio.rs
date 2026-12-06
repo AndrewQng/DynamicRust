@@ -399,6 +399,7 @@ pub fn start_volume_monitor(
             .into();
 
             let mut active_ep: Option<IAudioEndpointVolume> = None;
+            let mut is_initial_sync = true;
 
             loop {
                 // Refresh output device list on startup and whenever devices change
@@ -441,13 +442,15 @@ pub fn start_volume_monitor(
                                 }
                             }
                             if vol_changed {
+                                let silent_flag = if is_initial_sync { 1 } else { 0 };
                                 let _ = PostMessageW(
                                     HWND(hwnd_raw as *mut _),
                                     vol_msg_id,
-                                    WPARAM(0),
+                                    WPARAM(silent_flag),
                                     LPARAM(0),
                                 );
                             }
+                            is_initial_sync = false;
                         }
                         if ep.RegisterControlChangeNotify(&vol_cb).is_ok() {
                             active_ep = Some(ep);

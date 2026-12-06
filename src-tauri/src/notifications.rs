@@ -17,18 +17,22 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
-    IUIAutomationElement, IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker,
-    TreeScope_Descendants, TreeScope_Element, UIA_ControlTypePropertyId,
-    UIA_DocumentControlTypeId, UIA_NamePropertyId, UIA_SelectionItemPatternId,
+    IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, TreeScope_Descendants,
+    TreeScope_Element, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_InvokePatternId,
+    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_SelectionItemPatternId,
     UIA_TabControlTypeId, UIA_TabItemControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SwitchToThisWindow, ASFW_ANY,
+    SW_RESTORE,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,18 +231,14 @@ fn is_generic_brand_title(brand: &str, clean_tab: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case(brand)
 }
 
-/// Checks whether an HWND actually belongs to a real web browser process (filtering out Electron apps
-/// like VS Code, Discord, Spotify, Slack, etc. that also use `Chrome_WidgetWin_1`!).
-fn check_is_browser_process(hwnd: HWND) -> bool {
+fn window_exe_name(hwnd: HWND) -> Option<String> {
     unsafe {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
-            return false;
+            return None;
         }
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-            return false;
-        };
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 300];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
@@ -250,23 +250,91 @@ fn check_is_browser_process(hwnd: HWND) -> bool {
         .is_ok();
         let _ = CloseHandle(handle);
         if !ok || len == 0 {
-            return false;
+            return None;
         }
         let path = String::from_utf16_lossy(&buf[..len as usize]);
         let exe = path.rsplit('\\').next().unwrap_or(&path);
-        exe.eq_ignore_ascii_case("chrome.exe")
-            || exe.eq_ignore_ascii_case("msedge.exe")
-            || exe.eq_ignore_ascii_case("browser.exe")
-            || exe.eq_ignore_ascii_case("coccoc.exe")
-            || exe.eq_ignore_ascii_case("brave.exe")
-            || exe.eq_ignore_ascii_case("opera.exe")
-            || exe.eq_ignore_ascii_case("vivaldi.exe")
-            || exe.eq_ignore_ascii_case("firefox.exe")
-            || exe.eq_ignore_ascii_case("zen.exe")
-            || exe.eq_ignore_ascii_case("arc.exe")
-            || exe.eq_ignore_ascii_case("floorp.exe")
-            || exe.eq_ignore_ascii_case("waterfox.exe")
+        Some(exe.to_ascii_lowercase())
     }
+}
+
+/// Reliably restores and brings `hwnd` to the foreground even when called from a
+/// non-activating (`WS_EX_NOACTIVATE`) overlay process!
+unsafe fn bring_window_to_front(hwnd: HWND) {
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let _ = AllowSetForegroundWindow(ASFW_ANY);
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    }
+    // SwitchToThisWindow (Alt+Tab API) reliably activates from a WS_EX_NOACTIVATE overlay!
+    SwitchToThisWindow(hwnd, true);
+    let fg = GetForegroundWindow();
+    let fg_tid = if !fg.is_invalid() {
+        GetWindowThreadProcessId(fg, None)
+    } else {
+        0
+    };
+    let cur_tid = GetCurrentThreadId();
+    let attached = fg_tid != 0
+        && fg_tid != cur_tid
+        && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+    let _ = BringWindowToTop(hwnd);
+    let _ = SetForegroundWindow(hwnd);
+    if attached {
+        let _ = AttachThreadInput(cur_tid, fg_tid, false);
+    }
+}
+
+/// Activates a browser `TabItem` UIA element using SelectionItem -> Invoke -> LegacyIAccessible fallback
+/// (covers Chrome 130+, Edge, Brave, Cốc Cốc, Firefox, Opera, Vivaldi, Zen!).
+unsafe fn activate_uia_tab(tab_el: &IUIAutomationElement) -> bool {
+    if let Ok(sel) =
+        tab_el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+    {
+        if sel.Select().is_ok() {
+            return true;
+        }
+    }
+    if let Ok(inv) =
+        tab_el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+    {
+        if inv.Invoke().is_ok() {
+            return true;
+        }
+    }
+    if let Ok(leg) = tab_el
+        .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+    {
+        if leg.DoDefaultAction().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether an HWND actually belongs to a real web browser process (filtering out Electron apps
+/// like VS Code, Discord, Spotify, Slack, etc. that also use `Chrome_WidgetWin_1`!).
+fn check_is_browser_process(hwnd: HWND) -> bool {
+    let Some(exe) = window_exe_name(hwnd) else {
+        return false;
+    };
+    matches!(
+        exe.as_str(),
+        "chrome.exe"
+            | "msedge.exe"
+            | "browser.exe"
+            | "coccoc.exe"
+            | "brave.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "firefox.exe"
+            | "zen.exe"
+            | "arc.exe"
+            | "floorp.exe"
+            | "waterfox.exe"
+    )
 }
 
 /// Enumerates visible top-level Chromium/Firefox browser windows, filtering out Electron apps
@@ -387,7 +455,7 @@ impl UiaTabScanner {
         unsafe {
             while let Some((el, depth)) = stack.pop() {
                 visited += 1;
-                if visited > 48 {
+                if visited > 96 {
                     break;
                 }
                 if depth > 0 {
@@ -397,7 +465,7 @@ impl UiaTabScanner {
                         }
                     }
                 }
-                if depth >= 6 {
+                if depth >= 10 {
                     continue;
                 }
                 let Ok(mut child) = walker.GetFirstChildElement(&el) else {
@@ -572,13 +640,8 @@ fn try_select_browser_tab(hwnd: HWND, brand_hint: &str) -> bool {
             let Ok(name) = name_res else {
                 continue;
             };
-            if contains_ascii_ci(&name.to_string(), brand_hint) {
-                if let Ok(sel) = tab_el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                    UIA_SelectionItemPatternId,
-                ) {
-                    let _ = sel.Select();
-                    return true;
-                }
+            if contains_ascii_ci(&name.to_string(), brand_hint) && activate_uia_tab(&tab_el) {
+                return true;
             }
         }
     }
@@ -596,10 +659,7 @@ pub fn activate_notification_target(target_hwnd: isize, app_match_hint: &str) {
             if target_hwnd != 0 {
                 let hwnd = HWND(target_hwnd as *mut _);
                 if IsWindow(hwnd).as_bool() {
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    let _ = SetForegroundWindow(hwnd);
+                    bring_window_to_front(hwnd);
                     let _ = try_select_browser_tab(hwnd, &hint);
                     if com_ok {
                         CoUninitialize();
@@ -638,24 +698,520 @@ pub fn activate_notification_target(target_hwnd: isize, app_match_hint: &str) {
                 };
                 let _ = EnumWindows(Some(find_cb), LPARAM(&mut ctx as *mut _ as isize));
                 if let Some(hwnd) = ctx.found {
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    }
-                    let _ = SetForegroundWindow(hwnd);
+                    bring_window_to_front(hwnd);
                 } else {
                     let mut wins = Vec::with_capacity(4);
                     let mut tmp_cache = HashMap::new();
                     collect_browser_windows(&mut wins, &mut tmp_cache);
                     for hwnd in wins {
                         if try_select_browser_tab(hwnd, &hint) {
-                            if IsIconic(hwnd).as_bool() {
-                                let _ = ShowWindow(hwnd, SW_RESTORE);
-                            }
-                            let _ = SetForegroundWindow(hwnd);
+                            bring_window_to_front(hwnd);
                             break;
                         }
                     }
                 }
+            }
+            if com_ok {
+                CoUninitialize();
+            }
+        });
+}
+
+fn expected_browser_exes(raw_app_id: &str, app_name: &str) -> &'static [&'static str] {
+    if contains_ascii_ci(raw_app_id, "coccoc")
+        || contains_ascii_ci(raw_app_id, "browser.exe")
+        || app_name == "Cốc Cốc"
+    {
+        &["browser.exe", "coccoc.exe"]
+    } else if contains_ascii_ci(raw_app_id, "msedge")
+        || contains_ascii_ci(raw_app_id, "edge")
+        || app_name == "Edge"
+    {
+        &["msedge.exe"]
+    } else if contains_ascii_ci(raw_app_id, "brave") || app_name == "Brave" {
+        &["brave.exe"]
+    } else if contains_ascii_ci(raw_app_id, "firefox") || app_name == "Firefox" {
+        &["firefox.exe"]
+    } else if contains_ascii_ci(raw_app_id, "opera") || app_name == "Opera" {
+        &["opera.exe"]
+    } else if contains_ascii_ci(raw_app_id, "vivaldi") || app_name == "Vivaldi" {
+        &["vivaldi.exe"]
+    } else if contains_ascii_ci(raw_app_id, "zen") || app_name == "Zen" {
+        &["zen.exe"]
+    } else if contains_ascii_ci(raw_app_id, "arc") || app_name == "Arc" {
+        &["arc.exe"]
+    } else if contains_ascii_ci(raw_app_id, "chrome")
+        || app_name == "Chrome"
+        || app_name == "YouTube"
+        || app_name == "YouTube Music"
+    {
+        &["chrome.exe"]
+    } else {
+        &[]
+    }
+}
+
+fn score_media_tab_name(
+    tab_lower: &str,
+    title_lower: &str,
+    clean_title_lower: &str,
+    artist_lower: &str,
+) -> i32 {
+    let mut score = 0i32;
+    if title_lower.chars().count() >= 2 && tab_lower.contains(title_lower) {
+        score += 120;
+    } else if clean_title_lower.chars().count() >= 2 && tab_lower.contains(clean_title_lower) {
+        score += 95;
+    }
+    if artist_lower.chars().count() >= 2 && tab_lower.contains(artist_lower) {
+        score += 40;
+    }
+    if tab_lower.contains("audio playing")
+        || tab_lower.contains("đang phát âm thanh")
+        || tab_lower.contains("playing audio")
+        || tab_lower.contains("正在播放")
+    {
+        score += 60;
+    }
+    if tab_lower.contains("spotify")
+        || tab_lower.contains("youtube")
+        || tab_lower.contains("apple music")
+        || tab_lower.contains("soundcloud")
+        || tab_lower.contains("zing mp3")
+        || tab_lower.contains("nhaccuatui")
+        || tab_lower.contains("tidal")
+        || tab_lower.contains("deezer")
+    {
+        score += 20;
+    }
+    score
+}
+
+/// Detects whether the active browser SMTC session is playing from Apple Music Web
+/// (`music.apple.com` in active tab, background tab, or browser PWA window) while avoiding false
+/// positives when an idle Apple Music tab is open alongside Spotify Web or YouTube.
+pub fn is_browser_playing_apple_music(
+    raw_app_id: &str,
+    app_name: &str,
+    title: &str,
+    artist: &str,
+) -> bool {
+    let browser_exes = expected_browser_exes(raw_app_id, app_name);
+    if browser_exes.is_empty() {
+        return false;
+    }
+
+    let full_title = title.trim();
+    let title_lower = full_title.to_lowercase();
+    let clean_title_lower = full_title
+        .split(" (")
+        .next()
+        .unwrap_or(full_title)
+        .split(" | ")
+        .next()
+        .unwrap_or(full_title)
+        .split(" - ")
+        .next()
+        .unwrap_or(full_title)
+        .trim()
+        .to_lowercase();
+    let artist_lower = artist
+        .trim()
+        .split(',')
+        .next()
+        .unwrap_or(artist)
+        .trim()
+        .to_lowercase();
+
+    let mut wins = Vec::with_capacity(6);
+    let mut tmp_cache = HashMap::new();
+    collect_browser_windows(&mut wins, &mut tmp_cache);
+    if wins.is_empty() {
+        return false;
+    }
+
+    let matching_wins: Vec<HWND> = wins
+        .iter()
+        .copied()
+        .filter(|&h| {
+            window_exe_name(h)
+                .map(|e| browser_exes.contains(&e.as_str()))
+                .unwrap_or(false)
+        })
+        .collect();
+    let target_wins = if matching_wins.is_empty() {
+        &wins
+    } else {
+        &matching_wins
+    };
+
+    let mut best_tab: Option<(bool, i32)> = None;
+    if let Some(scanner) = UiaTabScanner::new() {
+        unsafe {
+            for &hwnd in target_wins {
+                let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) else {
+                    continue;
+                };
+                // Strictly scan TabStrip container only (never walk web page DOM!)
+                let Some(tab_strip) = scanner.find_tab_strip_element(&root_el) else {
+                    continue;
+                };
+                let tabs_res = if let Some(ref req) = scanner.name_cache_req {
+                    tab_strip.FindAllBuildCache(TreeScope_Descendants, &scanner.tab_item_cond, req)
+                } else {
+                    tab_strip.FindAll(TreeScope_Descendants, &scanner.tab_item_cond)
+                };
+                let Ok(tabs) = tabs_res else {
+                    continue;
+                };
+                let use_cached = scanner.name_cache_req.is_some();
+                let len = tabs.Length().unwrap_or(0);
+                for i in 0..len {
+                    let Ok(tab_el) = tabs.GetElement(i) else {
+                        continue;
+                    };
+                    let name_res = if use_cached {
+                        tab_el.CachedName()
+                    } else {
+                        tab_el.CurrentName()
+                    };
+                    let Ok(name) = name_res else {
+                        continue;
+                    };
+                    let tab_lower = name.to_string().to_lowercase();
+                    let is_am = tab_lower.contains("apple music")
+                        || tab_lower.contains("music.apple.com");
+                    let is_audio_playing = tab_lower.contains("audio playing")
+                        || tab_lower.contains("đang phát âm thanh")
+                        || tab_lower.contains("playing audio")
+                        || tab_lower.contains("正在播放");
+                    if is_am && is_audio_playing {
+                        return true;
+                    }
+                    let sc = score_media_tab_name(
+                        &tab_lower,
+                        &title_lower,
+                        &clean_title_lower,
+                        &artist_lower,
+                    );
+                    if sc >= 20 && best_tab.map(|b| sc > b.1).unwrap_or(true) {
+                        best_tab = Some((is_am, sc));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((tab_is_am, tab_sc)) = best_tab {
+        if tab_sc >= 45 {
+            return tab_is_am;
+        }
+        if tab_is_am {
+            return true;
+        }
+    }
+
+    // Fallback for minimized browsers or Apple Music installed as a Chrome/Edge PWA window
+    let mut best_win: Option<(bool, i32)> = None;
+    let mut buf = [0u16; 256];
+    for &hwnd in target_wins {
+        let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if n <= 0 {
+            continue;
+        }
+        let wtitle = String::from_utf16_lossy(&buf[..n as usize]).to_lowercase();
+        let is_am = wtitle.contains("apple music") || wtitle.contains("music.apple.com");
+        let sc = score_media_tab_name(
+            &wtitle,
+            &title_lower,
+            &clean_title_lower,
+            &artist_lower,
+        );
+        if sc >= 20 && best_win.map(|b| sc > b.1).unwrap_or(true) {
+            best_win = Some((is_am, sc));
+        }
+    }
+    best_win.map(|(is_am, _)| is_am).unwrap_or(false)
+}
+
+/// Double-click helper: focuses the currently playing desktop/UWP music app OR switches
+/// directly to the exact browser tab playing the active track (non-blocking worker thread).
+pub fn activate_media_target(raw_app_id: &str, app_name: &str, title: &str, artist: &str) {
+    let raw_id = raw_app_id.to_string();
+    let app = app_name.to_string();
+    let full_title = title.trim().to_string();
+    let raw_artist = artist.trim().to_string();
+
+    let _ = std::thread::Builder::new()
+        .name("media-activate".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let title_lower = full_title.to_lowercase();
+            let clean_title_lower = full_title
+                .split(" (")
+                .next()
+                .unwrap_or(&full_title)
+                .split(" | ")
+                .next()
+                .unwrap_or(&full_title)
+                .split(" - ")
+                .next()
+                .unwrap_or(&full_title)
+                .trim()
+                .to_lowercase();
+            let artist_lower = raw_artist
+                .split(',')
+                .next()
+                .unwrap_or(&raw_artist)
+                .trim()
+                .to_lowercase();
+            let app_lower = app.to_lowercase();
+            let raw_id_lower = raw_id.to_ascii_lowercase();
+            let browser_exes = expected_browser_exes(&raw_id, &app);
+
+            // 1. Browser source: switch straight to the exact playing tab via cached UIA TabStrip!
+            if !browser_exes.is_empty() {
+                let mut wins = Vec::with_capacity(6);
+                let mut tmp_cache = HashMap::new();
+                collect_browser_windows(&mut wins, &mut tmp_cache);
+
+                // Prioritize browser windows belonging to the exact SMTC browser process first
+                wins.sort_by_key(|&h| {
+                    let matches_exe = window_exe_name(h)
+                        .map(|e| browser_exes.contains(&e.as_str()))
+                        .unwrap_or(false);
+                    if matches_exe { 0u8 } else { 1u8 }
+                });
+
+                if let Some(scanner) = UiaTabScanner::new() {
+                    let mut best: Option<(HWND, IUIAutomationElement, i32)> = None;
+                    for &hwnd in &wins {
+                        let exe_bonus = if window_exe_name(hwnd)
+                            .map(|e| browser_exes.contains(&e.as_str()))
+                            .unwrap_or(false)
+                        {
+                            25
+                        } else {
+                            0
+                        };
+                        let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) else {
+                            continue;
+                        };
+                        let search_root =
+                            scanner.find_tab_strip_element(&root_el).unwrap_or(root_el);
+                        let tabs_res = if let Some(ref req) = scanner.name_cache_req {
+                            search_root.FindAllBuildCache(
+                                TreeScope_Descendants,
+                                &scanner.tab_item_cond,
+                                req,
+                            )
+                        } else {
+                            search_root.FindAll(TreeScope_Descendants, &scanner.tab_item_cond)
+                        };
+                        let Ok(tabs) = tabs_res else { continue };
+                        let use_cached = scanner.name_cache_req.is_some();
+                        let len = tabs.Length().unwrap_or(0);
+                        for i in 0..len {
+                            let Ok(tab_el) = tabs.GetElement(i) else {
+                                continue;
+                            };
+                            let name_res = if use_cached {
+                                tab_el.CachedName()
+                            } else {
+                                tab_el.CurrentName()
+                            };
+                            let Ok(name) = name_res else { continue };
+                            let tab_lower = name.to_string().to_lowercase();
+                            let score = score_media_tab_name(
+                                &tab_lower,
+                                &title_lower,
+                                &clean_title_lower,
+                                &artist_lower,
+                            ) + exe_bonus;
+                            if score >= 45
+                                && best.as_ref().map(|b| score > b.2).unwrap_or(true)
+                            {
+                                best = Some((hwnd, tab_el, score));
+                            }
+                        }
+                    }
+
+                    if let Some((hwnd, tab_el, _)) = best {
+                        let was_minimized = IsIconic(hwnd).as_bool();
+                        bring_window_to_front(hwnd);
+                        if was_minimized {
+                            std::thread::sleep(Duration::from_millis(60));
+                        }
+                        let _ = activate_uia_tab(&tab_el);
+                        if com_ok {
+                            CoUninitialize();
+                        }
+                        return;
+                    }
+                }
+
+                // Fallback for browser PWA windows (e.g. Spotify/YouTube Music installed as Chrome App)
+                // or browser without accessible tab strip
+                let mut best_win: Option<(HWND, i32)> = None;
+                for &hwnd in &wins {
+                    let mut buf = [0u16; 256];
+                    let n = GetWindowTextW(hwnd, &mut buf);
+                    let wtitle = if n > 0 {
+                        String::from_utf16_lossy(&buf[..n as usize]).to_lowercase()
+                    } else {
+                        String::new()
+                    };
+                    let mut sc = if window_exe_name(hwnd)
+                        .map(|e| browser_exes.contains(&e.as_str()))
+                        .unwrap_or(false)
+                    {
+                        40
+                    } else {
+                        0
+                    };
+                    sc += score_media_tab_name(
+                        &wtitle,
+                        &title_lower,
+                        &clean_title_lower,
+                        &artist_lower,
+                    );
+                    if sc > 0 && best_win.as_ref().map(|b| sc > b.1).unwrap_or(true) {
+                        best_win = Some((hwnd, sc));
+                    }
+                }
+                if let Some((hwnd, _)) = best_win {
+                    let was_minimized = IsIconic(hwnd).as_bool();
+                    bring_window_to_front(hwnd);
+                    if was_minimized {
+                        std::thread::sleep(Duration::from_millis(90));
+                        if let Some(scanner) = UiaTabScanner::new() {
+                            if let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) {
+                                let search_root = scanner
+                                    .find_tab_strip_element(&root_el)
+                                    .unwrap_or(root_el);
+                                let tabs_res = if let Some(ref req) = scanner.name_cache_req {
+                                    search_root.FindAllBuildCache(
+                                        TreeScope_Descendants,
+                                        &scanner.tab_item_cond,
+                                        req,
+                                    )
+                                } else {
+                                    search_root
+                                        .FindAll(TreeScope_Descendants, &scanner.tab_item_cond)
+                                };
+                                if let Ok(tabs) = tabs_res {
+                                    let use_cached = scanner.name_cache_req.is_some();
+                                    let len = tabs.Length().unwrap_or(0);
+                                    let mut best_tab: Option<(IUIAutomationElement, i32)> = None;
+                                    for i in 0..len {
+                                        let Ok(tab_el) = tabs.GetElement(i) else { continue };
+                                        let name_res = if use_cached {
+                                            tab_el.CachedName()
+                                        } else {
+                                            tab_el.CurrentName()
+                                        };
+                                        let Ok(name) = name_res else { continue };
+                                        let sc = score_media_tab_name(
+                                            &name.to_string().to_lowercase(),
+                                            &title_lower,
+                                            &clean_title_lower,
+                                            &artist_lower,
+                                        );
+                                        if sc >= 20
+                                            && best_tab.as_ref().map(|b| sc > b.1).unwrap_or(true)
+                                        {
+                                            best_tab = Some((tab_el, sc));
+                                        }
+                                    }
+                                    if let Some((tab_el, _)) = best_tab {
+                                        let _ = activate_uia_tab(&tab_el);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                    return;
+                }
+            }
+
+            // 2. Desktop / UWP / Microsoft Store app (Spotify, Apple Music, iTunes, VLC, foobar2000, Tidal, etc.)
+            struct DesktopFind {
+                own_pid: u32,
+                raw_id_lower: String,
+                app_lower: String,
+                title_lower: String,
+                clean_title_lower: String,
+                best: Option<(HWND, i32)>,
+            }
+            unsafe extern "system" fn desktop_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let ctx = &mut *(lparam.0 as *mut DesktopFind);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == 0 || pid == ctx.own_pid {
+                    return BOOL(1);
+                }
+                let tlen = GetWindowTextLengthW(hwnd);
+                if tlen <= 0 || tlen > 300 {
+                    return BOOL(1);
+                }
+                let mut buf = [0u16; 304];
+                let copied = GetWindowTextW(hwnd, &mut buf);
+                if copied <= 0 {
+                    return BOOL(1);
+                }
+                let wtitle = String::from_utf16_lossy(&buf[..copied as usize]).to_lowercase();
+                let exe = window_exe_name(hwnd).unwrap_or_default();
+                let exe_stem = exe.trim_end_matches(".exe");
+
+                let mut score = 0i32;
+                if !exe_stem.is_empty()
+                    && exe != "applicationframehost.exe"
+                    && (ctx.raw_id_lower.contains(exe_stem)
+                        || (ctx.app_lower == "apple music" && exe_stem.contains("applemusic"))
+                        || (ctx.app_lower == "spotify" && exe_stem == "spotify"))
+                {
+                    score += 150;
+                }
+                if exe == "applicationframehost.exe"
+                    && !ctx.app_lower.is_empty()
+                    && wtitle.contains(&ctx.app_lower)
+                {
+                    score += 140;
+                }
+                if ctx.title_lower.chars().count() >= 3 && wtitle.contains(&ctx.title_lower) {
+                    score += 100;
+                } else if ctx.clean_title_lower.chars().count() >= 3
+                    && wtitle.contains(&ctx.clean_title_lower)
+                {
+                    score += 80;
+                }
+                if ctx.app_lower.chars().count() >= 3 && wtitle.contains(&ctx.app_lower) {
+                    score += 65;
+                }
+                if score >= 65 && ctx.best.as_ref().map(|b| score > b.1).unwrap_or(true) {
+                    ctx.best = Some((hwnd, score));
+                }
+                BOOL(1)
+            }
+
+            let mut dctx = DesktopFind {
+                own_pid: GetCurrentProcessId(),
+                raw_id_lower,
+                app_lower,
+                title_lower,
+                clean_title_lower,
+                best: None,
+            };
+            let _ = EnumWindows(Some(desktop_cb), LPARAM(&mut dctx as *mut _ as isize));
+            if let Some((hwnd, _)) = dctx.best {
+                bring_window_to_front(hwnd);
             }
             if com_ok {
                 CoUninitialize();
