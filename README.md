@@ -19,12 +19,25 @@
 </p>
 
 <p>
+  <a href="#-preview">Preview</a> ·
   <a href="#-download">Download</a> ·
   <a href="#-benchmarks">Benchmarks</a> ·
   <a href="#-features">Features</a> ·
   <a href="#-architecture">Architecture</a> ·
   <a href="#-build-from-source">Build From Source</a>
 </p>
+
+</div>
+
+---
+
+## 🖼️ Preview
+
+<div align="center">
+
+| **Expanded Liquid Glass Now Playing** | **Compact Idle Pill (Album Art · EQ · Clock)** |
+| :---: | :---: |
+| <img src="docs/screenshots/island-expanded.jpg" alt="Rustamic Expanded Liquid Glass Dynamic Island" width="100%" /> | <img src="docs/screenshots/island-collapsed.jpg" alt="Rustamic Compact Idle Pill" width="100%" /> |
 
 </div>
 
