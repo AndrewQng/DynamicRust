@@ -375,7 +375,10 @@ pub fn start_volume_monitor(
     latest: Arc<Mutex<VolumeState>>,
     devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
 ) {
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new()
+        .name("audio-core".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let Ok(enumerator): Result<IMMDeviceEnumerator, _> =

@@ -202,19 +202,6 @@ impl HighResTimer {
         }
         false
     }
-
-    pub fn sleep_us(&self, us: u64) {
-        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
-        if let Some(h) = self.handle {
-            if self.arm_us(us) {
-                unsafe {
-                    let _ = WaitForSingleObject(h, INFINITE);
-                }
-                return;
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_micros(us.max(1000)));
-    }
 }
 
 impl Drop for HighResTimer {

@@ -15,16 +15,16 @@ mod ui;
 use audio::{AudioDevice, VolumeState};
 use config::AppConfig;
 use media::{MediaCommand, MediaController};
-use notifications::NotificationController;
+use notifications::{NotifWake, NotificationController};
 use perf::{HighResTimer, PerfState};
 use renderer::NativeRenderer;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use system::SystemController;
 use tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
-use ui::{RectF, UiEffect, UiState, CANVAS_H, CANVAS_W};
+use ui::{UiEffect, UiState, CANVAS_H, CANVAS_W};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -35,29 +35,35 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::{
+    RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, IsWindowVisible, LoadCursorW, LoadIconW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE,
-    PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+    HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE,
+    QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_INPUT,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_MEDIA: u32 = WM_APP + 1;
 const WM_APP_VOLUME: u32 = WM_APP + 2;
 const WM_APP_STATS: u32 = WM_APP + 3;
-const WM_APP_HOVER: u32 = WM_APP + 4;
 const WM_APP_TRAY: u32 = WM_APP + 5;
 const WM_APP_AUDIO_DEVICES: u32 = WM_APP + 6;
 const WM_APP_NOTIFICATION: u32 = WM_APP + 7;
@@ -67,6 +73,7 @@ const TIMER_STUDIO_HW_ID: usize = 2;
 const TIMER_TOPMOST_ID: usize = 3;
 const TIMER_STARTUP_TRIM_ID: usize = 4;
 const TIMER_FULLSCREEN_ID: usize = 5;
+const TIMER_FALLBACK_HIT_ID: usize = 6;
 
 #[derive(Default)]
 struct DragState {
@@ -80,6 +87,7 @@ struct DragState {
 struct AppContext {
     hwnd: HWND,
     dpi: f32,
+    win_rect: RECT,
     ui: UiState,
     perf: PerfState,
     media_ctrl: MediaController,
@@ -87,9 +95,15 @@ struct AppContext {
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
-    hit_capsule: Arc<Mutex<RectF>>,
-    dragging_flag: Arc<AtomicBool>,
     drag: DragState,
+    click_through: bool,
+    cursor_in_halo: bool,
+    last_cursor_pt: Option<(i32, i32)>,
+    last_hit_check: Instant,
+    studio_timer_on: bool,
+    topmost_timer_on: bool,
+    fullscreen_timer_on: bool,
+    clock_timer_on: bool,
     pending_gpu_trim: bool,
     tray: TrayIcon,
     visible: bool,
@@ -131,9 +145,66 @@ fn get_primary_monitor_rects() -> (RECT, RECT) {
     }
 }
 
+/// Computes exact milliseconds until the next local minute boundary (:00) so the clock timer
+/// wakes ONCE per minute instead of polling every 15s!
+fn ms_until_next_minute() -> u32 {
+    unsafe {
+        let st = GetLocalTime();
+        let rem_sec = 59u32.saturating_sub(st.wSecond as u32);
+        let rem_ms = 1000u32.saturating_sub(st.wMilliseconds as u32);
+        (rem_sec * 1000 + rem_ms + 60).clamp(500, 61_000)
+    }
+}
+
+fn sync_timers(ctx: &mut AppContext) {
+    unsafe {
+        // 1. Minute-aligned clock timer (only active when show_clock is enabled!)
+        if ctx.ui.config.show_clock {
+            if !ctx.clock_timer_on {
+                let _ = SetTimer(ctx.hwnd, TIMER_CLOCK_ID, ms_until_next_minute(), None);
+                ctx.clock_timer_on = true;
+            }
+        } else if ctx.clock_timer_on {
+            let _ = KillTimer(ctx.hwnd, TIMER_CLOCK_ID);
+            ctx.clock_timer_on = false;
+        }
+
+        // 2. Studio HW stats timer (ONLY armed while Settings Studio is open!)
+        let want_studio = ctx.ui.show_studio();
+        if want_studio && !ctx.studio_timer_on {
+            let _ = SetTimer(ctx.hwnd, TIMER_STUDIO_HW_ID, 2_000, None);
+            ctx.studio_timer_on = true;
+        } else if !want_studio && ctx.studio_timer_on {
+            let _ = KillTimer(ctx.hwnd, TIMER_STUDIO_HW_ID);
+            ctx.studio_timer_on = false;
+        }
+
+        // 3. Taskbar topmost fallback timer (ONLY when expand_up / bottom-docked; EVENT_SYSTEM_FOREGROUND handles immediate clicks!)
+        let want_topmost = ctx.ui.expand_up && ctx.visible && !ctx.hidden_by_fullscreen;
+        if want_topmost && !ctx.topmost_timer_on {
+            let _ = SetTimer(ctx.hwnd, TIMER_TOPMOST_ID, 4_000, None);
+            ctx.topmost_timer_on = true;
+        } else if !want_topmost && ctx.topmost_timer_on {
+            let _ = KillTimer(ctx.hwnd, TIMER_TOPMOST_ID);
+            ctx.topmost_timer_on = false;
+        }
+
+        // 4. Fullscreen safety fallback timer (EVENT_SYSTEM_FOREGROUND handles app switch in <1ms;
+        // sparse 2.5s check catches in-window fullscreen toggles like YouTube 'F' key)
+        let want_fs = ctx.ui.config.fullscreen_auto_hide && ctx.visible;
+        if want_fs && !ctx.fullscreen_timer_on {
+            let _ = SetTimer(ctx.hwnd, TIMER_FULLSCREEN_ID, 2_500, None);
+            ctx.fullscreen_timer_on = true;
+        } else if !want_fs && ctx.fullscreen_timer_on {
+            let _ = KillTimer(ctx.hwnd, TIMER_FULLSCREEN_ID);
+            ctx.fullscreen_timer_on = false;
+        }
+    }
+}
+
 /// Positions the native canvas window for preset or custom free-drag coordinates.
-/// Returns `(phys_w, phys_h, expand_up, anchor_align)`.
-fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32, bool, u8) {
+/// Returns `(phys_w, phys_h, expand_up, anchor_align, win_rect)`.
+fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32, bool, u8, RECT) {
     let scale = (dpi / 96.0).max(1.0);
     let phys_w = (CANVAS_W * scale).round() as i32;
     let phys_h = (CANVAS_H * scale).round() as i32;
@@ -150,12 +221,16 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32, bool, u8
 
     let (final_x, final_y, expand_up, anchor_align) = match cfg.dock_position.as_str() {
         "taskbar-left" => {
-            // Sit neatly inside the empty left slot of the Windows 11 Taskbar!
             let taskbar_top = mon.bottom - taskbar_h;
             let pill_bottom = taskbar_top + (taskbar_h + pill_h_px) / 2;
             (mon.left, pill_bottom - bottom_anchor_px, true, 0u8)
         }
-        "top-left" => (mon.left, mon.top + (10.0 * scale).round() as i32 - pad_top_px, false, 0u8),
+        "top-left" => (
+            mon.left,
+            mon.top + (10.0 * scale).round() as i32 - pad_top_px,
+            false,
+            0u8,
+        ),
         "top-right" => (
             mon.right - phys_w,
             mon.top + (10.0 * scale).round() as i32 - pad_top_px,
@@ -204,7 +279,13 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32, bool, u8
             SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
     }
-    (phys_w as u32, phys_h as u32, expand_up, anchor_align)
+    let rect = RECT {
+        left: final_x,
+        top: final_y,
+        right: final_x + phys_w,
+        bottom: final_y + phys_h,
+    };
+    (phys_w as u32, phys_h as u32, expand_up, anchor_align, rect)
 }
 
 /// Finalizes a free-drag drop: saves exact screen anchor to config.json and smoothly updates
@@ -229,7 +310,6 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
     let cap_cx = (cap_left + cap_right) * 0.5;
     let cap_cy = (cap_top + cap_bottom) * 0.5;
 
-    // Clamp cleanly on-screen so user can never lose the Island off-edge
     let clamped_left = cap_left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
     let clamped_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
     let dx = clamped_left - cap_left;
@@ -263,11 +343,12 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
     };
     let _ = config::save_config(&ctx.ui.config);
 
-    // Re-anchor canvas around current capsule with ZERO visual jump!
     ctx.ui.set_anchor(expand_up, align);
     let new_cap = ctx.ui.capsule_rect;
     let new_win_x = mon.left + ((c_left - new_cap.x) * scale).round() as i32;
     let new_win_y = mon.top + ((c_top - new_cap.y) * scale).round() as i32;
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
     unsafe {
         let _ = SetWindowPos(
             ctx.hwnd,
@@ -279,9 +360,13 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
             SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
-    if let Ok(mut g) = ctx.hit_capsule.lock() {
-        *g = ctx.ui.capsule_rect;
-    }
+    ctx.win_rect = RECT {
+        left: new_win_x,
+        top: new_win_y,
+        right: new_win_x + w,
+        bottom: new_win_y + h,
+    };
+    sync_timers(ctx);
 }
 
 fn set_click_through(hwnd: HWND, ignore: bool) {
@@ -331,6 +416,133 @@ fn apply_ghost_mode(hwnd: HWND, ghost: bool) {
     }
 }
 
+/// Evaluates pointer hit-testing directly on the UI thread with ZERO background polling thread,
+/// ZERO Mutex locks, and ZERO PostMessageW hops!
+fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) {
+    if ctx.drag.active {
+        if ctx.click_through {
+            set_click_through(ctx.hwnd, false);
+            ctx.click_through = false;
+        }
+        return;
+    }
+    if !ctx.visible || ctx.hidden_by_fullscreen {
+        return;
+    }
+
+    let now = Instant::now();
+    if !force {
+        let min_us = if ctx.cursor_in_halo {
+            let hz = ctx.perf.hit_test_hz.load(Ordering::Relaxed).clamp(30, 500) as u64;
+            (1_000_000 / hz).max(1_800)
+        } else {
+            20_000 // Cap high-polling 4000Hz gaming mice to <=50 checks/sec when far from Island
+        };
+        if (now.duration_since(ctx.last_hit_check).as_micros() as u64) < min_us {
+            return;
+        }
+    }
+    ctx.last_hit_check = now;
+
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt).is_err() } {
+        return;
+    }
+    if !force && ctx.last_cursor_pt == Some((pt.x, pt.y)) {
+        return;
+    }
+    ctx.last_cursor_pt = Some((pt.x, pt.y));
+
+    let scale = (ctx.dpi as f64 / 96.0).max(1.0);
+    let halo = (140.0 * scale) as i32;
+    let wr = ctx.win_rect;
+    let in_halo = pt.x >= (wr.left - halo)
+        && pt.x <= (wr.right + halo)
+        && pt.y >= (wr.top - halo)
+        && pt.y <= (wr.bottom + halo);
+    ctx.cursor_in_halo = in_halo;
+
+    let inside = if in_halo {
+        let cap = ctx.ui.capsule_rect;
+        let lx = (pt.x - wr.left) as f64 / scale;
+        let ly = (pt.y - wr.top) as f64 / scale;
+        let pad = 2.0;
+        lx >= (cap.x as f64 - pad)
+            && lx <= ((cap.x + cap.w) as f64 + pad)
+            && ly >= (cap.y as f64 - pad)
+            && ly <= ((cap.y + cap.h) as f64 + pad)
+    } else {
+        false
+    };
+
+    let should_ignore = !inside;
+    if ctx.click_through != should_ignore {
+        set_click_through(ctx.hwnd, should_ignore);
+        ctx.click_through = should_ignore;
+        if inside {
+            ctx.ui.on_hover_enter();
+        } else {
+            ctx.ui.on_hover_leave();
+        }
+    }
+}
+
+fn check_fullscreen_state(ctx: &mut AppContext) {
+    if !ctx.visible || ctx.ui.settings_open || ctx.drag.active {
+        return;
+    }
+    let should_hide =
+        ctx.ui.config.fullscreen_auto_hide && system::is_fullscreen_app_active(ctx.hwnd);
+    if should_hide && !ctx.hidden_by_fullscreen {
+        ctx.hidden_by_fullscreen = true;
+        ctx.ui.expanded = false;
+        ctx.ui.audio_picker_open = false;
+        unsafe {
+            let _ = ShowWindow(ctx.hwnd, SW_HIDE);
+        }
+        sync_timers(ctx);
+    } else if !should_hide && ctx.hidden_by_fullscreen {
+        ctx.hidden_by_fullscreen = false;
+        unsafe {
+            let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+        }
+        ctx.ui.dirty = true;
+        sync_timers(ctx);
+    }
+}
+
+/// Event-driven WinEventHook callback fired instantly (<1ms) whenever foreground window changes:
+/// drives both Fullscreen Auto-Hide and Taskbar Topmost reinforcement with ZERO polling!
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event != EVENT_SYSTEM_FOREGROUND {
+        return;
+    }
+    APP_CTX.with(|cell| {
+        if let Some(ctx) = cell.borrow_mut().as_mut() {
+            check_fullscreen_state(ctx);
+            if ctx.visible && !ctx.hidden_by_fullscreen && ctx.ui.expand_up && !ctx.drag.active {
+                let _ = SetWindowPos(
+                    ctx.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    });
+}
+
 fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
     for eff in effects {
         match eff {
@@ -350,14 +562,18 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     .sys_ctrl
                     .privacy_flag
                     .swap(ctx.ui.config.show_privacy_dots, Ordering::Relaxed);
-                ctx.notif_ctrl
+                let prev_notif = ctx
+                    .notif_ctrl
                     .enabled_flag
-                    .store(ctx.ui.config.show_notifications, Ordering::Relaxed);
+                    .swap(ctx.ui.config.show_notifications, Ordering::Relaxed);
+                if prev_notif != ctx.ui.config.show_notifications {
+                    let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
+                }
                 if (ctx.ui.config.show_sys_stats && !prev_sys)
                     || (ctx.ui.config.show_battery && !prev_bat)
                     || (ctx.ui.config.show_privacy_dots && !prev_priv)
                 {
-                    let _ = ctx.sys_ctrl.refresh_tx.send(());
+                    ctx.sys_ctrl.trigger_refresh();
                 }
                 if !ctx.ui.config.fullscreen_auto_hide && ctx.hidden_by_fullscreen && ctx.visible {
                     ctx.hidden_by_fullscreen = false;
@@ -365,19 +581,20 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                         let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
                     }
                 }
+                sync_timers(ctx);
             }
             UiEffect::RepositionWindow => {
-                let (_, _, expand_up, align) = position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                let (_, _, expand_up, align, rect) =
+                    position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                ctx.win_rect = rect;
                 ctx.ui.set_anchor(expand_up, align);
-                if let Ok(mut g) = ctx.hit_capsule.lock() {
-                    *g = ctx.ui.capsule_rect;
-                }
+                sync_timers(ctx);
             }
             UiEffect::SetFocusable(f) => {
                 set_window_focusable(ctx.hwnd, f);
             }
             UiEffect::MediaCmd(cmd) => {
-                let _ = ctx.media_ctrl.tx.send(cmd);
+                ctx.media_ctrl.send(cmd);
             }
             UiEffect::SetVolume(lvl) => {
                 if let Ok(next) = audio::set_volume(lvl) {
@@ -405,32 +622,35 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 let hwnd_raw = ctx.hwnd.0 as isize;
                 let devs_ref = ctx.audio_devices_latest.clone();
                 let vol_ref = ctx.volume_latest.clone();
-                std::thread::spawn(move || {
-                    let _ = audio::set_default_output_device(&id);
-                    let devs = audio::list_output_devices();
-                    if let Ok(mut g) = devs_ref.lock() {
-                        *g = devs;
-                    }
-                    if let Ok(v) = audio::get_volume() {
-                        if let Ok(mut g) = vol_ref.lock() {
-                            *g = v;
+                let _ = std::thread::Builder::new()
+                    .name("audio-switch".to_string())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let _ = audio::set_default_output_device(&id);
+                        let devs = audio::list_output_devices();
+                        if let Ok(mut g) = devs_ref.lock() {
+                            *g = devs;
                         }
-                    }
-                    unsafe {
-                        let _ = PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_APP_AUDIO_DEVICES,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                        let _ = PostMessageW(
-                            HWND(hwnd_raw as *mut _),
-                            WM_APP_VOLUME,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                });
+                        if let Ok(v) = audio::get_volume() {
+                            if let Ok(mut g) = vol_ref.lock() {
+                                *g = v;
+                            }
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_APP_AUDIO_DEVICES,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_APP_VOLUME,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
             }
             UiEffect::ApplyGhostMode(on) => {
                 apply_ghost_mode(ctx.hwnd, on);
@@ -469,141 +689,18 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.notif_ctrl
                     .enabled_flag
                     .store(ctx.ui.config.show_notifications, Ordering::Relaxed);
-                let _ = ctx.sys_ctrl.refresh_tx.send(());
+                let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
+                ctx.sys_ctrl.trigger_refresh();
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
-                let (_, _, expand_up, align) = position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                let (_, _, expand_up, align, rect) =
+                    position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                ctx.win_rect = rect;
                 ctx.ui.set_anchor(expand_up, align);
-                if let Ok(mut g) = ctx.hit_capsule.lock() {
-                    *g = ctx.ui.capsule_rect;
-                }
+                sync_timers(ctx);
             }
         }
     }
-}
-
-fn start_adaptive_hit_test(
-    hwnd_raw: isize,
-    hit_capsule: Arc<Mutex<RectF>>,
-    dragging_flag: Arc<AtomicBool>,
-    target_hz: Arc<AtomicU32>,
-    running: Arc<AtomicBool>,
-) {
-    std::thread::spawn(move || {
-        let timer = HighResTimer::new();
-        let hwnd = HWND(hwnd_raw as *mut _);
-        let mut ignoring: Option<bool> = None;
-        let mut last_cursor: Option<(i32, i32)> = None;
-        let mut last_move_at = Instant::now();
-        let mut last_geom = Instant::now() - std::time::Duration::from_secs(2);
-        let mut win_rect = RECT::default();
-        let mut scale = 1.0f64;
-
-        while running.load(Ordering::Relaxed) {
-            if dragging_flag.load(Ordering::Relaxed) {
-                if ignoring != Some(false) {
-                    set_click_through(hwnd, false);
-                    ignoring = Some(false);
-                }
-                timer.sleep_us(12_000);
-                continue;
-            }
-            unsafe {
-                if !IsWindowVisible(hwnd).as_bool() {
-                    timer.sleep_us(120_000);
-                    continue;
-                }
-            }
-
-            let mut pt = POINT::default();
-            let got = unsafe { GetCursorPos(&mut pt).is_ok() };
-            if !got {
-                timer.sleep_us(20_000);
-                continue;
-            }
-
-            let now = Instant::now();
-            let moved = last_cursor != Some((pt.x, pt.y));
-            if moved {
-                last_cursor = Some((pt.x, pt.y));
-                last_move_at = now;
-            }
-
-            if now.duration_since(last_geom).as_millis() >= 250 {
-                last_geom = now;
-                unsafe {
-                    let _ = GetWindowRect(hwnd, &mut win_rect);
-                    let dpi = GetDpiForWindow(hwnd);
-                    scale = if dpi > 0 { dpi as f64 / 96.0 } else { 1.0 };
-                }
-            }
-
-            let halo = (140.0 * scale) as i32;
-            let in_halo = pt.x >= (win_rect.left - halo)
-                && pt.x <= (win_rect.right + halo)
-                && pt.y >= (win_rect.top - halo)
-                && pt.y <= (win_rect.bottom + halo);
-
-            let mut inside = false;
-            if in_halo {
-                let cap = hit_capsule
-                    .lock()
-                    .map(|g| *g)
-                    .unwrap_or(RectF {
-                        x: 220.0,
-                        y: 6.0,
-                        w: 180.0,
-                        h: 38.0,
-                    });
-                let lx = (pt.x - win_rect.left) as f64 / scale;
-                let ly = (pt.y - win_rect.top) as f64 / scale;
-                let pad = 2.0;
-                inside = lx >= (cap.x as f64 - pad)
-                    && lx <= ((cap.x + cap.w) as f64 + pad)
-                    && ly >= (cap.y as f64 - pad)
-                    && ly <= ((cap.y + cap.h) as f64 + pad);
-
-                let should_ignore = !inside;
-                if ignoring != Some(should_ignore) {
-                    set_click_through(hwnd, should_ignore);
-                    ignoring = Some(should_ignore);
-                    unsafe {
-                        let _ = PostMessageW(
-                            hwnd,
-                            WM_APP_HOVER,
-                            WPARAM(if inside { 1 } else { 0 }),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            } else if ignoring != Some(true) {
-                set_click_through(hwnd, true);
-                ignoring = Some(true);
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_APP_HOVER, WPARAM(0), LPARAM(0));
-                }
-            }
-
-            let hz = target_hz.load(Ordering::Relaxed).clamp(30, 500) as u64;
-            let active_us = (1_000_000 / hz).max(1800);
-            let idle_ms = now.duration_since(last_move_at).as_millis();
-
-            let sleep_us = if inside || (in_halo && idle_ms < 220) {
-                active_us
-            } else if in_halo {
-                active_us.max(16_000)
-            } else if idle_ms < 220 {
-                28_000
-            } else if idle_ms < 2_500 {
-                75_000
-            } else if idle_ms < 10_000 {
-                140_000
-            } else {
-                220_000 // Deep idle: ~4.5 wakes/sec -> 0.00% CPU
-            };
-            timer.sleep_us(sleep_us);
-        }
-    });
 }
 
 fn mouse_xy(lparam: LPARAM, dpi: f32) -> (f32, f32) {
@@ -620,6 +717,14 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_INPUT => {
+            APP_CTX.with(|cell| {
+                if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    evaluate_hover_from_cursor(ctx, false);
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_MOUSEMOVE => {
             APP_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
@@ -630,19 +735,28 @@ unsafe extern "system" fn wnd_proc(
                             let dy = pt.y - ctx.drag.start_cursor.y;
                             if !ctx.drag.active && (dx.abs() + dy.abs() > 5) {
                                 ctx.drag.active = true;
-                                ctx.dragging_flag.store(true, Ordering::Relaxed);
                                 ctx.ui.hover_open_at = None;
                             }
                             if ctx.drag.active {
+                                let nx = ctx.drag.start_win_x + dx;
+                                let ny = ctx.drag.start_win_y + dy;
+                                let w = ctx.win_rect.right - ctx.win_rect.left;
+                                let h = ctx.win_rect.bottom - ctx.win_rect.top;
                                 let _ = SetWindowPos(
                                     ctx.hwnd,
                                     HWND_TOPMOST,
-                                    ctx.drag.start_win_x + dx,
-                                    ctx.drag.start_win_y + dy,
+                                    nx,
+                                    ny,
                                     0,
                                     0,
                                     SWP_NOSIZE | SWP_NOACTIVATE,
                                 );
+                                ctx.win_rect = RECT {
+                                    left: nx,
+                                    top: ny,
+                                    right: nx + w,
+                                    bottom: ny + h,
+                                };
                                 return;
                             }
                         }
@@ -664,11 +778,13 @@ unsafe extern "system" fn wnd_proc(
                     let (x, y) = mouse_xy(lparam, ctx.dpi);
                     let (eff, can_drag) = ctx.ui.on_mouse_down(x, y);
                     apply_effects(ctx, eff);
+                    sync_timers(ctx);
                     if can_drag {
                         let mut pt = POINT::default();
                         let mut rc = RECT::default();
                         if GetCursorPos(&mut pt).is_ok() && GetWindowRect(ctx.hwnd, &mut rc).is_ok()
                         {
+                            ctx.win_rect = rc;
                             ctx.drag = DragState {
                                 armed: true,
                                 active: false,
@@ -689,7 +805,6 @@ unsafe extern "system" fn wnd_proc(
                     if ctx.drag.armed {
                         let was_dragging = ctx.drag.active;
                         ctx.drag = DragState::default();
-                        ctx.dragging_flag.store(false, Ordering::Relaxed);
                         if was_dragging {
                             finalize_drag_drop(ctx);
                         } else {
@@ -700,15 +815,15 @@ unsafe extern "system" fn wnd_proc(
                     let (x, _) = mouse_xy(lparam, ctx.dpi);
                     let eff = ctx.ui.on_mouse_up(x);
                     apply_effects(ctx, eff);
+                    sync_timers(ctx);
                 }
             });
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
-            // Quick gesture (inspired by V-Notch): middle-click anywhere on Island to Play / Pause!
             APP_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    let _ = ctx.media_ctrl.tx.send(MediaCommand::TogglePlay);
+                    ctx.media_ctrl.send(MediaCommand::TogglePlay);
                 }
             });
             LRESULT(0)
@@ -734,25 +849,18 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_APP_HOVER => {
-            let inside = wparam.0 != 0;
-            APP_CTX.with(|cell| {
-                if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    if inside {
-                        ctx.ui.on_hover_enter();
-                    } else {
-                        ctx.ui.on_hover_leave();
-                    }
-                }
-            });
-            LRESULT(0)
-        }
         WM_APP_MEDIA => {
             APP_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
-                    if let Ok(m) = ctx.media_ctrl.latest.lock() {
-                        let info = m.clone();
+                    if let Ok(mut m) = ctx.media_ctrl.latest.lock() {
+                        let mut info = m.clone();
+                        // Consume raw bytes immediately so `latest` holds ZERO compressed image RAM!
+                        info.thumbnail_bytes = m.thumbnail_bytes.take();
                         drop(m);
+                        if !info.has_session {
+                            ctx.ui.art = None;
+                            ctx.ui.art_id = 0;
+                        }
                         ctx.ui.on_media_update(info);
                     }
                 }
@@ -809,19 +917,43 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_POWERBROADCAST => {
+            if wparam.0 == PBT_APMPOWERSTATUSCHANGE as usize {
+                APP_CTX.with(|cell| {
+                    if let Some(ctx) = cell.borrow_mut().as_mut() {
+                        if ctx.ui.config.show_battery {
+                            let (has_battery, battery_percent, is_charging) = system::read_power();
+                            if ctx.ui.stats.has_battery != has_battery
+                                || ctx.ui.stats.battery_percent != battery_percent
+                                || ctx.ui.stats.is_charging != is_charging
+                            {
+                                ctx.ui.stats.has_battery = has_battery;
+                                ctx.ui.stats.battery_percent = battery_percent;
+                                ctx.ui.stats.is_charging = is_charging;
+                                ctx.ui.dirty = true;
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(1)
+        }
         WM_TIMER => {
             APP_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
                     if wparam.0 == TIMER_CLOCK_ID {
+                        // Re-arm for exact next minute boundary (:00) — only 1 wake/min!
+                        let _ = SetTimer(ctx.hwnd, TIMER_CLOCK_ID, ms_until_next_minute(), None);
                         ctx.ui.dirty = true;
-                    } else if wparam.0 == TIMER_STUDIO_HW_ID && ctx.ui.show_studio() {
-                        ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
-                        ctx.ui.dirty = true;
+                    } else if wparam.0 == TIMER_STUDIO_HW_ID {
+                        if ctx.ui.show_studio() {
+                            ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
+                            ctx.ui.dirty = true;
+                        } else {
+                            sync_timers(ctx);
+                        }
                     } else if wparam.0 == TIMER_STARTUP_TRIM_ID {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                            ctx.hwnd,
-                            TIMER_STARTUP_TRIM_ID,
-                        );
+                        let _ = KillTimer(ctx.hwnd, TIMER_STARTUP_TRIM_ID);
                         ctx.pending_gpu_trim = true;
                         perf::trim_process_working_set();
                         ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
@@ -831,7 +963,6 @@ unsafe extern "system" fn wnd_proc(
                         && ctx.ui.expand_up
                         && !ctx.drag.active
                     {
-                        // Keep Rustamic crisply above the Windows 11 Taskbar after Start/Taskbar clicks
                         let _ = SetWindowPos(
                             ctx.hwnd,
                             HWND_TOPMOST,
@@ -841,23 +972,10 @@ unsafe extern "system" fn wnd_proc(
                             0,
                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                         );
-                    } else if wparam.0 == TIMER_FULLSCREEN_ID
-                        && ctx.visible
-                        && !ctx.ui.settings_open
-                        && !ctx.drag.active
-                    {
-                        let should_hide = ctx.ui.config.fullscreen_auto_hide
-                            && system::is_fullscreen_app_active(ctx.hwnd);
-                        if should_hide && !ctx.hidden_by_fullscreen {
-                            ctx.hidden_by_fullscreen = true;
-                            ctx.ui.expanded = false;
-                            ctx.ui.audio_picker_open = false;
-                            let _ = ShowWindow(ctx.hwnd, SW_HIDE);
-                        } else if !should_hide && ctx.hidden_by_fullscreen {
-                            ctx.hidden_by_fullscreen = false;
-                            let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
-                            ctx.ui.dirty = true;
-                        }
+                    } else if wparam.0 == TIMER_FULLSCREEN_ID {
+                        check_fullscreen_state(ctx);
+                    } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
+                        evaluate_hover_from_cursor(ctx, true);
                     }
                 }
             });
@@ -886,6 +1004,7 @@ unsafe extern "system" fn wnd_proc(
                             ctx.ui.audio_picker_open = false;
                         }
                         ctx.ui.dirty = true;
+                        sync_timers(ctx);
                     }
                 });
             }
@@ -908,6 +1027,7 @@ unsafe extern "system" fn wnd_proc(
                                 },
                             );
                             ctx.ui.dirty = true;
+                            sync_timers(ctx);
                         }
                     });
                 }
@@ -924,6 +1044,7 @@ unsafe extern "system" fn wnd_proc(
                             ctx.ui.audio_picker_open = false;
                             ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
                             ctx.ui.dirty = true;
+                            sync_timers(ctx);
                         }
                     });
                 }
@@ -940,10 +1061,12 @@ unsafe extern "system" fn wnd_proc(
                 APP_CTX.with(|cell| {
                     if let Some(ctx) = cell.borrow_mut().as_mut() {
                         ctx.dpi = new_dpi;
-                        let (_, _, expand_up, align) =
+                        let (_, _, expand_up, align, rect) =
                             position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                        ctx.win_rect = rect;
                         ctx.ui.set_anchor(expand_up, align);
                         ctx.ui.dirty = true;
+                        sync_timers(ctx);
                     }
                 });
             }
@@ -967,7 +1090,6 @@ fn main() {
     initial_cfg.start_with_windows = system::is_start_with_windows();
     let perf_state = PerfState::new(&initial_cfg);
     let hw_profile = perf_state.profile(&initial_cfg);
-    let hit_hz_ref = perf_state.hit_test_hz.clone();
 
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let class_name = w!("DynamicRustNativeIsland");
@@ -990,8 +1112,6 @@ fn main() {
         RegisterClassExW(&wc);
     }
 
-    // WS_EX_NOREDIRECTIONBITMAP is REQUIRED on Windows 10/11 so Windows.UI.Composition
-    // HostBackdropBrush samples the real desktop wallpaper & windows underneath instead of black!
     let ex_style =
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let hwnd = unsafe {
@@ -1017,7 +1137,6 @@ fn main() {
         if d > 0 { d as f32 } else { 96.0 }
     };
 
-    // Enable native Windows 10/11 HostBackdropBrush sampling & glass frame composition!
     apply_ghost_mode(hwnd, initial_cfg.ghost_mode);
     unsafe {
         let use_host_backdrop = BOOL(1);
@@ -1036,11 +1155,36 @@ fn main() {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
 
-    let (phys_w, phys_h, init_expand_up, init_align) = position_window(hwnd, &initial_cfg, dpi);
+    let (phys_w, phys_h, init_expand_up, init_align, init_rect) =
+        position_window(hwnd, &initial_cfg, dpi);
     let mut renderer = NativeRenderer::new(hwnd, phys_w, phys_h, dpi)
         .expect("Failed to initialize Direct2D/DirectComposition GPU renderer");
 
-    // Start background native services
+    // Register Raw Input mouse sink -> 0.000% CPU, 0 wakeups when mouse is stationary!
+    let raw_input_ok = unsafe {
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+    };
+
+    // Event-driven foreground window hook (<1ms fullscreen auto-hide & taskbar topmost!)
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+
+    // Start background native services (NON-BLOCKING startup — zero duplicate sync Core Audio calls!)
     let hwnd_raw = hwnd.0 as isize;
     let media_ctrl = media::start_media_service(hwnd_raw, WM_APP_MEDIA);
     let notif_ctrl = notifications::start_notification_service(
@@ -1055,9 +1199,8 @@ fn main() {
         initial_cfg.show_battery,
         initial_cfg.show_privacy_dots,
     );
-    let volume_latest = Arc::new(Mutex::new(audio::get_volume().unwrap_or_default()));
-    let initial_devices = audio::list_output_devices();
-    let audio_devices_latest = Arc::new(Mutex::new(initial_devices.clone()));
+    let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
+    let audio_devices_latest = Arc::new(Mutex::new(Vec::<AudioDevice>::new()));
     audio::start_volume_monitor(
         hwnd_raw,
         WM_APP_VOLUME,
@@ -1067,33 +1210,21 @@ fn main() {
     );
 
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
-    ui_state.audio_devices = initial_devices;
     ui_state.set_anchor(init_expand_up, init_align);
-    let hit_capsule = Arc::new(Mutex::new(ui_state.capsule_rect));
-    let dragging_flag = Arc::new(AtomicBool::new(false));
-    let running = Arc::new(AtomicBool::new(true));
-
-    start_adaptive_hit_test(
-        hwnd_raw,
-        hit_capsule.clone(),
-        dragging_flag.clone(),
-        hit_hz_ref,
-        running.clone(),
-    );
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
 
     unsafe {
-        let _ = SetTimer(hwnd, TIMER_CLOCK_ID, 15_000, None);
-        let _ = SetTimer(hwnd, TIMER_STUDIO_HW_ID, 2_000, None);
-        let _ = SetTimer(hwnd, TIMER_TOPMOST_ID, 1_500, None);
         let _ = SetTimer(hwnd, TIMER_STARTUP_TRIM_ID, 3_000, None);
-        let _ = SetTimer(hwnd, TIMER_FULLSCREEN_ID, 600, None);
+        if !raw_input_ok {
+            let _ = SetTimer(hwnd, TIMER_FALLBACK_HIT_ID, 33, None);
+        }
     }
 
     APP_CTX.with(|cell| {
-        *cell.borrow_mut() = Some(AppContext {
+        let mut ctx = AppContext {
             hwnd,
             dpi,
+            win_rect: init_rect,
             ui: ui_state,
             perf: perf_state,
             media_ctrl,
@@ -1101,14 +1232,22 @@ fn main() {
             sys_ctrl,
             volume_latest,
             audio_devices_latest,
-            hit_capsule: hit_capsule.clone(),
-            dragging_flag,
             drag: DragState::default(),
+            click_through: true,
+            cursor_in_halo: false,
+            last_cursor_pt: None,
+            last_hit_check: Instant::now() - std::time::Duration::from_secs(1),
+            studio_timer_on: false,
+            topmost_timer_on: false,
+            fullscreen_timer_on: false,
+            clock_timer_on: false,
             pending_gpu_trim: false,
             tray: tray_icon,
             visible: true,
             hidden_by_fullscreen: false,
-        });
+        };
+        sync_timers(&mut ctx);
+        *cell.borrow_mut() = Some(ctx);
     });
 
     // Initial render before showing so there is ZERO white flash!
@@ -1138,8 +1277,7 @@ fn main() {
             }
         }
 
-        let mut should_sleep_idle = true;
-        let mut sleep_us: u64 = 0;
+        let mut wait_us: Option<u64> = None;
 
         APP_CTX.with(|cell| {
             if let Some(ctx) = cell.borrow_mut().as_mut() {
@@ -1156,64 +1294,97 @@ fn main() {
                 renderer.resize(target_pw, target_ph, ctx.dpi);
 
                 let animating = ctx.ui.is_animating();
-                if animating || ctx.ui.dirty {
+                let deadline_due = ctx
+                    .ui
+                    .next_deadline_us()
+                    .map(|us| us <= 1_000)
+                    .unwrap_or(false);
+
+                if animating || ctx.ui.dirty || deadline_due {
                     let now = Instant::now();
-                    let dt = now.duration_since(last_frame).as_secs_f32().clamp(0.001, 0.05);
+                    let dt = now
+                        .duration_since(last_frame)
+                        .as_secs_f32()
+                        .clamp(0.001, 0.05);
                     last_frame = now;
 
+                    let prev_cap = ctx.ui.capsule_rect;
                     let effects = ctx.ui.tick(dt);
                     apply_effects(ctx, effects);
 
-                    if let Ok(mut g) = ctx.hit_capsule.lock() {
-                        *g = ctx.ui.capsule_rect;
+                    // Re-verify click-through if the capsule resized under a stationary cursor
+                    let cur_cap = ctx.ui.capsule_rect;
+                    let cap_moved = (cur_cap.x - prev_cap.x).abs() > 0.5
+                        || (cur_cap.y - prev_cap.y).abs() > 0.5
+                        || (cur_cap.w - prev_cap.w).abs() > 0.5
+                        || (cur_cap.h - prev_cap.h).abs() > 0.5;
+                    if cap_moved && ctx.cursor_in_halo {
+                        evaluate_hover_from_cursor(ctx, true);
                     }
 
-                    ctx.ui.render(&mut renderer);
+                    if animating || ctx.ui.dirty {
+                        ctx.ui.render(&mut renderer);
+                    }
 
-                    // After rendering, re-check if we still need continuous frames
+                    // Schedule next wake: continuous animation budget OR single one-shot deadline sleep!
                     if ctx.ui.is_animating() {
-                        should_sleep_idle = false;
                         let target_hz = perf::resolve_fps_target(
                             ctx.perf.detected_refresh_hz,
                             ctx.ui.config.target_fps,
                         );
-                        // ALWAYS pace DirectComposition frames with HighResTimer because
-                        // CreateSwapChainForComposition::Present(1, 0) returns asynchronously!
                         let frame_budget_us = ctx.ui.desired_frame_us(target_hz);
                         let spent_us = now.elapsed().as_micros() as u64;
-                        sleep_us = frame_budget_us.saturating_sub(spent_us).max(1000);
+                        let frame_sleep = frame_budget_us.saturating_sub(spent_us).max(1000);
+                        wait_us = Some(match ctx.ui.next_deadline_us() {
+                            Some(d) => frame_sleep.min(d),
+                            None => frame_sleep,
+                        });
+                    } else if let Some(deadline_sleep) = ctx.ui.next_deadline_us() {
+                        wait_us = Some(deadline_sleep);
                     }
+                } else if let Some(deadline_sleep) = ctx.ui.next_deadline_us() {
+                    // Static deadline pending (e.g. Volume HUD or Notification banner):
+                    // 0 GPU redraws! Just sleep in kernel until the exact deadline expires!
+                    wait_us = Some(deadline_sleep);
                 }
             }
         });
 
         unsafe {
-            if should_sleep_idle {
-                // ZERO CPU USAGE: block completely in kernel until a Win32 message arrives!
-                let _ = MsgWaitForMultipleObjectsEx(
-                    Some(&[]),
-                    windows::Win32::System::Threading::INFINITE,
-                    QS_ALLINPUT,
-                    MWMO_INPUTAVAILABLE,
-                );
-                last_frame = Instant::now();
-            } else if sleep_us >= 500 {
-                if let Some(h) = frame_timer.raw_handle() {
-                    if frame_timer.arm_us(sleep_us) {
-                        let handles: [HANDLE; 1] = [h];
-                        let _ = MsgWaitForMultipleObjectsEx(
-                            Some(&handles),
-                            50,
-                            QS_ALLINPUT,
-                            MWMO_INPUTAVAILABLE,
-                        );
+            match wait_us {
+                None => {
+                    // ZERO CPU USAGE: block completely in kernel until a Win32 / Raw Input message arrives!
+                    let _ = MsgWaitForMultipleObjectsEx(
+                        Some(&[]),
+                        INFINITE,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
+                    last_frame = Instant::now();
+                }
+                Some(us) if us >= 500 => {
+                    if let Some(h) = frame_timer.raw_handle() {
+                        if frame_timer.arm_us(us) {
+                            let handles: [HANDLE; 1] = [h];
+                            let _ = MsgWaitForMultipleObjectsEx(
+                                Some(&handles),
+                                INFINITE,
+                                QS_ALLINPUT,
+                                MWMO_INPUTAVAILABLE,
+                            );
+                        }
                     }
                 }
+                _ => {}
             }
         }
     }
 
-    running.store(false, Ordering::Relaxed);
+    if !fg_hook.is_invalid() {
+        unsafe {
+            let _ = UnhookWinEvent(fg_hook);
+        }
+    }
     APP_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });

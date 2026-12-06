@@ -177,12 +177,13 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
 /// to the morphing rounded capsule geometry, composited directly underneath our Direct2D swapchain.
 pub struct CompositionBackdrop {
     _dq_controller: DispatcherQueueController,
-    _compositor: Compositor,
+    compositor: Compositor,
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
+    host_backdrop: windows::UI::Composition::CompositionBackdropBrush,
     backdrop_visual: SpriteVisual,
     clear_brush: windows::UI::Composition::CompositionEffectBrush,
-    frosted_brush: windows::UI::Composition::CompositionEffectBrush,
+    frosted_brush: Option<windows::UI::Composition::CompositionEffectBrush>,
     using_frosted: bool,
     clip_geom: CompositionRoundedRectangleGeometry,
     content_visual: SpriteVisual,
@@ -258,14 +259,11 @@ impl CompositionBackdrop {
             .map_err(|e| e.to_string())?;
             target.SetRoot(&root).map_err(|e| e.to_string())?;
 
-            // Layer 0 (Bottom): Real-time HostBackdrop with 2 optical blur profiles:
-            // - clear_brush (8.5px blur + 1.55x saturation): crystal-clear see-through Liquid Glass!
-            // - frosted_brush (20px blur + 1.35x saturation): creamy Frosted / Smoked glass!
+            // Layer 0 (Bottom): Real-time HostBackdrop with lazy frosted brush (saves a DWM GPU effect graph!)
             let host_backdrop = compositor
                 .CreateHostBackdropBrush()
                 .map_err(|e| format!("CreateHostBackdropBrush failed: {e}"))?;
             let clear_brush = build_blur_brush(&compositor, &host_backdrop, 5.5, 1.55)?;
-            let frosted_brush = build_blur_brush(&compositor, &host_backdrop, 18.0, 1.35)?;
 
             let backdrop_visual = compositor
                 .CreateSpriteVisual()
@@ -317,12 +315,13 @@ impl CompositionBackdrop {
 
             Ok(Self {
                 _dq_controller: dq_controller,
-                _compositor: compositor,
+                compositor,
                 _target: target,
                 _root: root,
+                host_backdrop,
                 backdrop_visual,
                 clear_brush,
-                frosted_brush,
+                frosted_brush: None,
                 using_frosted: false,
                 clip_geom,
                 content_visual,
@@ -334,12 +333,17 @@ impl CompositionBackdrop {
     pub fn set_frosted_mode(&mut self, frosted: bool) {
         if self.using_frosted != frosted {
             self.using_frosted = frosted;
-            let brush = if frosted {
-                &self.frosted_brush
+            if frosted {
+                if self.frosted_brush.is_none() {
+                    self.frosted_brush =
+                        build_blur_brush(&self.compositor, &self.host_backdrop, 18.0, 1.35).ok();
+                }
+                if let Some(ref fb) = self.frosted_brush {
+                    let _ = self.backdrop_visual.SetBrush(fb);
+                }
             } else {
-                &self.clear_brush
-            };
-            let _ = self.backdrop_visual.SetBrush(brush);
+                let _ = self.backdrop_visual.SetBrush(&self.clear_brush);
+            }
         }
     }
 

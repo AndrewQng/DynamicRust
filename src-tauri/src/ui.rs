@@ -138,6 +138,21 @@ pub enum UiEffect {
     ResetConfig,
 }
 
+#[derive(Default)]
+struct IdleTextMetrics {
+    clk_str: Option<String>,
+    clk_w: f32,
+    bat_str: Option<String>,
+    bat_txt_w: f32,
+    bat_w: f32,
+    sys_str: Option<String>,
+    sys_w: f32,
+    fps_str: Option<String>,
+    fps_w: f32,
+    priv_w: f32,
+    right_total: f32,
+}
+
 pub struct UiState {
     pub config: AppConfig,
     pub hardware: HardwareProfile,
@@ -170,6 +185,7 @@ pub struct UiState {
     pub eq_phase: f32,
     pub idle_measured_w: f32,
     idle_width_sig: u64,
+    idle_metrics: IdleTextMetrics,
 
     // Playback position smooth ticker
     pub display_pos_secs: f64,
@@ -235,6 +251,7 @@ impl UiState {
             eq_phase: 0.0,
             idle_measured_w: 170.0,
             idle_width_sig: 0,
+            idle_metrics: IdleTextMetrics::default(),
             display_pos_secs: 0.0,
             last_pos_tick: Instant::now(),
             seek_hold_until: None,
@@ -387,27 +404,52 @@ impl UiState {
             || (self.cur_x - tx).abs() > 0.2
     }
 
+    /// Returns true ONLY when pixels actually change every frame (springs, live EQ, FPS overlay, blinking caret).
+    /// Static deadline timers (Volume HUD, notification banner, hover/collapse delay, idle trim) do NOT spin the GPU!
     pub fn is_animating(&self) -> bool {
         let eq_active = self.media.has_session
             && self.media.is_playing
             && (self.show_now_playing() || (!self.expanded && self.config.show_media_in_idle));
 
-        let pending_timers = self.hover_open_at.is_some()
-            || self.collapse_at.is_some()
-            || self.volume_hud_until.is_some()
-            || self.notif_until.is_some();
-
-        // Only spin continuously for FPS meter when explicitly enabled (Studio idle = 0.0% CPU!)
         let fps_live = self.config.show_fps_overlay;
 
         self.is_spring_moving()
             || eq_active
-            || pending_timers
             || fps_live
             || self.focused_field.is_some()
     }
 
-    /// Returns desired frame interval in microseconds:
+    /// Returns the exact microseconds until the earliest one-shot UI deadline expires so the main loop
+    /// can sleep completely in kernel (0 GPU frames, 0% CPU) instead of redrawing static frames!
+    pub fn next_deadline_us(&self) -> Option<u64> {
+        let now = Instant::now();
+        let mut soonest: Option<Instant> = None;
+        let mut consider = |opt: Option<Instant>| {
+            if let Some(t) = opt {
+                soonest = Some(match soonest {
+                    Some(cur) => cur.min(t),
+                    None => t,
+                });
+            }
+        };
+        consider(self.hover_open_at);
+        consider(self.collapse_at);
+        consider(self.volume_hud_until);
+        if !self.hovered {
+            consider(self.notif_until);
+        }
+        consider(self.idle_trim_at);
+
+        soonest.map(|t| {
+            if t <= now {
+                500
+            } else {
+                (t.duration_since(now).as_micros() as u64).max(500)
+            }
+        })
+    }
+
+    /// Returns desired frame interval in microseconds for continuous animations only:
     /// - Full monitor Hz (e.g. 240Hz = 4166us) ONLY during spring morphs, slider drags, or FPS overlay
     /// - 24Hz/45Hz when ONLY tiny EQ bars are moving, 4Hz for blinking caret (ultra-low CPU!)
     pub fn desired_frame_us(&self, effective_hz: u32) -> u64 {
@@ -423,13 +465,6 @@ impl UiState {
             } else {
                 41_666 // 24Hz ultra-low-CPU EQ when collapsed pill
             }
-        } else if self.hover_open_at.is_some()
-            || self.collapse_at.is_some()
-            || self.volume_hud_until.is_some()
-        {
-            16_000
-        } else if self.notif_until.is_some() {
-            120_000 // Static notification banner: ultra-low CPU until auto-dismiss
         } else {
             // Caret blink only
             250_000
@@ -1154,14 +1189,33 @@ impl UiState {
     pub fn render(&mut self, r: &mut NativeRenderer) {
         self.widgets.clear();
 
-        // Decode updated album art lazily on GPU only when thumbnail_id changes
+        // Decode updated album art lazily on GPU only when thumbnail_id changes,
+        // filtering out temporary transparent-corner browser icons (Chrome/Edge logo flash!)
+        // and holding the previous artwork cleanly until real artwork arrives!
         if self.media.thumbnail_id != self.art_id {
             self.art_id = self.media.thumbnail_id;
-            self.art = self
-                .media
-                .thumbnail_bytes
-                .as_ref()
-                .and_then(|bytes| r.decode_art(bytes));
+            if let Some(bytes) = self.media.thumbnail_bytes.take() {
+                if let Some(decoded) = r.decode_art(&bytes) {
+                    let is_browser = matches!(
+                        self.media.app_name.as_str(),
+                        "Chrome"
+                            | "Edge"
+                            | "Cốc Cốc"
+                            | "Brave"
+                            | "Opera"
+                            | "Vivaldi"
+                            | "Firefox"
+                            | "Zen"
+                    );
+                    if !(is_browser && decoded.is_placeholder_icon) {
+                        self.art = Some(decoded);
+                    }
+                }
+            } else if self.media.thumbnail_id == 0 {
+                self.art = None;
+            }
+        } else if self.media.thumbnail_bytes.is_some() {
+            self.media.thumbnail_bytes = None;
         }
 
         // Measure dynamic idle pill width only when collapsed/idle inputs change (zero per-frame DirectWrite allocs!)
@@ -1253,7 +1307,7 @@ impl UiState {
         }
 
         r.pop_rect_clip();
-        r.end_frame(!self.config.uncap_fps);
+        r.end_frame_dirty(!self.config.uncap_fps, cx, cy, cw, ch);
         self.dirty = false;
     }
 
@@ -1282,58 +1336,112 @@ impl UiState {
             0.0
         };
 
-        let mut right_w = 0.0f32;
-        let mut r_items = 0;
-        if self.config.show_clock {
-            let clk = format_clock_now(self.config.clock_24h);
-            right_w += r.measure_text_width(&clk, &family, 13.0 * fscale, 600).ceil() + 2.0 * s;
-            r_items += 1;
-        }
-        if has_bat {
-            if r_items > 0 {
-                right_w += 9.0 * s;
-            }
-            let bat_txt = format!("{}%", self.stats.battery_percent);
-            right_w += 24.5 * s
-                + r.measure_text_width(&bat_txt, &family, 12.0 * fscale, 600)
-                    .ceil();
-            r_items += 1;
-        }
-        if self.config.show_sys_stats {
-            if r_items > 0 {
-                right_w += 8.0 * s;
-            }
-            let txt = format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent);
-            right_w += r.measure_text_width(&txt, &family, 11.5 * fscale, 600).ceil() + 2.0 * s;
-            r_items += 1;
-        }
-        if self.config.show_fps_overlay {
-            if r_items > 0 {
-                right_w += 8.0 * s;
-            }
+        let clk_str = if self.config.show_clock {
+            Some(format_clock_now(self.config.clock_24h))
+        } else {
+            None
+        };
+        let clk_w = clk_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, &family, 13.0 * fscale, 600).ceil() + 2.0 * s)
+            .unwrap_or(0.0);
+
+        let bat_str = if has_bat {
+            Some(format!("{}%", self.stats.battery_percent))
+        } else {
+            None
+        };
+        let bat_txt_w = bat_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, &family, 12.0 * fscale, 600).ceil())
+            .unwrap_or(0.0);
+        let bat_w = if has_bat { 24.5 * s + bat_txt_w } else { 0.0 };
+
+        let sys_str = if self.config.show_sys_stats {
+            Some(format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent))
+        } else {
+            None
+        };
+        let sys_w = sys_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, &family, 11.5 * fscale, 600).ceil() + 2.0 * s)
+            .unwrap_or(0.0);
+
+        let fps_str = if self.config.show_fps_overlay {
             let fps_val = if self.live_fps > 0 {
                 self.live_fps
             } else {
                 self.hardware.effective_fps_target
             };
-            let txt = format!("{fps_val}Hz");
-            right_w += r.measure_text_width(&txt, &family, 11.5 * fscale, 700).ceil() + 2.0 * s;
+            Some(format!("{fps_val}Hz"))
+        } else {
+            None
+        };
+        let fps_w = fps_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, &family, 11.5 * fscale, 700).ceil() + 2.0 * s)
+            .unwrap_or(0.0);
+
+        let priv_w = if has_priv {
+            let dots = (self.stats.camera_active as usize) + (self.stats.mic_active as usize);
+            dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s
+        } else {
+            0.0
+        };
+
+        let mut right_w = 0.0f32;
+        let mut r_items = 0;
+        if clk_w > 0.0 {
+            right_w += clk_w;
             r_items += 1;
         }
-        if has_priv {
+        if bat_w > 0.0 {
+            if r_items > 0 {
+                right_w += 9.0 * s;
+            }
+            right_w += bat_w;
+            r_items += 1;
+        }
+        if sys_w > 0.0 {
             if r_items > 0 {
                 right_w += 8.0 * s;
             }
-            let dots = (self.stats.camera_active as usize) + (self.stats.mic_active as usize);
-            right_w += dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s;
+            right_w += sys_w;
+            r_items += 1;
         }
+        if fps_w > 0.0 {
+            if r_items > 0 {
+                right_w += 8.0 * s;
+            }
+            right_w += fps_w;
+            r_items += 1;
+        }
+        if priv_w > 0.0 {
+            if r_items > 0 {
+                right_w += 8.0 * s;
+            }
+            right_w += priv_w;
+        }
+
+        self.idle_metrics = IdleTextMetrics {
+            clk_str,
+            clk_w,
+            bat_str,
+            bat_txt_w,
+            bat_w,
+            sys_str,
+            sys_w,
+            fps_str,
+            fps_w,
+            priv_w,
+            right_total: right_w,
+        };
 
         let left_pad = if has_media { 9.0 * s } else { 14.0 * s };
         let right_pad = if has_priv { 11.0 * s } else { 14.0 * s };
         let group_gap = 12.0 * s;
 
         let total = if has_media && has_right {
-            // Tight, optically balanced Dynamic Island width — zero wasted blank space on the left!
             (left_pad + left_w + group_gap + right_w + right_pad).ceil()
         } else if has_media {
             (left_w + 18.0 * s).ceil()
@@ -1413,104 +1521,17 @@ impl UiState {
             );
         };
 
-        let clk_str = if self.config.show_clock {
-            Some(format_clock_now(self.config.clock_24h))
-        } else {
-            None
-        };
-        let clk_w = clk_str
-            .as_ref()
-            .map(|t| r.measure_text_width(t, family, 13.0 * eff_fscale, 600).ceil() + 2.0 * s)
-            .unwrap_or(0.0);
-
-        let bat_str = if has_bat {
-            Some(format!("{}%", self.stats.battery_percent))
-        } else {
-            None
-        };
-        let bat_txt_w = bat_str
-            .as_ref()
-            .map(|t| r.measure_text_width(t, family, 12.0 * eff_fscale, 600).ceil())
-            .unwrap_or(0.0);
-        let bat_w = if has_bat {
-            24.5 * s + bat_txt_w
-        } else {
-            0.0
-        };
-
-        let sys_str = if self.config.show_sys_stats {
-            Some(format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent))
-        } else {
-            None
-        };
-        let sys_w = sys_str
-            .as_ref()
-            .map(|t| r.measure_text_width(t, family, 11.5 * eff_fscale, 600).ceil() + 2.0 * s)
-            .unwrap_or(0.0);
-
-        let fps_str = if self.config.show_fps_overlay {
-            let fps_val = if self.live_fps > 0 {
-                self.live_fps
-            } else {
-                self.hardware.effective_fps_target
-            };
-            Some(format!("{fps_val}Hz"))
-        } else {
-            None
-        };
-        let fps_w = fps_str
-            .as_ref()
-            .map(|t| r.measure_text_width(t, family, 11.5 * eff_fscale, 700).ceil() + 2.0 * s)
-            .unwrap_or(0.0);
-
-        let priv_w = if has_priv {
-            let dots = (self.stats.camera_active as usize) + (self.stats.mic_active as usize);
-            dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s
-        } else {
-            0.0
-        };
-
-        let mut right_total = 0.0f32;
-        let mut r_cnt = 0;
-        if clk_w > 0.0 {
-            right_total += clk_w;
-            r_cnt += 1;
-        }
-        if bat_w > 0.0 {
-            if r_cnt > 0 {
-                right_total += 9.0 * s;
-            }
-            right_total += bat_w;
-            r_cnt += 1;
-        }
-        if sys_w > 0.0 {
-            if r_cnt > 0 {
-                right_total += 8.0 * s;
-            }
-            right_total += sys_w;
-            r_cnt += 1;
-        }
-        if fps_w > 0.0 {
-            if r_cnt > 0 {
-                right_total += 8.0 * s;
-            }
-            right_total += fps_w;
-            r_cnt += 1;
-        }
-        if priv_w > 0.0 {
-            if r_cnt > 0 {
-                right_total += 8.0 * s;
-            }
-            right_total += priv_w;
-        }
+        // Reuse pre-measured strings & widths from `update_idle_width` (ZERO DirectWrite layout allocs/frame!)
+        let right_total = self.idle_metrics.right_total;
+        let m = &self.idle_metrics;
 
         let draw_right_group = |r: &mut NativeRenderer, mut rx: f32| {
-            if let Some(ref clk) = clk_str {
+            if let Some(ref clk) = m.clk_str {
                 r.draw_text(
                     clk,
                     rx,
                     cy,
-                    clk_w + 4.0,
+                    m.clk_w + 4.0,
                     ch,
                     family,
                     13.0 * eff_fscale,
@@ -1519,9 +1540,9 @@ impl UiState {
                     TextAlign::Left,
                     crisp,
                 );
-                rx += clk_w + 9.0 * s;
+                rx += m.clk_w + 9.0 * s;
             }
-            if let Some(ref bat) = bat_str {
+            if let Some(ref bat) = m.bat_str {
                 draw_battery_icon(
                     r,
                     rx,
@@ -1541,7 +1562,7 @@ impl UiState {
                     bat,
                     (rx + 24.5 * s).round(),
                     cy - 0.5 * s,
-                    bat_txt_w + 4.0,
+                    m.bat_txt_w + 4.0,
                     ch,
                     family,
                     12.0 * eff_fscale,
@@ -1550,14 +1571,14 @@ impl UiState {
                     TextAlign::Left,
                     crisp,
                 );
-                rx += bat_w + 9.0 * s;
+                rx += m.bat_w + 9.0 * s;
             }
-            if let Some(ref sys) = sys_str {
+            if let Some(ref sys) = m.sys_str {
                 r.draw_text(
                     sys,
                     rx,
                     cy,
-                    sys_w + 4.0,
+                    m.sys_w + 4.0,
                     ch,
                     family,
                     11.5 * eff_fscale,
@@ -1566,14 +1587,14 @@ impl UiState {
                     TextAlign::Left,
                     crisp,
                 );
-                rx += sys_w + 8.0 * s;
+                rx += m.sys_w + 8.0 * s;
             }
-            if let Some(ref fps) = fps_str {
+            if let Some(ref fps) = m.fps_str {
                 r.draw_text(
                     fps,
                     rx,
                     cy,
-                    fps_w + 4.0,
+                    m.fps_w + 4.0,
                     ch,
                     family,
                     11.5 * eff_fscale,
@@ -1582,9 +1603,9 @@ impl UiState {
                     TextAlign::Left,
                     crisp,
                 );
-                rx += fps_w + 8.0 * s;
+                rx += m.fps_w + 8.0 * s;
             }
-            if has_priv {
+            if has_priv && m.priv_w > 0.0 {
                 let mut dx = rx + 4.0 * s;
                 if self.stats.camera_active {
                     r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28));

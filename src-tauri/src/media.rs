@@ -1,10 +1,14 @@
-use std::sync::mpsc::Receiver;
+use std::hash::{Hash, Hasher};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession,
+    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    GlobalSystemMediaTransportControlsSessionMediaProperties,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
@@ -17,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, PostMessageW,
 };
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct MediaInfo {
     pub has_session: bool,
     pub is_playing: bool,
@@ -27,11 +31,27 @@ pub struct MediaInfo {
     pub app_name: String,
     pub position_secs: f64,
     pub duration_secs: f64,
-    /// Raw encoded image bytes (PNG/JPEG/WebP) decoded directly by WIC -> GPU ID2D1Bitmap (ZERO base64!)
+    /// Raw encoded image bytes (PNG/JPEG/WebP) delivered ONCE on track change and immediately released after GPU decode.
     pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
     pub thumbnail_id: u64,
     pub session_index: usize,
     pub session_count: usize,
+}
+
+impl PartialEq for MediaInfo {
+    fn eq(&self, other: &Self) -> bool {
+        self.has_session == other.has_session
+            && self.is_playing == other.is_playing
+            && self.title == other.title
+            && self.artist == other.artist
+            && self.album == other.album
+            && self.app_name == other.app_name
+            && self.position_secs == other.position_secs
+            && self.duration_secs == other.duration_secs
+            && self.thumbnail_id == other.thumbnail_id
+            && self.session_index == other.session_index
+            && self.session_count == other.session_count
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -43,9 +63,21 @@ pub enum MediaCommand {
     SwitchSession(i32),
 }
 
+enum MediaMsg {
+    Cmd(MediaCommand),
+    PropsChanged,
+    SmcEvent,
+}
+
 pub struct MediaController {
     pub latest: Arc<Mutex<MediaInfo>>,
-    pub tx: std::sync::mpsc::Sender<MediaCommand>,
+    tx: Sender<MediaMsg>,
+}
+
+impl MediaController {
+    pub fn send(&self, cmd: MediaCommand) {
+        let _ = self.tx.send(MediaMsg::Cmd(cmd));
+    }
 }
 
 fn current_winrt_ticks() -> i64 {
@@ -55,42 +87,50 @@ fn current_winrt_ticks() -> i64 {
     (dur.as_secs() as i64 + 11_644_473_600) * 10_000_000 + (dur.subsec_nanos() as i64 / 100)
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let nb = needle.as_bytes();
+    let hb = haystack.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 fn prettify_app_id(raw: &str) -> String {
-    let lower = raw.to_lowercase();
-    if lower.contains("spotify") {
+    if contains_ascii_ci(raw, "spotify") {
         return "Spotify".to_string();
     }
-    if lower.contains("coccoc") || lower.contains("browser.exe") {
+    if contains_ascii_ci(raw, "coccoc") || contains_ascii_ci(raw, "browser.exe") {
         return "Cốc Cốc".to_string();
     }
-    if lower.contains("chrome") {
+    if contains_ascii_ci(raw, "chrome") {
         return "Chrome".to_string();
     }
-    if lower.contains("msedge") || lower.contains("edge") {
+    if contains_ascii_ci(raw, "msedge") || contains_ascii_ci(raw, "edge") {
         return "Edge".to_string();
     }
-    if lower.contains("firefox") {
+    if contains_ascii_ci(raw, "firefox") {
         return "Firefox".to_string();
     }
-    if lower.contains("brave") {
+    if contains_ascii_ci(raw, "brave") {
         return "Brave".to_string();
     }
-    if lower.contains("opera") {
+    if contains_ascii_ci(raw, "opera") {
         return "Opera".to_string();
     }
-    if lower.contains("vivaldi") {
+    if contains_ascii_ci(raw, "vivaldi") {
         return "Vivaldi".to_string();
     }
-    if lower.contains("zen") {
+    if contains_ascii_ci(raw, "zen") {
         return "Zen".to_string();
     }
-    if lower.contains("vlc") {
+    if contains_ascii_ci(raw, "vlc") {
         return "VLC".to_string();
     }
-    if lower.contains("applemusic") || lower.contains("itunes") {
+    if contains_ascii_ci(raw, "applemusic") || contains_ascii_ci(raw, "itunes") {
         return "Apple Music".to_string();
     }
-    if lower.contains("youtube") {
+    if contains_ascii_ci(raw, "youtube") {
         return "YouTube".to_string();
     }
     let cleaned = raw
@@ -137,6 +177,7 @@ fn send_hardware_media_key(vk: VIRTUAL_KEY) {
 
 fn detect_youtube_window_fallback() -> Option<MediaInfo> {
     struct YtSearch {
+        buf: [u16; 256],
         found: Option<(String, String)>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -148,12 +189,11 @@ fn detect_youtube_window_fallback() -> Option<MediaInfo> {
         if len <= 8 {
             return BOOL(1);
         }
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let copied = GetWindowTextW(hwnd, &mut buf);
+        let copied = GetWindowTextW(hwnd, &mut ctx.buf);
         if copied <= 0 {
             return BOOL(1);
         }
-        let title = String::from_utf16_lossy(&buf[..copied as usize]);
+        let title = String::from_utf16_lossy(&ctx.buf[..copied as usize]);
         if let Some(pos) = title.find(" - YouTube Music") {
             let song = title[..pos].trim().to_string();
             if !song.is_empty() {
@@ -170,7 +210,10 @@ fn detect_youtube_window_fallback() -> Option<MediaInfo> {
         BOOL(1)
     }
 
-    let mut search = YtSearch { found: None };
+    let mut search = YtSearch {
+        buf: [0u16; 256],
+        found: None,
+    };
     unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut search as *mut _ as isize));
     }
@@ -191,10 +234,16 @@ fn detect_youtube_window_fallback() -> Option<MediaInfo> {
     })
 }
 
-fn read_thumbnail_bytes(
-    session: &GlobalSystemMediaTransportControlsSession,
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+fn read_thumbnail_from_props(
+    props: &GlobalSystemMediaTransportControlsSessionMediaProperties,
 ) -> Option<Arc<Vec<u8>>> {
-    let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let thumb_ref = props.Thumbnail().ok()?;
     let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
     let size = stream.Size().ok()?;
@@ -326,69 +375,215 @@ fn execute_command(
     }
 }
 
+/// Manages WinRT SMTC event subscriptions cleanly (unregisters previous tokens on session switch).
+struct WatchedSession {
+    app_id: String,
+    session: GlobalSystemMediaTransportControlsSession,
+    tok_props: Option<EventRegistrationToken>,
+    tok_playback: Option<EventRegistrationToken>,
+    tok_timeline: Option<EventRegistrationToken>,
+}
+
+impl WatchedSession {
+    fn attach(
+        app_id: String,
+        session: GlobalSystemMediaTransportControlsSession,
+        tx: &Sender<MediaMsg>,
+    ) -> Self {
+        let tx1 = tx.clone();
+        let tok_props = session
+            .MediaPropertiesChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                MediaPropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx1.send(MediaMsg::PropsChanged);
+                Ok(())
+            }))
+            .ok();
+
+        let tx2 = tx.clone();
+        let tok_playback = session
+            .PlaybackInfoChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                PlaybackInfoChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx2.send(MediaMsg::SmcEvent);
+                Ok(())
+            }))
+            .ok();
+
+        let tx3 = tx.clone();
+        let tok_timeline = session
+            .TimelinePropertiesChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                TimelinePropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx3.send(MediaMsg::SmcEvent);
+                Ok(())
+            }))
+            .ok();
+
+        Self {
+            app_id,
+            session,
+            tok_props,
+            tok_playback,
+            tok_timeline,
+        }
+    }
+}
+
+impl Drop for WatchedSession {
+    fn drop(&mut self) {
+        if let Some(tok) = self.tok_props.take() {
+            let _ = self.session.RemoveMediaPropertiesChanged(tok);
+        }
+        if let Some(tok) = self.tok_playback.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(tok);
+        }
+        if let Some(tok) = self.tok_timeline.take() {
+            let _ = self.session.RemoveTimelinePropertiesChanged(tok);
+        }
+    }
+}
+
+fn attach_manager_events(
+    mgr: &GlobalSystemMediaTransportControlsSessionManager,
+    tx: &Sender<MediaMsg>,
+) -> bool {
+    let tx1 = tx.clone();
+    let ok1 = mgr
+        .SessionsChanged(&TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSessionManager,
+            SessionsChangedEventArgs,
+        >::new(move |_, _| {
+            let _ = tx1.send(MediaMsg::SmcEvent);
+            Ok(())
+        }))
+        .is_ok();
+
+    let tx2 = tx.clone();
+    let ok2 = mgr
+        .CurrentSessionChanged(&TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSessionManager,
+            CurrentSessionChangedEventArgs,
+        >::new(move |_, _| {
+            let _ = tx2.send(MediaMsg::SmcEvent);
+            Ok(())
+        }))
+        .is_ok();
+
+    ok1 || ok2
+}
+
 fn spawn_media_thread(
     hwnd_raw: isize,
     msg_id: u32,
     latest: Arc<Mutex<MediaInfo>>,
-    rx: Receiver<MediaCommand>,
+    tx_events: Sender<MediaMsg>,
+    rx: Receiver<MediaMsg>,
 ) {
-    std::thread::spawn(move || {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+    let _ = std::thread::Builder::new()
+        .name("media-smtc".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
 
-        let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
-        let mut pinned_index: Option<usize> = None;
-        let mut cached_track_key = String::new();
-        let mut cached_thumb: Option<Arc<Vec<u8>>> = None;
-        let mut cached_thumb_id: u64 = 0;
-        let mut thumb_retries: u8 = 0;
-        let mut idle_ticks: u32 = 0;
-        let mut pending_cmd: Option<MediaCommand> = None;
+            let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
+            let mut mgr_events_ok = false;
+            let mut watched_session: Option<WatchedSession> = None;
+            let mut pinned_index: Option<usize> = None;
+            let mut cached_track_key = String::new();
+            let mut next_thumb_id: u64 = 0;
+            let mut cached_thumb_id: u64 = 0;
+            let mut cached_thumb_hash: u64 = 0;
+            let mut post_track_thumb_checks: u8 = 8;
+            let mut session_lost_at: Option<Instant> = None;
+            let mut empty_title_since: Option<Instant> = None;
+            let mut pending_msg: Option<MediaMsg> = None;
 
-        loop {
-            if manager.is_none() {
-                if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
-                    if let Ok(m) = op.get() {
-                        manager = Some(m);
+            loop {
+                if manager.is_none() {
+                    if let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                    {
+                        if let Ok(m) = op.get() {
+                            mgr_events_ok = attach_manager_events(&m, &tx_events);
+                            manager = Some(m);
+                        }
                     }
                 }
-            }
 
-            let mut had_command = false;
-            if let Some(cmd) = pending_cmd.take() {
-                execute_command(cmd, &manager, &mut pinned_index);
-                had_command = true;
-            }
-            while let Ok(cmd) = rx.try_recv() {
-                execute_command(cmd, &manager, &mut pinned_index);
-                had_command = true;
-            }
-            if had_command {
-                std::thread::sleep(Duration::from_millis(55));
-            }
+                let mut had_command = false;
+                let mut props_changed = false;
+                let mut handle_msg = |msg: MediaMsg,
+                                      mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>,
+                                      pinned: &mut Option<usize>| match msg {
+                    MediaMsg::Cmd(cmd) => {
+                        execute_command(cmd, mgr, pinned);
+                        had_command = true;
+                        props_changed = true;
+                    }
+                    MediaMsg::PropsChanged => {
+                        props_changed = true;
+                    }
+                    MediaMsg::SmcEvent => {}
+                };
 
-            let mut next_info = MediaInfo::default();
-            let mut manager_failed = false;
+                if let Some(msg) = pending_msg.take() {
+                    handle_msg(msg, &manager, &mut pinned_index);
+                }
+                while let Ok(msg) = rx.try_recv() {
+                    handle_msg(msg, &manager, &mut pinned_index);
+                }
+                if had_command {
+                    std::thread::sleep(Duration::from_millis(45));
+                }
 
-            if let Some(ref mgr) = manager {
-                match pick_session(mgr, &mut pinned_index) {
-                    Ok((Some(session), idx, count)) => {
-                        next_info.has_session = true;
-                        next_info.session_index = idx;
-                        next_info.session_count = count;
+                let mut next_info = MediaInfo::default();
+                let mut manager_failed = false;
+                let mut hold_previous_ui = false;
 
-                        if let Ok(app_id) = session.SourceAppUserModelId() {
-                            next_info.app_name = prettify_app_id(&app_id.to_string());
-                        }
-                        if let Ok(pb) = session.GetPlaybackInfo() {
-                            next_info.is_playing = pb.PlaybackStatus().ok()
-                                == Some(
-                                    GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
-                                );
-                        }
-                        if let Ok(op) = session.TryGetMediaPropertiesAsync() {
-                            if let Ok(props) = op.get() {
+                if let Some(ref mgr) = manager {
+                    match pick_session(mgr, &mut pinned_index) {
+                        Ok((Some(session), idx, count)) => {
+                            session_lost_at = None;
+                            let raw_app_id = session
+                                .SourceAppUserModelId()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default();
+
+                            // Subscribe to WinRT events for the active session (0 polling!)
+                            let need_rebind = watched_session
+                                .as_ref()
+                                .map(|w| w.app_id != raw_app_id)
+                                .unwrap_or(true);
+                            if need_rebind {
+                                drop(watched_session.take());
+                                watched_session = Some(WatchedSession::attach(
+                                    raw_app_id.clone(),
+                                    session.clone(),
+                                    &tx_events,
+                                ));
+                            }
+
+                            next_info.has_session = true;
+                            next_info.session_index = idx;
+                            next_info.session_count = count;
+                            next_info.app_name = prettify_app_id(&raw_app_id);
+
+                            if let Ok(pb) = session.GetPlaybackInfo() {
+                                next_info.is_playing = pb.PlaybackStatus().ok()
+                                    == Some(
+                                        GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+                                    );
+                            }
+                            let media_props = session
+                                .TryGetMediaPropertiesAsync()
+                                .ok()
+                                .and_then(|op| op.get().ok());
+                            if let Some(ref props) = media_props {
                                 next_info.title =
                                     props.Title().map(|s| s.to_string()).unwrap_or_default();
                                 next_info.artist =
@@ -398,116 +593,175 @@ fn spawn_media_thread(
                                     .map(|s| s.to_string())
                                     .unwrap_or_default();
                             }
-                        }
-                        if let Ok(tl) = session.GetTimelineProperties() {
-                            let start = tl.StartTime().map(|t| t.Duration).unwrap_or(0) as f64;
-                            let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0) as f64;
-                            let raw_pos = tl.Position().map(|t| t.Duration).unwrap_or(0) as f64;
-                            let dur_secs = ((end - start).max(0.0)) / 10_000_000.0;
-                            let mut pos_secs = ((raw_pos - start).max(0.0)) / 10_000_000.0;
 
-                            if next_info.is_playing && dur_secs > 0.0 {
-                                if let Ok(updated) = tl.LastUpdatedTime() {
-                                    if updated.UniversalTime > 0 {
-                                        let elapsed = (current_winrt_ticks()
-                                            - updated.UniversalTime)
-                                            as f64
-                                            / 10_000_000.0;
-                                        if elapsed > 0.0 && elapsed < dur_secs + 5.0 {
-                                            pos_secs = (pos_secs + elapsed).min(dur_secs);
+                            // Chrome/YouTube briefly creates a new SMTC session with empty title
+                            // while navigating between tracks — hold previous UI smoothly for up to 2.2s!
+                            if next_info.title.trim().is_empty() && !cached_track_key.is_empty() {
+                                let started = *empty_title_since.get_or_insert_with(Instant::now);
+                                if started.elapsed() < Duration::from_millis(2200) {
+                                    hold_previous_ui = true;
+                                }
+                            } else {
+                                empty_title_since = None;
+                            }
+
+                            if !hold_previous_ui {
+                                if let Ok(tl) = session.GetTimelineProperties() {
+                                    let start =
+                                        tl.StartTime().map(|t| t.Duration).unwrap_or(0) as f64;
+                                    let end = tl.EndTime().map(|t| t.Duration).unwrap_or(0) as f64;
+                                    let raw_pos =
+                                        tl.Position().map(|t| t.Duration).unwrap_or(0) as f64;
+                                    let dur_secs = ((end - start).max(0.0)) / 10_000_000.0;
+                                    let mut pos_secs = ((raw_pos - start).max(0.0)) / 10_000_000.0;
+
+                                    if next_info.is_playing && dur_secs > 0.0 {
+                                        if let Ok(updated) = tl.LastUpdatedTime() {
+                                            if updated.UniversalTime > 0 {
+                                                let elapsed = (current_winrt_ticks()
+                                                    - updated.UniversalTime)
+                                                    as f64
+                                                    / 10_000_000.0;
+                                                if elapsed > 0.0 && elapsed < dur_secs + 5.0 {
+                                                    pos_secs = (pos_secs + elapsed).min(dur_secs);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    next_info.duration_secs = dur_secs.floor();
+                                    next_info.position_secs = pos_secs.floor();
+                                }
+
+                                // Re-check thumbnail whenever track changes, MediaPropertiesChanged fires
+                                // (e.g. Chrome replaces temporary Chrome logo with real YouTube art!),
+                                // or during the first ~2s after switching tracks — while retaining 0 raw bytes in RAM!
+                                let key = format!(
+                                    "{}|{}|{}",
+                                    next_info.app_name, next_info.title, next_info.artist
+                                );
+                                let track_changed = key != cached_track_key;
+                                if track_changed {
+                                    cached_track_key = key;
+                                    // Do NOT clear cached_thumb_id here so UI seamlessly holds the previous
+                                    // artwork with ZERO blank gap until the new track's real artwork arrives!
+                                    post_track_thumb_checks = 0;
+                                }
+                                let should_check_thumb =
+                                    track_changed || props_changed || post_track_thumb_checks < 8;
+                                let mut fresh_thumb: Option<Arc<Vec<u8>>> = None;
+                                if should_check_thumb {
+                                    if !track_changed && post_track_thumb_checks < 8 {
+                                        post_track_thumb_checks += 1;
+                                    }
+                                    if let Some(bytes) =
+                                        media_props.as_ref().and_then(read_thumbnail_from_props)
+                                    {
+                                        let h = hash_bytes(&bytes);
+                                        if h != cached_thumb_hash {
+                                            cached_thumb_hash = h;
+                                            next_thumb_id = next_thumb_id.wrapping_add(1).max(1);
+                                            cached_thumb_id = next_thumb_id;
+                                            fresh_thumb = Some(bytes);
                                         }
                                     }
                                 }
+                                next_info.thumbnail_bytes = fresh_thumb;
+                                next_info.thumbnail_id = cached_thumb_id;
                             }
-                            next_info.duration_secs = dur_secs.floor();
-                            next_info.position_secs = pos_secs.floor();
                         }
+                        Ok((None, _, _)) => {
+                            watched_session = None;
+                            empty_title_since = None;
+                            // Grace period (2.2s): Chrome tears down the old SMTC session briefly while
+                            // navigating YouTube Video 1 -> Video 2. Hold previous track smoothly so
+                            // "Ready for Music" NEVER flashes between songs!
+                            if !cached_track_key.is_empty() {
+                                let lost = *session_lost_at.get_or_insert_with(Instant::now);
+                                if lost.elapsed() < Duration::from_millis(2200) {
+                                    hold_previous_ui = true;
+                                }
+                            }
+                            if !hold_previous_ui {
+                                session_lost_at = None;
+                                cached_track_key.clear();
+                                cached_thumb_id = 0;
+                                cached_thumb_hash = 0;
+                                post_track_thumb_checks = 8;
+                                if let Some(yt) = detect_youtube_window_fallback() {
+                                    next_info = yt;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            manager_failed = true;
+                        }
+                    }
+                }
 
-                        let key = format!(
-                            "{}|{}|{}",
-                            next_info.app_name, next_info.title, next_info.artist
+                if manager_failed {
+                    watched_session = None;
+                    manager = None;
+                    mgr_events_ok = false;
+                }
+
+                let mut changed = false;
+                if !hold_previous_ui {
+                    if let Ok(mut guard) = latest.lock() {
+                        // Preserve unread fresh thumbnail bytes if UI hasn't picked up the previous frame yet
+                        let had_pending_bytes = guard.thumbnail_id == next_info.thumbnail_id
+                            && next_info.thumbnail_bytes.is_none()
+                            && guard.thumbnail_bytes.is_some();
+                        if *guard != next_info || next_info.thumbnail_bytes.is_some() {
+                            if had_pending_bytes {
+                                next_info.thumbnail_bytes = guard.thumbnail_bytes.take();
+                            }
+                            *guard = next_info;
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            msg_id,
+                            WPARAM(0),
+                            LPARAM(0),
                         );
-                        if key != cached_track_key {
-                            cached_track_key = key;
-                            cached_thumb = read_thumbnail_bytes(&session);
-                            cached_thumb_id = if cached_thumb.is_some() {
-                                cached_thumb_id.wrapping_add(1).max(1)
-                            } else {
-                                0
-                            };
-                            thumb_retries = 0;
-                        } else if cached_thumb.is_none() && thumb_retries < 4 {
-                            thumb_retries += 1;
-                            cached_thumb = read_thumbnail_bytes(&session);
-                            if cached_thumb.is_some() {
-                                cached_thumb_id = cached_thumb_id.wrapping_add(1).max(1);
-                            }
-                        }
-                        next_info.thumbnail_bytes = cached_thumb.clone();
-                        next_info.thumbnail_id = cached_thumb_id;
-                    }
-                    Ok((None, _, _)) => {
-                        cached_track_key.clear();
-                        cached_thumb = None;
-                        cached_thumb_id = 0;
-                        thumb_retries = 0;
-                        idle_ticks = idle_ticks.wrapping_add(1);
-                        // Only scan visible windows every 2nd idle tick (~6s) to cut idle CPU wakeups
-                        if idle_ticks % 2 == 1 {
-                            if let Some(yt) = detect_youtube_window_fallback() {
-                                next_info = yt;
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        manager_failed = true;
                     }
                 }
-            }
 
-            if manager_failed {
-                manager = None;
-            }
+                // Event-driven wait: SMTC events & user commands wake us instantaneously (<2ms)!
+                // Fast check only during 2s track-transition / session-grace window.
+                let (playing, has_sess) = latest
+                    .lock()
+                    .map(|g| (g.is_playing, g.has_session))
+                    .unwrap_or((false, false));
 
-            let mut changed = false;
-            if let Ok(mut guard) = latest.lock() {
-                if *guard != next_info {
-                    *guard = next_info;
-                    changed = true;
+                let wait_ms = if hold_previous_ui || (has_sess && post_track_thumb_checks < 8) {
+                    250
+                } else if !mgr_events_ok {
+                    if playing { 1500 } else { 4000 }
+                } else if playing {
+                    10_000 // Sparse timeline drift resync; UI extrapolates smoothly & events fire instantly
+                } else if has_sess {
+                    30_000 // Paused session: 100% event-driven wake on resume/track change
+                } else {
+                    8_000 // Deep idle (only for YouTube window title fallback)
+                };
+
+                match rx.recv_timeout(Duration::from_millis(wait_ms)) {
+                    Ok(msg) => pending_msg = Some(msg),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
-            if changed {
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(hwnd_raw as *mut _),
-                        msg_id,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-
-            let (playing, has_sess) = latest
-                .lock()
-                .map(|g| (g.is_playing, g.has_session))
-                .unwrap_or((false, false));
-            let wait_ms = if playing {
-                1000 // UI smoothly extrapolates timeline locally every 250ms
-            } else if has_sess {
-                2000
-            } else {
-                3000 // Deep idle backoff when no media player is active
-            };
-            if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(wait_ms)) {
-                pending_cmd = Some(cmd);
-            }
-        }
-    });
+        });
 }
 
 pub fn start_media_service(hwnd_raw: isize, msg_id: u32) -> MediaController {
     let latest = Arc::new(Mutex::new(MediaInfo::default()));
-    let (tx, rx) = std::sync::mpsc::channel();
-    spawn_media_thread(hwnd_raw, msg_id, latest.clone(), rx);
+    let (tx, rx) = mpsc::channel();
+    spawn_media_thread(hwnd_raw, msg_id, latest.clone(), tx.clone(), rx);
     MediaController { latest, tx }
 }
