@@ -111,6 +111,38 @@ pub fn detect_monitor_refresh_hz() -> u32 {
     }
 }
 
+/// Detects the native refresh rate of the specific monitor containing `hwnd` (multi-monitor aware).
+pub fn detect_monitor_refresh_hz_for_window(hwnd: windows::Win32::Foundation::HWND) -> u32 {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    };
+
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _).as_bool() {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(
+                PCWSTR(info.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            )
+            .as_bool()
+                && (30..=1000).contains(&dm.dmDisplayFrequency)
+            {
+                return dm.dmDisplayFrequency;
+            }
+        }
+    }
+    detect_monitor_refresh_hz()
+}
+
 pub fn read_system_memory_gb() -> (f32, f32) {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     unsafe {

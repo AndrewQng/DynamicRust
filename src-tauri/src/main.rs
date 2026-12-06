@@ -31,7 +31,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -40,7 +41,8 @@ use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
-    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForMonitor, GetDpiForWindow, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK,
@@ -55,7 +57,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE,
     QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_INPUT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -129,18 +132,29 @@ fn with_ctx<R>(f: impl FnOnce(&mut AppContext) -> R) -> Option<R> {
     })
 }
 
-fn get_primary_monitor_rects() -> (RECT, RECT) {
+fn get_monitor_info_from_handle(hmon: HMONITOR, fallback_dpi: f32) -> (RECT, RECT, f32) {
     unsafe {
-        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
+        let mut dpi = if fallback_dpi >= 72.0 {
+            fallback_dpi
+        } else {
+            96.0
+        };
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x >= 72
+        {
+            dpi = dpi_x as f32;
+        }
         if GetMonitorInfoW(hmon, &mut info).as_bool() {
             let w = info.rcMonitor.right - info.rcMonitor.left;
             let h = info.rcMonitor.bottom - info.rcMonitor.top;
             if w > 0 && h > 0 {
-                return (info.rcMonitor, info.rcWork);
+                return (info.rcMonitor, info.rcWork, dpi);
             }
         }
         let w = GetSystemMetrics(SM_CXSCREEN).max(1280);
@@ -156,7 +170,26 @@ fn get_primary_monitor_rects() -> (RECT, RECT) {
             right: w,
             bottom: 1032,
         };
-        (mon, work)
+        (mon, work, dpi)
+    }
+}
+
+fn get_primary_monitor_info(fallback_dpi: f32) -> (RECT, RECT, f32) {
+    let hmon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    get_monitor_info_from_handle(hmon, fallback_dpi)
+}
+
+fn get_monitor_info_for_point(pt: POINT, fallback_dpi: f32) -> (RECT, RECT, f32) {
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    get_monitor_info_from_handle(hmon, fallback_dpi)
+}
+
+fn refresh_monitor_hz(ctx: &mut AppContext) {
+    let hz = perf::detect_monitor_refresh_hz_for_window(ctx.hwnd);
+    if hz != ctx.perf.detected_refresh_hz {
+        ctx.perf.detected_refresh_hz = hz;
+        ctx.perf.update_from_config(&ctx.ui.config);
+        ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
     }
 }
 
@@ -234,17 +267,28 @@ fn sync_timers(ctx: &mut AppContext) {
     }
 }
 
-/// Positions the native canvas window for preset or custom free-drag coordinates.
-/// Returns `(phys_w, phys_h, expand_up, anchor_align, win_rect)`.
-fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32, bool, u8, RECT) {
-    let scale = (dpi / 96.0).max(1.0);
+/// Positions the native canvas window for preset or custom free-drag coordinates on any monitor.
+/// Returns `(phys_w, phys_h, expand_up, anchor_align, win_rect, monitor_dpi)`.
+fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32, bool, u8, RECT, f32) {
+    let (mon, work, mon_dpi) = if cfg.dock_position == "custom" {
+        if let (Some(sx), Some(sy)) = (cfg.custom_screen_x, cfg.custom_screen_y) {
+            get_monitor_info_for_point(POINT { x: sx, y: sy }, fallback_dpi)
+        } else {
+            get_primary_monitor_info(fallback_dpi)
+        }
+    } else if let (Some(mx), Some(my)) = (cfg.monitor_anchor_x, cfg.monitor_anchor_y) {
+        get_monitor_info_for_point(POINT { x: mx, y: my }, fallback_dpi)
+    } else {
+        get_primary_monitor_info(fallback_dpi)
+    };
+
+    let scale = (mon_dpi / 96.0).max(1.0);
     let phys_w = (CANVAS_W * scale).round() as i32;
     let phys_h = (CANVAS_H * scale).round() as i32;
-    let (mon, work) = get_primary_monitor_rects();
     let mon_w = mon.right - mon.left;
     let mon_h = mon.bottom - mon.top;
-    let mon_w_dip = mon_w as f32 / scale;
-    let mon_h_dip = mon_h as f32 / scale;
+    let mon_w_dip = (mon_w as f32 / scale).max(320.0);
+    let mon_h_dip = (mon_h as f32 / scale).max(320.0);
 
     let taskbar_h = (mon.bottom - work.bottom).max((48.0 * scale).round() as i32);
     let pill_h_px = (38.0 * cfg.scale.clamp(0.85, 1.25) * scale).round() as i32;
@@ -269,9 +313,21 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32, bool, u8
             false,
             2u8,
         ),
-        "custom" if cfg.custom_x >= 0 && cfg.custom_y >= 0 => {
-            let cx_dip = cfg.custom_x as f32;
-            let cy_dip = cfg.custom_y as f32;
+        "custom"
+            if (cfg.custom_screen_x.is_some() && cfg.custom_screen_y.is_some())
+                || (cfg.custom_x >= 0 && cfg.custom_y >= 0) =>
+        {
+            let (raw_cx_dip, raw_cy_dip) =
+                if let (Some(sx), Some(sy)) = (cfg.custom_screen_x, cfg.custom_screen_y) {
+                    (
+                        (sx - mon.left) as f32 / scale,
+                        (sy - mon.top) as f32 / scale,
+                    )
+                } else {
+                    (cfg.custom_x as f32, cfg.custom_y as f32)
+                };
+            let cx_dip = raw_cx_dip.clamp(4.0, (mon_w_dip - 4.0).max(4.0));
+            let cy_dip = raw_cy_dip.clamp(4.0, (mon_h_dip - 4.0).max(4.0));
             let expand_up = cy_dip > (mon_h_dip * 0.5);
             let align = if cx_dip < mon_w_dip * 0.34 {
                 0u8
@@ -317,41 +373,45 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, dpi: f32) -> (u32, u32, bool, u8
         right: final_x + phys_w,
         bottom: final_y + phys_h,
     };
-    (phys_w as u32, phys_h as u32, expand_up, anchor_align, rect)
+    (phys_w as u32, phys_h as u32, expand_up, anchor_align, rect, mon_dpi)
 }
 
-/// Finalizes a free-drag drop: saves exact screen anchor to config.json and smoothly updates
-/// expand direction (up/down/left/right) without jumping a single pixel!
+/// Finalizes a free-drag drop across any connected monitor (including negative virtual coordinates,
+/// portrait monitors, and mixed-DPI setups): saves the exact virtual-screen anchor to config.json,
+/// adapts DPI & refresh rate for the target monitor, and updates expand direction without jumping.
 fn finalize_drag_drop(ctx: &mut AppContext) {
-    let scale = (ctx.dpi / 96.0).max(1.0);
+    let old_scale = (ctx.dpi / 96.0).max(1.0);
     let mut rc = RECT::default();
     unsafe {
         if GetWindowRect(ctx.hwnd, &mut rc).is_err() {
             return;
         }
     }
-    let (mon, _) = get_primary_monitor_rects();
-    let mon_w_dip = ((mon.right - mon.left) as f32 / scale).max(640.0);
-    let mon_h_dip = ((mon.bottom - mon.top) as f32 / scale).max(480.0);
 
     let cap = ctx.ui.capsule_rect;
-    let cap_left = (rc.left - mon.left) as f32 / scale + cap.x;
-    let cap_top = (rc.top - mon.top) as f32 / scale + cap.y;
-    let cap_right = cap_left + cap.w;
-    let cap_bottom = cap_top + cap.h;
-    let cap_cx = (cap_left + cap_right) * 0.5;
-    let cap_cy = (cap_top + cap_bottom) * 0.5;
+    let cap_cx_px = rc.left as f32 + (cap.x + cap.w * 0.5) * old_scale;
+    let cap_cy_px = rc.top as f32 + (cap.y + cap.h * 0.5) * old_scale;
+    let target_pt = POINT {
+        x: cap_cx_px.round() as i32,
+        y: cap_cy_px.round() as i32,
+    };
 
-    let clamped_left = cap_left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
-    let clamped_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
-    let dx = clamped_left - cap_left;
-    let dy = clamped_top - cap_top;
-    let c_left = cap_left + dx;
-    let c_top = cap_top + dy;
+    let (mon, _, new_dpi) = get_monitor_info_for_point(target_pt, ctx.dpi);
+    let new_scale = (new_dpi / 96.0).max(1.0);
+    let mon_w_dip = ((mon.right - mon.left) as f32 / new_scale).max(320.0);
+    let mon_h_dip = ((mon.bottom - mon.top) as f32 / new_scale).max(320.0);
+
+    let cap_cx_dip = (cap_cx_px - mon.left as f32) / new_scale;
+    let cap_cy_dip = (cap_cy_px - mon.top as f32) / new_scale;
+    let cap_left = cap_cx_dip - cap.w * 0.5;
+    let cap_top = cap_cy_dip - cap.h * 0.5;
+
+    let c_left = cap_left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
+    let c_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
     let c_right = c_left + cap.w;
     let c_bottom = c_top + cap.h;
-    let c_cx = cap_cx + dx;
-    let c_cy = cap_cy + dy;
+    let c_cx = c_left + cap.w * 0.5;
+    let c_cy = c_top + cap.h * 0.5;
 
     let expand_up = c_cy > mon_h_dip * 0.5;
     let align = if c_cx < mon_w_dip * 0.34 {
@@ -362,42 +422,49 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
         1u8
     };
 
+    let anchor_x_dip = match align {
+        0 => c_left,
+        2 => c_right,
+        _ => c_cx,
+    };
+    let anchor_y_dip = if expand_up { c_bottom } else { c_top };
+    let anchor_x_px = mon.left + (anchor_x_dip * new_scale).round() as i32;
+    let anchor_y_px = mon.top + (anchor_y_dip * new_scale).round() as i32;
+
     ctx.ui.config.dock_position = "custom".to_string();
-    ctx.ui.config.custom_x = match align {
-        0 => c_left.round() as i32,
-        2 => c_right.round() as i32,
-        _ => c_cx.round() as i32,
-    };
-    ctx.ui.config.custom_y = if expand_up {
-        c_bottom.round() as i32
-    } else {
-        c_top.round() as i32
-    };
+    ctx.ui.config.custom_x = anchor_x_dip.round() as i32;
+    ctx.ui.config.custom_y = anchor_y_dip.round() as i32;
+    ctx.ui.config.custom_screen_x = Some(anchor_x_px);
+    ctx.ui.config.custom_screen_y = Some(anchor_y_px);
+    ctx.ui.config.monitor_anchor_x = Some((mon.left + mon.right) / 2);
+    ctx.ui.config.monitor_anchor_y = Some((mon.top + mon.bottom) / 2);
     let _ = config::save_config(&ctx.ui.config);
 
+    ctx.dpi = new_dpi;
     ctx.ui.set_anchor(expand_up, align);
     let new_cap = ctx.ui.capsule_rect;
-    let new_win_x = mon.left + ((c_left - new_cap.x) * scale).round() as i32;
-    let new_win_y = mon.top + ((c_top - new_cap.y) * scale).round() as i32;
-    let w = rc.right - rc.left;
-    let h = rc.bottom - rc.top;
+    let new_win_x = mon.left + ((c_left - new_cap.x) * new_scale).round() as i32;
+    let new_win_y = mon.top + ((c_top - new_cap.y) * new_scale).round() as i32;
+    let new_phys_w = (CANVAS_W * new_scale).round() as i32;
+    let new_phys_h = (CANVAS_H * new_scale).round() as i32;
     unsafe {
         let _ = SetWindowPos(
             ctx.hwnd,
             HWND_TOPMOST,
             new_win_x,
             new_win_y,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
+            new_phys_w,
+            new_phys_h,
+            SWP_NOACTIVATE,
         );
     }
     ctx.win_rect = RECT {
         left: new_win_x,
         top: new_win_y,
-        right: new_win_x + w,
-        bottom: new_win_y + h,
+        right: new_win_x + new_phys_w,
+        bottom: new_win_y + new_phys_h,
     };
+    refresh_monitor_hz(ctx);
     sync_timers(ctx);
 }
 
@@ -452,7 +519,7 @@ fn apply_ghost_mode(hwnd: HWND, ghost: bool) {
 /// ZERO Mutex locks, and ZERO PostMessageW hops!
 /// Returns `true` if the cursor moved since the previous check.
 fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
-    if ctx.drag.active {
+    if ctx.drag.armed || ctx.drag.active {
         if ctx.click_through {
             set_click_through(ctx.hwnd, false);
             ctx.click_through = false;
@@ -642,10 +709,20 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 sync_timers(ctx);
             }
             UiEffect::RepositionWindow => {
-                let (_, _, expand_up, align, rect) =
+                // Keep preset dock positions on the monitor the Island currently lives on
+                if ctx.ui.config.dock_position != "custom" {
+                    let hmon = unsafe { MonitorFromWindow(ctx.hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let (mon, _, _) = get_monitor_info_from_handle(hmon, ctx.dpi);
+                    ctx.ui.config.monitor_anchor_x = Some((mon.left + mon.right) / 2);
+                    ctx.ui.config.monitor_anchor_y = Some((mon.top + mon.bottom) / 2);
+                    let _ = config::save_config(&ctx.ui.config);
+                }
+                let (_, _, expand_up, align, rect, actual_dpi) =
                     position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                ctx.dpi = actual_dpi;
                 ctx.win_rect = rect;
                 ctx.ui.set_anchor(expand_up, align);
+                refresh_monitor_hz(ctx);
                 sync_timers(ctx);
             }
             UiEffect::SetFocusable(f) => {
@@ -751,10 +828,12 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.sys_ctrl.trigger_refresh();
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
-                let (_, _, expand_up, align, rect) =
+                let (_, _, expand_up, align, rect, actual_dpi) =
                     position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                ctx.dpi = actual_dpi;
                 ctx.win_rect = rect;
                 ctx.ui.set_anchor(expand_up, align);
+                refresh_monitor_hz(ctx);
                 sync_timers(ctx);
             }
         }
@@ -1095,16 +1174,49 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CAPTURECHANGED => {
+            with_ctx(|ctx| {
+                if ctx.drag.armed {
+                    let was_dragging = ctx.drag.active;
+                    ctx.drag = DragState::default();
+                    if was_dragging {
+                        finalize_drag_drop(ctx);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            with_ctx(|ctx| {
+                if !ctx.drag.active {
+                    let (_, _, expand_up, align, rect, actual_dpi) =
+                        position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                    ctx.dpi = actual_dpi;
+                    ctx.win_rect = rect;
+                    ctx.ui.set_anchor(expand_up, align);
+                    ctx.ui.dirty = true;
+                    refresh_monitor_hz(ctx);
+                    sync_timers(ctx);
+                }
+            });
+            LRESULT(0)
+        }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             if new_dpi >= 72.0 {
                 with_ctx(|ctx| {
+                    if ctx.drag.armed || ctx.drag.active {
+                        // Never teleport or ping-pong DPI mid-drag; finalize_drag_drop applies target DPI on drop
+                        return;
+                    }
                     ctx.dpi = new_dpi;
-                    let (_, _, expand_up, align, rect) =
-                        position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                    let (_, _, expand_up, align, rect, actual_dpi) =
+                        position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
+                    ctx.dpi = actual_dpi;
                     ctx.win_rect = rect;
                     ctx.ui.set_anchor(expand_up, align);
                     ctx.ui.dirty = true;
+                    refresh_monitor_hz(ctx);
                     sync_timers(ctx);
                 });
             }
@@ -1126,8 +1238,7 @@ fn main() {
 
     let mut initial_cfg = config::load_config();
     initial_cfg.start_with_windows = system::is_start_with_windows();
-    let perf_state = PerfState::new(&initial_cfg);
-    let hw_profile = perf_state.profile(&initial_cfg);
+    let mut perf_state = PerfState::new(&initial_cfg);
 
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let class_name = w!("DynamicRustNativeIsland");
@@ -1193,9 +1304,15 @@ fn main() {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
     }
 
-    let (phys_w, phys_h, init_expand_up, init_align, init_rect) =
+    let (phys_w, phys_h, init_expand_up, init_align, init_rect, actual_dpi) =
         position_window(hwnd, &initial_cfg, dpi);
-    let mut renderer = NativeRenderer::new(hwnd, phys_w, phys_h, dpi)
+    let init_hz = perf::detect_monitor_refresh_hz_for_window(hwnd);
+    if init_hz != perf_state.detected_refresh_hz {
+        perf_state.detected_refresh_hz = init_hz;
+        perf_state.update_from_config(&initial_cfg);
+    }
+    let hw_profile = perf_state.profile(&initial_cfg);
+    let mut renderer = NativeRenderer::new(hwnd, phys_w, phys_h, actual_dpi)
         .expect("Failed to initialize Direct2D/DirectComposition GPU renderer");
 
     // Register Raw Input mouse sink -> ultra-low-latency desktop hover (hybrid watchdog handles games/Admin apps)
@@ -1258,7 +1375,7 @@ fn main() {
     APP_CTX.with(|cell| {
         let mut ctx = AppContext {
             hwnd,
-            dpi,
+            dpi: actual_dpi,
             win_rect: init_rect,
             ui: ui_state,
             perf: perf_state,

@@ -23,8 +23,12 @@ pub struct AppConfig {
     pub dock_position: String,      // "taskbar-left" | "top-center" | "top-left" | "top-right" | "custom"
     pub top_offset: i32,            // 0..60
     pub horizontal_offset: i32,     // -300..300
-    pub custom_x: i32,              // free-drag anchor X (logical DIPs, -1 = unset)
-    pub custom_y: i32,              // free-drag anchor Y (logical DIPs, -1 = unset)
+    pub custom_x: i32,              // legacy primary-monitor DIP anchor X (-1 = unset)
+    pub custom_y: i32,              // legacy primary-monitor DIP anchor Y (-1 = unset)
+    pub custom_screen_x: Option<i32>, // multi-monitor virtual-screen physical anchor X (supports negative coords)
+    pub custom_screen_y: Option<i32>, // multi-monitor virtual-screen physical anchor Y (supports negative coords)
+    pub monitor_anchor_x: Option<i32>, // virtual-screen physical X identifying the target monitor for presets
+    pub monitor_anchor_y: Option<i32>, // virtual-screen physical Y identifying the target monitor for presets
     pub scale: f32,                 // 0.85..1.25
     pub hover_to_open: bool,        // auto-expand on hover
     pub hover_open_delay_ms: u32,   // 0..1000
@@ -81,6 +85,10 @@ impl Default for AppConfig {
             horizontal_offset: 0,
             custom_x: -1,
             custom_y: -1,
+            custom_screen_x: None,
+            custom_screen_y: None,
+            monitor_anchor_x: None,
+            monitor_anchor_y: None,
             scale: 1.0,
             hover_to_open: true,
             hover_open_delay_ms: 90,
