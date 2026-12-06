@@ -100,6 +100,8 @@ struct AppContext {
     cursor_in_halo: bool,
     last_cursor_pt: Option<(i32, i32)>,
     last_hit_check: Instant,
+    last_raw_input_at: Instant,
+    hover_guard_ms: u32,
     studio_timer_on: bool,
     topmost_timer_on: bool,
     fullscreen_timer_on: bool,
@@ -198,6 +200,23 @@ fn sync_timers(ctx: &mut AppContext) {
         } else if !want_fs && ctx.fullscreen_timer_on {
             let _ = KillTimer(ctx.hwnd, TIMER_FULLSCREEN_ID);
             ctx.fullscreen_timer_on = false;
+        }
+
+        // 5. Hybrid in-game / elevated-app hover watchdog (handles games & Admin windows that block
+        // WM_INPUT via UIPI or exclusive Raw Input — 120ms when idle -> 0.00% CPU, 16ms when active!)
+        let want_guard_ms = if ctx.visible && !ctx.hidden_by_fullscreen {
+            if ctx.hover_guard_ms == 16 { 16 } else { 120 }
+        } else {
+            0
+        };
+        if want_guard_ms == 0 {
+            if ctx.hover_guard_ms != 0 {
+                let _ = KillTimer(ctx.hwnd, TIMER_FALLBACK_HIT_ID);
+                ctx.hover_guard_ms = 0;
+            }
+        } else if ctx.hover_guard_ms != want_guard_ms {
+            let _ = SetTimer(ctx.hwnd, TIMER_FALLBACK_HIT_ID, want_guard_ms, None);
+            ctx.hover_guard_ms = want_guard_ms;
         }
     }
 }
@@ -418,16 +437,17 @@ fn apply_ghost_mode(hwnd: HWND, ghost: bool) {
 
 /// Evaluates pointer hit-testing directly on the UI thread with ZERO background polling thread,
 /// ZERO Mutex locks, and ZERO PostMessageW hops!
-fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) {
+/// Returns `true` if the cursor moved since the previous check.
+fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
     if ctx.drag.active {
         if ctx.click_through {
             set_click_through(ctx.hwnd, false);
             ctx.click_through = false;
         }
-        return;
+        return false;
     }
     if !ctx.visible || ctx.hidden_by_fullscreen {
-        return;
+        return false;
     }
 
     let now = Instant::now();
@@ -439,17 +459,18 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) {
             20_000 // Cap high-polling 4000Hz gaming mice to <=50 checks/sec when far from Island
         };
         if (now.duration_since(ctx.last_hit_check).as_micros() as u64) < min_us {
-            return;
+            return false;
         }
     }
     ctx.last_hit_check = now;
 
     let mut pt = POINT::default();
     if unsafe { GetCursorPos(&mut pt).is_err() } {
-        return;
+        return false;
     }
-    if !force && ctx.last_cursor_pt == Some((pt.x, pt.y)) {
-        return;
+    let moved = ctx.last_cursor_pt != Some((pt.x, pt.y));
+    if !force && !moved {
+        return false;
     }
     ctx.last_cursor_pt = Some((pt.x, pt.y));
 
@@ -480,9 +501,35 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) {
         set_click_through(ctx.hwnd, should_ignore);
         ctx.click_through = should_ignore;
         if inside {
+            // Reinforce TOPMOST when entering Island so borderless games never steal hover/clicks
+            unsafe {
+                let _ = SetWindowPos(
+                    ctx.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             ctx.ui.on_hover_enter();
         } else {
             ctx.ui.on_hover_leave();
+        }
+    }
+    moved
+}
+
+fn set_hover_guard_ms(ctx: &mut AppContext, ms: u32) {
+    if ctx.hover_guard_ms != ms {
+        ctx.hover_guard_ms = ms;
+        unsafe {
+            if ms == 0 {
+                let _ = KillTimer(ctx.hwnd, TIMER_FALLBACK_HIT_ID);
+            } else {
+                let _ = SetTimer(ctx.hwnd, TIMER_FALLBACK_HIT_ID, ms, None);
+            }
         }
     }
 }
@@ -528,7 +575,7 @@ unsafe extern "system" fn win_event_proc(
     APP_CTX.with(|cell| {
         if let Some(ctx) = cell.borrow_mut().as_mut() {
             check_fullscreen_state(ctx);
-            if ctx.visible && !ctx.hidden_by_fullscreen && ctx.ui.expand_up && !ctx.drag.active {
+            if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active {
                 let _ = SetWindowPos(
                     ctx.hwnd,
                     HWND_TOPMOST,
@@ -720,7 +767,11 @@ unsafe extern "system" fn wnd_proc(
         WM_INPUT => {
             APP_CTX.with(|cell| {
                 if let Some(ctx) = cell.borrow_mut().as_mut() {
+                    ctx.last_raw_input_at = Instant::now();
                     evaluate_hover_from_cursor(ctx, false);
+                    if ctx.hover_guard_ms == 16 {
+                        set_hover_guard_ms(ctx, 120);
+                    }
                 }
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -975,7 +1026,21 @@ unsafe extern "system" fn wnd_proc(
                     } else if wparam.0 == TIMER_FULLSCREEN_ID {
                         check_fullscreen_state(ctx);
                     } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
-                        evaluate_hover_from_cursor(ctx, true);
+                        // Hybrid in-game / Admin-window hover guard:
+                        // If WM_INPUT is actively delivering events (normal desktop), stay relaxed at 120ms.
+                        // If WM_INPUT is blocked by a game (exclusive Raw Input / anti-cheat / Admin UIPI),
+                        // GetCursorPos still works -> boost to 16ms (60Hz) for crisp in-game hover!
+                        let raw_silent = ctx.last_raw_input_at.elapsed().as_millis() >= 150;
+                        if raw_silent || ctx.cursor_in_halo || ctx.ui.hovered {
+                            let moved = evaluate_hover_from_cursor(ctx, true);
+                            if raw_silent && (moved || ctx.cursor_in_halo || ctx.ui.hovered) {
+                                set_hover_guard_ms(ctx, 16);
+                            } else {
+                                set_hover_guard_ms(ctx, 120);
+                            }
+                        } else {
+                            set_hover_guard_ms(ctx, 120);
+                        }
                     }
                 }
             });
@@ -1160,16 +1225,16 @@ fn main() {
     let mut renderer = NativeRenderer::new(hwnd, phys_w, phys_h, dpi)
         .expect("Failed to initialize Direct2D/DirectComposition GPU renderer");
 
-    // Register Raw Input mouse sink -> 0.000% CPU, 0 wakeups when mouse is stationary!
-    let raw_input_ok = unsafe {
+    // Register Raw Input mouse sink -> ultra-low-latency desktop hover (hybrid watchdog handles games/Admin apps)
+    unsafe {
         let rid = RAWINPUTDEVICE {
             usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
             usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
             dwFlags: RIDEV_INPUTSINK,
             hwndTarget: hwnd,
         };
-        RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
-    };
+        let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+    }
 
     // Event-driven foreground window hook (<1ms fullscreen auto-hide & taskbar topmost!)
     let fg_hook = unsafe {
@@ -1215,9 +1280,6 @@ fn main() {
 
     unsafe {
         let _ = SetTimer(hwnd, TIMER_STARTUP_TRIM_ID, 3_000, None);
-        if !raw_input_ok {
-            let _ = SetTimer(hwnd, TIMER_FALLBACK_HIT_ID, 33, None);
-        }
     }
 
     APP_CTX.with(|cell| {
@@ -1237,6 +1299,8 @@ fn main() {
             cursor_in_halo: false,
             last_cursor_pt: None,
             last_hit_check: Instant::now() - std::time::Duration::from_secs(1),
+            last_raw_input_at: Instant::now() - std::time::Duration::from_secs(1),
+            hover_guard_ms: 0,
             studio_timer_on: false,
             topmost_timer_on: false,
             fullscreen_timer_on: false,

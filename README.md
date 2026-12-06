@@ -9,7 +9,7 @@
 
 <p>
   <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.0.6-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.0.6" />
+    <img src="https://img.shields.io/badge/Release-v1.0.7-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.0.7" />
   </a>
   <img src="https://img.shields.io/badge/Pure%20Rust-Win32%20%2F%20Direct2D-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Pure Rust" />
   <img src="https://img.shields.io/badge/Binary-~915%20KB-34d399?style=for-the-badge" alt="915 KB Binary" />
@@ -34,7 +34,7 @@
 
 Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly burning **60–250 MB of RAM** and **10–25% CPU** in the background while stuttering on high-refresh-rate monitors.
 
-**Rustamic (Dynamic Rust) v1.0.6** is engineered in **100% native Rust** directly on top of **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, and Win32/WinRT** — shipping as a single **~915 KB portable `.exe`** (with subsetted embedded Inter & Plus Jakarta Sans fonts and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
+**Rustamic (Dynamic Rust) v1.0.7** is engineered in **100% native Rust** directly on top of **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, and Win32/WinRT** — shipping as a single **~915 KB portable `.exe`** (with subsetted embedded Inter & Plus Jakarta Sans fonts and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
 
 ---
 
@@ -42,7 +42,7 @@ Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly bur
 
 Measured live on Windows 11 (x64, 240Hz display):
 
-| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.0.6` (Native GPU)** | Improvement |
+| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.0.7` (Native GPU)** | Improvement |
 | :--- | :---: | :---: | :---: |
 | **Standalone `.exe` Size** | `3.64 MB` *(+ Edge WebView2)* | **`~915 KB` (`0.89 MB`)** *(incl. 2 fonts)* | **~4× smaller** |
 | **Total Real RAM (Working Set)** | `~58.3 MB` *(Host + WebView2)* | **`~11 – 13 MB`** *(1 process)* | **~78% less RAM** |
@@ -59,7 +59,7 @@ Measured live on Windows 11 (x64, 240Hz display):
 - **Auto Hardware Detection**: Reads your monitor's true refresh rate via `DwmGetCompositionTimingInfo` & `EnumDisplaySettingsW`, CPU cores, and system memory at startup.
 - **Frame-Rate-Independent Spring Physics**: Critically-damped exponential transitions (`1 - e^(-k·dt)`) scale seamlessly across 60Hz, 120Hz, 144Hz, 165Hz, 240Hz, and 360Hz displays.
 - **Zero-Polling Kernel Architecture**:
-  - **Raw Input (`WM_INPUT` + `RIDEV_INPUTSINK`)** hit-testing — **0 wakeups/s** when your mouse is stationary, instant up to 360Hz tracking near the Island (with automatic rate-limiting for 4000Hz–8000Hz gaming mice).
+  - **Hybrid Raw Input (`WM_INPUT` + `RIDEV_INPUTSINK`) + In-Game Watchdog** hit-testing — **0 idle wakeups** on desktop, instant up to 360Hz tracking near the Island (with automatic rate-limiting for 4000Hz–8000Hz gaming mice), and seamless 60Hz `GetCursorPos` fallback inside games & elevated Admin windows that block `WM_INPUT` via UIPI/exclusive Raw Input.
   - **100% Event-Driven Background Services**: WinRT SMTC callbacks, WinRT `NotificationChanged`, Core Audio `IAudioEndpointVolumeCallback`, kernel `RegNotifyChangeKeyValue` for Camera/Mic privacy dots, `SetWinEventHook` for `<1ms` Fullscreen Auto-Hide, and `WM_POWERBROADCAST` for instant battery/charging updates.
   - **Demand-Driven GPU Loop**: Renders at full monitor Hz during spring morphs, drops to 24Hz/45Hz for the equalizer, skips static deadline frames completely, and blocks in `MsgWaitForMultipleObjectsEx` (**0.00% CPU**) when idle.
 - **Zero-Alloc Direct2D / DXGI Pipeline**: Cached `ID2D1LinearGradientBrush` / `ID2D1RadialGradientBrush` (0 COM allocations per frame), single-pass `ID2D1BitmapBrush` rounded artwork (no `PushLayer` offscreen targets), WIC `<=160px` album art downscaling, `IDXGIDevice3::Trim()`, and DXGI `Present1` dirty-rect composition.
@@ -123,7 +123,7 @@ flowchart LR
 
 No installation, no Node.js, and no WebView2 runtime required:
 
-1. Download **`DynamicRust-v1.0.6-windows-x64.exe`** (or **`Rustamic-1.0.6.0-x64.msix`**) from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**.
+1. Download **`DynamicRust-v1.0.7-windows-x64.exe`** (or **`Rustamic-1.0.7.0-x64.msix`**) from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**.
 2. Double-click to run immediately on **Windows 10 / 11 (x64)**.
 3. Hover the top pill to expand Media Controls, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
 
