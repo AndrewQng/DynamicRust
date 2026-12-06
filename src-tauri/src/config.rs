@@ -161,9 +161,14 @@ fn config_file_path() -> PathBuf {
 
 pub fn load_config() -> AppConfig {
     let path = config_file_path();
-    if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(parsed) = serde_json::from_str::<AppConfig>(&content) {
-            return parsed;
+    // Guard against oversized/corrupted config files (max 256 KB)
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() <= 262_144 {
+            if let Ok(content) = fs::read_to_string(&path) {
+                if let Ok(parsed) = serde_json::from_str::<AppConfig>(&content) {
+                    return parsed;
+                }
+            }
         }
     }
     let default = AppConfig::default();

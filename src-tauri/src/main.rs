@@ -973,6 +973,8 @@ fn main() {
     let class_name = w!("DynamicRustNativeIsland");
 
     unsafe {
+        // MAKEINTRESOURCEW(1) intentionally passes integer resource ID 1 as a PCWSTR pointer
+        #[allow(clippy::manual_dangling_ptr)]
         let app_icon = LoadIconW(hinstance, PCWSTR(1usize as *const u16)).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,

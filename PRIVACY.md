@@ -17,7 +17,10 @@ To provide its features, the app reads the following on your device only. None o
 | Information | Purpose |
 |---|---|
 | Currently playing media (title, artist, album art, playback position) via Windows Media Session (SMTC) | Show the "Now Playing" view and control playback |
-| System volume level and mute state | Volume HUD and volume slider |
+| System volume level, mute state, and active audio output device names (CoreAudio) | Volume HUD, volume slider, and 1-click speaker/headphone output switching |
+| Windows Toast notifications & unread social browser tab titles (Instagram, Facebook, Threads, Messenger, Zalo) | Show temporary Dynamic Island notification banners (kept in memory only while displayed, never saved or logged) |
+| Camera & Microphone active status flags (`CapabilityAccessManager` / WASAPI capture session state) | Show optional green/orange privacy dots (the app **never** accesses camera video or microphone audio) |
+| Foreground window bounds (same monitor) | Optional Fullscreen Auto-Hide during fullscreen games & videos |
 | CPU / RAM usage, battery status, display refresh rate | Optional telemetry shown inside the Island |
 | Visible browser window titles (only when no media session exists) | Fall back to detecting a playing YouTube tab |
 

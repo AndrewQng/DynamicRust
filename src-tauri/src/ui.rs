@@ -942,6 +942,7 @@ impl UiState {
         effects
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_slider_pos(
         &mut self,
         id: SliderId,
@@ -1165,11 +1166,11 @@ impl UiState {
 
         // Measure dynamic idle pill width only when collapsed/idle inputs change (zero per-frame DirectWrite allocs!)
         if !self.show_studio() {
-            let minute = (SystemTime::now()
+            let minute = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs()
-                / 60) as u64;
+                / 60;
             let sig = ((self.media.has_session as u64) << 63)
                 ^ ((self.config.show_media_in_idle as u64) << 62)
                 ^ ((self.config.show_clock as u64) << 61)
@@ -4168,8 +4169,7 @@ impl UiState {
             .unwrap_or_default()
             .as_millis()
             / 500)
-            % 2
-            == 0;
+            .is_multiple_of(2);
         let text = if focused {
             if blink {
                 format!("{}|", self.edit_buffer)
@@ -4453,7 +4453,7 @@ fn format_clock_now(is24h: bool) -> String {
             format!("{h:02}:{m:02}")
         } else {
             let suffix = if h >= 12 { "PM" } else { "AM" };
-            let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+            let h12 = if h.is_multiple_of(12) { 12 } else { h % 12 };
             format!("{h12}:{m:02} {suffix}")
         }
     }

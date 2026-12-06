@@ -98,7 +98,7 @@ fn prettify_app_id(raw: &str) -> String {
         .next()
         .unwrap_or(raw)
         .split('.')
-        .last()
+        .next_back()
         .unwrap_or(raw)
         .trim_end_matches(".exe");
     if cleaned.is_empty() {

@@ -194,7 +194,7 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
 
 /// Switches Windows default audio output device across Console, Multimedia, and Communications roles.
 pub fn set_default_output_device(device_id: &str) -> bool {
-    if device_id.is_empty() || device_id.len() >= 512 {
+    if device_id.is_empty() || device_id.len() >= 512 || device_id.contains('\0') {
         return false;
     }
     let mut wide_z: Vec<u16> = device_id.encode_utf16().collect();

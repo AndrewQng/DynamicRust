@@ -376,6 +376,7 @@ impl NativeRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_backdrop(
         &mut self,
         x: f32,
@@ -468,6 +469,7 @@ impl NativeRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_rounded_rect(
         &self,
         x: f32,
@@ -1647,7 +1649,7 @@ fn build_blurred_backdrop(
     }
 
     // 3. Gentle saturation boost (1.35x) so music video colors glow richly behind frosted glass
-    for px in buf.chunks_exact_mut(4) {
+    for px in buf.as_chunks_mut::<4>().0 {
         let b = px[0] as f32;
         let g = px[1] as f32;
         let r = px[2] as f32;

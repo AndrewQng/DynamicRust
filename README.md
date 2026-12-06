@@ -9,7 +9,7 @@
 
 <p>
   <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.0.4-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.0.4" />
+    <img src="https://img.shields.io/badge/Release-v1.0.5-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.0.5" />
   </a>
   <img src="https://img.shields.io/badge/Pure%20Rust-Win32%20%2F%20Direct2D-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Pure Rust" />
   <img src="https://img.shields.io/badge/Binary-1.6%20MB-34d399?style=for-the-badge" alt="1.6 MB Binary" />
@@ -34,7 +34,7 @@
 
 Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly burning **60–250 MB of RAM** and **10–25% CPU** in the background while stuttering on high-refresh-rate monitors.
 
-**Rustamic (Dynamic Rust) v1.0.4** is engineered in **100% native Rust** directly on top of **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, and Win32/WinRT** — shipping as a single **1.68 MB portable `.exe`** (with embedded Inter & Plus Jakarta Sans fonts and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
+**Rustamic (Dynamic Rust) v1.0.5** is engineered in **100% native Rust** directly on top of **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, and Win32/WinRT** — shipping as a single **1.68 MB portable `.exe`** (with embedded Inter & Plus Jakarta Sans fonts and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
 
 ---
 
@@ -121,7 +121,7 @@ flowchart LR
 
 No installation, no Node.js, and no WebView2 runtime required:
 
-1. Download **`DynamicRust-v1.0.4-windows-x64.exe`** (or **`Rustamic-1.0.4.0-x64.msix`**) from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**.
+1. Download **`DynamicRust-v1.0.5-windows-x64.exe`** (or **`Rustamic-1.0.5.0-x64.msix`**) from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**.
 2. Double-click to run immediately on **Windows 10 / 11 (x64)**.
 3. Hover the top pill to expand Media Controls, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
 

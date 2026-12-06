@@ -353,6 +353,7 @@ impl CompositionBackdrop {
     }
 
     /// Synchronizes the GPU Gaussian-blurred backdrop clip to the exact morphing pill rect (240Hz!).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_capsule(
         &mut self,
         x: f32,

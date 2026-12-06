@@ -235,7 +235,7 @@ fn is_windows_camera_window_visible() -> bool {
             return BOOL(1);
         }
         // Only inspect UWP ApplicationFrameWindow (typically 0-2 windows!)
-        let is_uwp = &cls[..clen as usize]
+        let is_uwp = cls[..clen as usize]
             == [
                 b'A' as u16, b'p' as u16, b'p' as u16, b'l' as u16, b'i' as u16, b'c' as u16,
                 b'a' as u16, b't' as u16, b'i' as u16, b'o' as u16, b'n' as u16, b'F' as u16,
@@ -528,14 +528,19 @@ pub fn set_start_with_windows(enable: bool) -> bool {
         }
         let ok = if enable {
             if let Ok(exe) = std::env::current_exe() {
-                let cmd = format!("\"{}\"", exe.display());
-                let mut wide: Vec<u16> = cmd.encode_utf16().collect();
-                wide.push(0);
-                let bytes = std::slice::from_raw_parts(
-                    wide.as_ptr() as *const u8,
-                    wide.len() * std::mem::size_of::<u16>(),
-                );
-                RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes)).is_ok()
+                let raw_path = exe.to_string_lossy();
+                if raw_path.is_empty() || raw_path.contains('"') || raw_path.contains('\0') {
+                    false
+                } else {
+                    let cmd = format!("\"{raw_path}\"");
+                    let mut wide: Vec<u16> = cmd.encode_utf16().collect();
+                    wide.push(0);
+                    let bytes = std::slice::from_raw_parts(
+                        wide.as_ptr() as *const u8,
+                        wide.len() * std::mem::size_of::<u16>(),
+                    );
+                    RegSetValueExW(hkey, RUN_VALUE_NAME, 0, REG_SZ, Some(bytes)).is_ok()
+                }
             } else {
                 false
             }
