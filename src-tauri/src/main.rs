@@ -1,3 +1,7 @@
+// Rustamic (Dynamic Rust)
+// Copyright (C) 2026 AndrewNg (AndrewQng) <https://github.com/AndrewQng/DynamicRust>
+// SPDX-License-Identifier: GPL-3.0-only
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;

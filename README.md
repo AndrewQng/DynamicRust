@@ -11,6 +11,9 @@
   <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
     <img src="https://img.shields.io/badge/Release-v1.1.0-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.1.0" />
   </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-GPL--3.0-ef4444?style=for-the-badge&logo=gnu&logoColor=white" alt="License GPL-3.0" />
+  </a>
   <img src="https://img.shields.io/badge/Pure%20Rust-Win32%20%2F%20Direct2D-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Pure Rust" />
   <img src="https://img.shields.io/badge/Binary-~915%20KB-34d399?style=for-the-badge" alt="915 KB Binary" />
   <img src="https://img.shields.io/badge/RAM-~11%20MB-a78bfa?style=for-the-badge" alt="11 MB RAM" />
@@ -158,13 +161,27 @@ cargo build --release --manifest-path src-tauri/Cargo.toml
 
 Output binary:
 ```text
-src-tauri/target/release/dynamic-rust.exe  (~915 KB, includes subsetted embedded Inter & Plus Jakarta Sans fonts)
+src-tauri/target/release/dynamic-rust.exe  (~1 MB, includes subsetted embedded Inter & Plus Jakarta Sans fonts)
 ```
+
+---
+
+## 📜 License & Attribution
+
+Copyright © 2026 **AndrewNg (AndrewQng)**.
+
+**Rustamic (Dynamic Rust)** is licensed under the **[GNU General Public License v3.0 (GPL-3.0-only)](LICENSE)**.
+
+If you fork, clone, modify, extend, or redistribute this project (in source or binary form), you **must**:
+1. **Credit the original author**: Preserve the [LICENSE](LICENSE) and [NOTICE](NOTICE) files and visibly attribute **AndrewNg (AndrewQng)** with a link to [github.com/AndrewQng/DynamicRust](https://github.com/AndrewQng/DynamicRust).
+2. **State your changes**: Clearly document modifications made to the original source code.
+3. **Keep it open under GPLv3**: Release any derivative work under the same **GNU GPL v3.0** license with full corresponding source code publicly available (closed-source re-packaging or re-uploading as a proprietary app is prohibited).
+4. **Respect branding**: Do not use the **Rustamic** name or official logos to impersonate the official release on the Microsoft Store or other platforms.
 
 ---
 
 <div align="center">
 
-Made with **Rust** & native **Win32 / Direct2D** — built for 240Hz+ speed and minimal RAM.
+Made with **Rust** & native **Win32 / Direct2D** by **AndrewNg (AndrewQng)** — built for 240Hz+ speed and minimal RAM.
 
 </div>
