@@ -60,6 +60,7 @@ const WM_APP_TRAY: u32 = WM_APP + 5;
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_STUDIO_HW_ID: usize = 2;
 const TIMER_TOPMOST_ID: usize = 3;
+const TIMER_STARTUP_TRIM_ID: usize = 4;
 
 #[derive(Default)]
 struct DragState {
@@ -81,6 +82,7 @@ struct AppContext {
     hit_capsule: Arc<Mutex<RectF>>,
     dragging_flag: Arc<AtomicBool>,
     drag: DragState,
+    pending_gpu_trim: bool,
     tray: TrayIcon,
     visible: bool,
 }
@@ -353,6 +355,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 }
             }
             UiEffect::TrimRam => {
+                ctx.pending_gpu_trim = true;
                 perf::trim_process_working_set();
                 ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
             }
@@ -481,11 +484,15 @@ fn start_adaptive_hit_test(
             let sleep_us = if inside || (in_halo && idle_ms < 220) {
                 active_us
             } else if in_halo {
-                active_us.max(12_000)
+                active_us.max(16_000)
             } else if idle_ms < 220 {
-                22_000
+                28_000
+            } else if idle_ms < 2_500 {
+                75_000
+            } else if idle_ms < 10_000 {
+                140_000
             } else {
-                65_000
+                220_000 // Deep idle: ~4.5 wakes/sec -> 0.00% CPU
             };
             timer.sleep_us(sleep_us);
         }
@@ -667,6 +674,14 @@ unsafe extern "system" fn wnd_proc(
                     } else if wparam.0 == TIMER_STUDIO_HW_ID && ctx.ui.show_studio() {
                         ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
                         ctx.ui.dirty = true;
+                    } else if wparam.0 == TIMER_STARTUP_TRIM_ID {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                            ctx.hwnd,
+                            TIMER_STARTUP_TRIM_ID,
+                        );
+                        ctx.pending_gpu_trim = true;
+                        perf::trim_process_working_set();
+                        ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                     } else if wparam.0 == TIMER_TOPMOST_ID
                         && ctx.visible
                         && ctx.ui.expand_up
@@ -749,6 +764,7 @@ unsafe extern "system" fn wnd_proc(
                 CMD_TRIM_RAM => {
                     APP_CTX.with(|cell| {
                         if let Some(ctx) = cell.borrow_mut().as_mut() {
+                            ctx.pending_gpu_trim = true;
                             perf::trim_process_working_set();
                             ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                             ctx.ui.dirty = true;
@@ -890,7 +906,8 @@ fn main() {
     unsafe {
         let _ = SetTimer(hwnd, TIMER_CLOCK_ID, 15_000, None);
         let _ = SetTimer(hwnd, TIMER_STUDIO_HW_ID, 2_000, None);
-        let _ = SetTimer(hwnd, TIMER_TOPMOST_ID, 900, None);
+        let _ = SetTimer(hwnd, TIMER_TOPMOST_ID, 1_500, None);
+        let _ = SetTimer(hwnd, TIMER_STARTUP_TRIM_ID, 3_000, None);
     }
 
     APP_CTX.with(|cell| {
@@ -905,6 +922,7 @@ fn main() {
             hit_capsule: hit_capsule.clone(),
             dragging_flag,
             drag: DragState::default(),
+            pending_gpu_trim: false,
             tray: tray_icon,
             visible: true,
         });
@@ -920,12 +938,6 @@ fn main() {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
-
-    // Reclaim startup working set after 3.5 seconds so RAM sits at minimal footprint
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(3500));
-        perf::trim_process_working_set();
-    });
 
     // Demand-driven 0%-idle-CPU / 240Hz-native GPU event loop!
     let frame_timer = HighResTimer::new();
@@ -948,6 +960,13 @@ fn main() {
 
         APP_CTX.with(|cell| {
             if let Some(ctx) = cell.borrow_mut().as_mut() {
+                if ctx.pending_gpu_trim {
+                    ctx.pending_gpu_trim = false;
+                    renderer.trim_gpu_memory();
+                    perf::trim_process_working_set();
+                    ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+                }
+
                 let scale = (ctx.dpi / 96.0).max(1.0);
                 let target_pw = (CANVAS_W * scale).round() as u32;
                 let target_ph = (CANVAS_H * scale).round() as u32;

@@ -10,18 +10,20 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_CAP_STYLE_ROUND, D2D1_CREATION_PROPERTIES, D2D1_DEBUG_LEVEL_NONE,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_THREADING_MODE_SINGLE_THREADED,
+    ID2D1Factory1, ID2D1GradientStopCollection, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND,
+    D2D1_CREATION_PROPERTIES, D2D1_DEBUG_LEVEL_NONE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_DEFAULT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_THREADING_MODE_SINGLE_THREADED,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -42,7 +44,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    CreateDXGIFactory2, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
     DXGI_CREATE_FACTORY_FLAGS, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -122,8 +124,31 @@ pub struct DecodedArt {
     pub tint: Rgba,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CapsuleStopKey {
+    preset_id: u8,
+    alpha_q: u8,
+    spec_q: u8,
+    is_studio: bool,
+    has_live_blur: bool,
+}
+
+/// Cached Direct2D gradient stop collections reused across 240Hz frames (ZERO per-frame COM allocs!).
+struct CapsuleStopCache {
+    key: CapsuleStopKey,
+    base: Option<ID2D1GradientStopCollection>,
+    scrim: Option<ID2D1GradientStopCollection>,
+    sheen: Option<ID2D1GradientStopCollection>,
+    caustic: Option<ID2D1GradientStopCollection>,
+    cap_fresnel: Option<ID2D1GradientStopCollection>,
+    inner_bevel: Option<ID2D1GradientStopCollection>,
+    rim: Option<ID2D1GradientStopCollection>,
+}
+
 pub struct NativeRenderer {
     _d3d_device: ID3D11Device,
+    d3d_context: ID3D11DeviceContext,
+    dxgi_device3: Option<IDXGIDevice3>,
     _d2d_device: ID2D1Device,
     d2d_factory: ID2D1Factory1,
     pub dc: ID2D1DeviceContext,
@@ -131,11 +156,13 @@ pub struct NativeRenderer {
     backdrop: Option<CompositionBackdrop>,
     dcomp_fallback: Option<(IDCompositionDevice, IDCompositionTarget, IDCompositionVisual)>,
     dwrite: IDWriteFactory,
+    fonts_loaded: bool,
     _font_loader: Option<IDWriteInMemoryFontFileLoader>,
     custom_fonts: Option<IDWriteFontCollection>,
     wic: IWICImagingFactory,
     brush: ID2D1SolidColorBrush,
     round_stroke: Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
+    capsule_stops: Option<CapsuleStopCache>,
     format_cache: HashMap<TextFormatKey, IDWriteTextFormat>,
     pub phys_w: u32,
     pub phys_h: u32,
@@ -153,6 +180,7 @@ impl NativeRenderer {
     pub fn new(hwnd: HWND, phys_w: u32, phys_h: u32, dpi: f32) -> Result<Self, String> {
         unsafe {
             let mut d3d_device = None;
+            let mut d3d_context = None;
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
@@ -162,13 +190,15 @@ impl NativeRenderer {
                 D3D11_SDK_VERSION,
                 Some(&mut d3d_device),
                 None,
-                None,
+                Some(&mut d3d_context),
             )
             .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
             let d3d_device = d3d_device.ok_or("No D3D11 device")?;
+            let d3d_context = d3d_context.ok_or("No D3D11 immediate context")?;
             let dxgi_device: IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| format!("Cast IDXGIDevice failed: {e}"))?;
+            let dxgi_device3: Option<IDXGIDevice3> = d3d_device.cast().ok();
 
             let d2d_device = D2D1CreateDevice(
                 &dxgi_device,
@@ -246,9 +276,6 @@ impl NativeRenderer {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
 
-            // Load embedded SIL OFL fonts (Inter & Plus Jakarta Sans) directly into DirectWrite RAM
-            let (_font_loader, custom_fonts) = load_embedded_fonts(&dwrite);
-
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                     .map_err(|e| format!("CoCreateInstance WIC failed: {e}"))?;
@@ -270,6 +297,8 @@ impl NativeRenderer {
 
             let mut renderer = Self {
                 _d3d_device: d3d_device,
+                d3d_context,
+                dxgi_device3,
                 _d2d_device: d2d_device,
                 d2d_factory,
                 dc,
@@ -277,11 +306,13 @@ impl NativeRenderer {
                 backdrop,
                 dcomp_fallback,
                 dwrite,
-                _font_loader,
-                custom_fonts,
+                fonts_loaded: false,
+                _font_loader: None,
+                custom_fonts: None,
                 wic,
                 brush,
                 round_stroke,
+                capsule_stops: None,
                 format_cache: HashMap::new(),
                 phys_w,
                 phys_h,
@@ -360,6 +391,28 @@ impl NativeRenderer {
             let frosted = preset == "frosted" || preset == "smoked";
             b.set_frosted_mode(frosted);
             b.update_capsule(x, y, w, h, r, scale, opacity);
+        }
+    }
+
+    /// Releases Direct2D caches, clears D3D11 immediate context bindings, and calls IDXGIDevice3::Trim()
+    /// to reclaim GPU staging buffers & driver working-set RAM when idle (Microsoft Learn best practice).
+    pub fn trim_gpu_memory(&mut self) {
+        self.format_cache.clear();
+        self.capsule_stops = None;
+        unsafe {
+            self.d3d_context.ClearState();
+            if let Some(ref dxgi3) = self.dxgi_device3 {
+                dxgi3.Trim();
+            }
+        }
+    }
+
+    fn ensure_embedded_fonts(&mut self) {
+        if !self.fonts_loaded {
+            self.fonts_loaded = true;
+            let (loader, col) = load_embedded_fonts(&self.dwrite);
+            self._font_loader = loader;
+            self.custom_fonts = col;
         }
     }
 
@@ -526,10 +579,149 @@ impl NativeRenderer {
         }
     }
 
-    /// Draws the signature multi-layer Apple Liquid Glass capsule purely on GPU via Direct2D!
+    fn ensure_capsule_stops(
+        &mut self,
+        preset: &str,
+        glass_alpha: f32,
+        specular: f32,
+        is_studio: bool,
+    ) {
+        let has_live_blur = self.backdrop.is_some();
+        let preset_id = match preset {
+            "frosted" => 1u8,
+            "smoked" => 2u8,
+            "crystal" => 3u8,
+            _ => 0u8,
+        };
+        let alpha = glass_alpha.clamp(0.20, 0.92);
+        let spec = specular.clamp(0.0, 1.0);
+        let key = CapsuleStopKey {
+            preset_id,
+            alpha_q: (alpha * 100.0).round() as u8,
+            spec_q: (spec * 100.0).round() as u8,
+            is_studio,
+            has_live_blur,
+        };
+        if self.capsule_stops.as_ref().map(|c| c.key) == Some(key) {
+            return;
+        }
+
+        let studio_floor = if is_studio { 0.05 } else { 0.0 };
+        let is_liquid = preset_id == 0;
+        let boost = if is_liquid { 1.35 } else { 1.0 };
+
+        let (c_top, c_mid, c_bot) = match preset_id {
+            1 => (
+                Rgba::u8(48, 60, 80, (alpha * 0.62 + 0.14 + studio_floor).min(0.88)),
+                Rgba::u8(28, 36, 52, (alpha * 0.68 + 0.16 + studio_floor).min(0.90)),
+                Rgba::u8(20, 26, 38, (alpha * 0.72 + 0.18 + studio_floor).min(0.92)),
+            ),
+            2 => (
+                Rgba::u8(16, 18, 26, (alpha * 0.76 + 0.28).min(0.95)),
+                Rgba::u8(9, 11, 17, (alpha * 0.82 + 0.30).min(0.96)),
+                Rgba::u8(5, 7, 11, (alpha * 0.86 + 0.32).min(0.97)),
+            ),
+            3 => (
+                Rgba::u8(190, 224, 255, (alpha * 0.22 + studio_floor * 0.6).clamp(0.05, 0.34)),
+                Rgba::u8(24, 38, 60, (alpha * 0.30 + studio_floor).clamp(0.08, 0.48)),
+                Rgba::u8(160, 220, 255, (alpha * 0.24 + studio_floor * 0.6).clamp(0.06, 0.36)),
+            ),
+            _ => {
+                let t = ((alpha - 0.20) / 0.68).clamp(0.0, 1.0);
+                let mid_a = if has_live_blur {
+                    (0.10 + t * 0.44 + studio_floor).clamp(0.10, 0.62)
+                } else {
+                    (0.32 + t * 0.48 + studio_floor).clamp(0.32, 0.86)
+                };
+                (
+                    Rgba::u8(185, 224, 255, (mid_a * 0.46).clamp(0.06, 0.32)),
+                    Rgba::u8(14, 22, 36, mid_a),
+                    Rgba::u8(145, 212, 255, (mid_a * 0.50).clamp(0.07, 0.34)),
+                )
+            }
+        };
+
+        let mk = |stops: &[D2D1_GRADIENT_STOP]| -> Option<ID2D1GradientStopCollection> {
+            unsafe {
+                ID2D1RenderTarget::CreateGradientStopCollection(
+                    &self.dc,
+                    stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )
+                .ok()
+            }
+        };
+
+        let base = mk(&[
+            D2D1_GRADIENT_STOP { position: 0.0, color: c_top.to_d2d() },
+            D2D1_GRADIENT_STOP { position: if is_liquid { 0.42 } else { 0.55 }, color: c_mid.to_d2d() },
+            D2D1_GRADIENT_STOP { position: 1.0, color: c_bot.to_d2d() },
+        ]);
+
+        let scrim_top = if is_liquid || preset_id == 3 { 0.08 } else { 0.22 };
+        let scrim_bot = if is_liquid || preset_id == 3 { 0.22 } else { 0.44 };
+        let scrim = mk(&[
+            D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::u8(8, 12, 22, scrim_top).to_d2d() },
+            D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::u8(6, 10, 18, scrim_bot).to_d2d() },
+        ]);
+
+        let (sheen, caustic, cap_fresnel, inner_bevel, rim) = if spec > 0.02 {
+            let s = mk(&[
+                D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, (0.28 * spec * boost).min(0.46)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.42, color: Rgba::u8(175, 228, 255, (0.09 * spec * boost).min(0.18)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d() },
+            ]);
+            let (ca, cf, ib) = if is_liquid || preset_id == 3 {
+                (
+                    mk(&[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::u8(215, 244, 255, (0.32 * spec).min(0.38)).to_d2d() },
+                        D2D1_GRADIENT_STOP { position: 0.50, color: Rgba::u8(150, 218, 255, (0.10 * spec).min(0.14)).to_d2d() },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d() },
+                    ]),
+                    mk(&[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::u8(230, 246, 255, (0.28 * spec).min(0.32)).to_d2d() },
+                        D2D1_GRADIENT_STOP { position: 0.55, color: Rgba::u8(165, 224, 255, (0.07 * spec).min(0.10)).to_d2d() },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d() },
+                    ]),
+                    mk(&[
+                        D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, 0.28 * spec).to_d2d() },
+                        D2D1_GRADIENT_STOP { position: 0.5, color: Rgba::u8(12, 22, 38, 0.14 * spec).to_d2d() },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::u8(210, 240, 255, 0.34 * spec).to_d2d() },
+                    ]),
+                )
+            } else {
+                (None, None, None)
+            };
+            let rm = mk(&[
+                D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, (0.78 * spec * boost).min(0.95)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.28, color: Rgba::u8(168, 232, 255, (0.36 * spec * boost).min(0.55)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.54, color: Rgba::new(1.0, 1.0, 1.0, (0.14 * spec).min(0.22)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.78, color: Rgba::u8(255, 218, 200, (0.26 * spec * boost).min(0.40)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::u8(226, 246, 255, (0.68 * spec * boost).min(0.88)).to_d2d() },
+            ]);
+            (s, ca, cf, ib, rm)
+        } else {
+            (None, None, None, None, None)
+        };
+
+        self.capsule_stops = Some(CapsuleStopCache {
+            key,
+            base,
+            scrim,
+            sheen,
+            caustic,
+            cap_fresnel,
+            inner_bevel,
+            rim,
+        });
+    }
+
+    /// Draws the signature multi-layer Liquid Glass capsule purely on GPU via Direct2D
+    /// using cached GradientStopCollections (ZERO per-frame stop allocations!).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_capsule(
-        &self,
+        &mut self,
         x: f32,
         y: f32,
         w: f32,
@@ -545,19 +737,18 @@ impl NativeRenderer {
     ) {
         let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
 
-        // 1. Ultra-smooth 18-step diffused Gaussian drop shadow (zero banding / zero dark rings, or Off at 0%)
+        // 1. 9-layer cubic-feathered Gaussian drop shadow (50% fewer GPU fills, zero banding, or Off at 0%)
         let sh = shadow_intensity.clamp(0.0, 1.0);
         if sh > 0.005 {
-            const LAYERS: usize = 18;
+            const LAYERS: usize = 9;
             for i in 0..LAYERS {
                 let t = (i as f32 + 0.5) / (LAYERS as f32);
                 let inv = 1.0 - t;
                 let spread_x = inv * 9.0;
-                let spread_top = inv * 5.2;
+                let spread_top = inv * 5.0;
                 let spread_bot = inv * 10.5;
                 let y_off = inv * 5.8 + 1.0;
-                // Sub-pixel alpha per layer (<2.5%) so layers fuse seamlessly into true soft blur
-                let layer_a = sh * (0.006 + 0.036 * t * t);
+                let layer_a = sh * (0.012 + 0.068 * t * t);
                 self.fill_rounded_rect(
                     x - spread_x,
                     y - spread_top + y_off,
@@ -568,6 +759,14 @@ impl NativeRenderer {
                 );
             }
         }
+
+        self.ensure_capsule_stops(preset, glass_alpha, specular, is_studio);
+        let Some(ref cache) = self.capsule_stops else {
+            return;
+        };
+        let is_liquid = cache.key.preset_id == 0;
+        let is_crystal = cache.key.preset_id == 3;
+        let spec = specular.clamp(0.0, 1.0);
 
         let rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -580,85 +779,9 @@ impl NativeRenderer {
             radiusY: rad,
         };
 
-        let has_live_blur = self.backdrop.is_some();
-        let alpha = glass_alpha.clamp(0.20, 0.92);
-        let spec = specular.clamp(0.0, 1.0);
-        // Subtle extra contrast floor only in Studio so clear glass stays truly see-through!
-        let studio_floor = if is_studio { 0.05 } else { 0.0 };
-
-        let (c_top, c_mid, c_bot) = match preset {
-            "frosted" => (
-                Rgba::u8(48, 60, 80, (alpha * 0.62 + 0.14 + studio_floor).min(0.88)),
-                Rgba::u8(28, 36, 52, (alpha * 0.68 + 0.16 + studio_floor).min(0.90)),
-                Rgba::u8(20, 26, 38, (alpha * 0.72 + 0.18 + studio_floor).min(0.92)),
-            ),
-            "smoked" => (
-                Rgba::u8(16, 18, 26, (alpha * 0.76 + 0.28).min(0.95)),
-                Rgba::u8(9, 11, 17, (alpha * 0.82 + 0.30).min(0.96)),
-                Rgba::u8(5, 7, 11, (alpha * 0.86 + 0.32).min(0.97)),
-            ),
-            "crystal" => (
-                Rgba::u8(190, 224, 255, (alpha * 0.22 + studio_floor * 0.6).clamp(0.05, 0.34)),
-                Rgba::u8(24, 38, 60, (alpha * 0.30 + studio_floor).clamp(0.08, 0.48)),
-                Rgba::u8(160, 220, 255, (alpha * 0.24 + studio_floor * 0.6).clamp(0.06, 0.36)),
-            ),
-            _ => {
-                // "liquid": Truly see-through crystal Liquid Glass over 8.5px saturated DWM blur!
-                // You clearly see blurred wallpaper colors & environment passing through the lens.
-                let t = ((alpha - 0.20) / 0.68).clamp(0.0, 1.0);
-                let mid_a = if has_live_blur {
-                    (0.10 + t * 0.44 + studio_floor).clamp(0.10, 0.62)
-                } else {
-                    (0.32 + t * 0.48 + studio_floor).clamp(0.32, 0.86)
-                };
-                (
-                    Rgba::u8(185, 224, 255, (mid_a * 0.46).clamp(0.06, 0.32)),
-                    Rgba::u8(14, 22, 36, mid_a),
-                    Rgba::u8(145, 212, 255, (mid_a * 0.50).clamp(0.07, 0.34)),
-                )
-            }
-        };
-        let is_liquid = preset != "frosted" && preset != "smoked" && preset != "crystal";
-
         unsafe {
-            // 2. Base glass gradient fill
-            let stops = if is_liquid {
-                [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: c_top.to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.42,
-                        color: c_mid.to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: c_bot.to_d2d(),
-                    },
-                ]
-            } else {
-                [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: c_top.to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.55,
-                        color: c_mid.to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: c_bot.to_d2d(),
-                    },
-                ]
-            };
-            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                &self.dc,
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            ) {
+            // 2. Base glass gradient fill (reusing cached stop collection!)
+            if let Some(ref sc) = cache.base {
                 let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                     startPoint: D2D_POINT_2F { x, y },
                     endPoint: D2D_POINT_2F {
@@ -666,55 +789,27 @@ impl NativeRenderer {
                         y: y + h,
                     },
                 };
-                if let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, &sc) {
+                if let Ok(brush) = self.dc.CreateLinearGradientBrush(&props, None, sc) {
                     self.dc.FillRoundedRectangle(&rr, &brush);
                 }
             }
 
             // 3. Subtle translucent music video / album artwork sheen inside the glass capsule
-            // (keeps live blurred desktop visible right through the Liquid Glass!)
             if let Some(art) = ambient_art {
                 if ambient_opacity > 0.01 {
                     if let Some(ref bg) = art.backdrop {
-                        let bg_op = if is_liquid || preset == "crystal" {
+                        let bg_op = if is_liquid || is_crystal {
                             (ambient_opacity * 0.45).clamp(0.0, 0.34)
                         } else {
                             ambient_opacity.clamp(0.0, 0.65)
                         };
-                        self.draw_rounded_bitmap_raw(
-                            bg,
-                            x,
-                            y,
-                            w,
-                            h,
-                            rad,
-                            None,
-                            bg_op,
-                        );
-                        // Gentle contrast scrim so white typography pops without blocking see-through glass
-                        let scrim_top = if is_liquid || preset == "crystal" { 0.08 } else { 0.22 };
-                        let scrim_bot = if is_liquid || preset == "crystal" { 0.22 } else { 0.44 };
-                        let scrim_stops = [
-                            D2D1_GRADIENT_STOP {
-                                position: 0.0,
-                                color: Rgba::u8(8, 12, 22, scrim_top).to_d2d(),
-                            },
-                            D2D1_GRADIENT_STOP {
-                                position: 1.0,
-                                color: Rgba::u8(6, 10, 18, scrim_bot).to_d2d(),
-                            },
-                        ];
-                        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                            &self.dc,
-                            &scrim_stops,
-                            D2D1_GAMMA_2_2,
-                            D2D1_EXTEND_MODE_CLAMP,
-                        ) {
+                        self.draw_rounded_bitmap_raw(bg, x, y, w, h, rad, None, bg_op);
+                        if let Some(ref sc) = cache.scrim {
                             let lprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                                 startPoint: D2D_POINT_2F { x, y },
                                 endPoint: D2D_POINT_2F { x, y: y + h },
                             };
-                            if let Ok(brush) = self.dc.CreateLinearGradientBrush(&lprops, None, &sc)
+                            if let Ok(brush) = self.dc.CreateLinearGradientBrush(&lprops, None, sc)
                             {
                                 self.dc.FillRoundedRectangle(&rr, &brush);
                             }
@@ -722,14 +817,8 @@ impl NativeRenderer {
                     } else {
                         let tint = art.tint;
                         let amb_stops = [
-                            D2D1_GRADIENT_STOP {
-                                position: 0.0,
-                                color: tint.with_alpha(0.24).to_d2d(),
-                            },
-                            D2D1_GRADIENT_STOP {
-                                position: 1.0,
-                                color: tint.with_alpha(0.0).to_d2d(),
-                            },
+                            D2D1_GRADIENT_STOP { position: 0.0, color: tint.with_alpha(0.24).to_d2d() },
+                            D2D1_GRADIENT_STOP { position: 1.0, color: tint.with_alpha(0.0).to_d2d() },
                         ];
                         if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
                             &self.dc,
@@ -738,10 +827,7 @@ impl NativeRenderer {
                             D2D1_EXTEND_MODE_CLAMP,
                         ) {
                             let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                                center: D2D_POINT_2F {
-                                    x: x + w * 0.22,
-                                    y: y + h * 0.38,
-                                },
+                                center: D2D_POINT_2F { x: x + w * 0.22, y: y + h * 0.38 },
                                 gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
                                 radiusX: w * 0.65,
                                 radiusY: h * 0.85,
@@ -755,120 +841,47 @@ impl NativeRenderer {
                 }
             }
 
-            // 4. Liquid Glass 3D Lens Optics (curved dome sheen, bottom caustic, Fresnel end-caps, prismatic rim)
+            // 4. Liquid Glass 3D Lens Optics (all reusing cached GradientStopCollections!)
             if spec > 0.02 {
-                let boost = if is_liquid { 1.35 } else { 1.0 };
-
-                // 4a. Top convex glass dome sheen
-                let sheen_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: Rgba::new(1.0, 1.0, 1.0, (0.28 * spec * boost).min(0.46)).to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.42,
-                        color: Rgba::u8(175, 228, 255, (0.09 * spec * boost).min(0.18)).to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d(),
-                    },
-                ];
-                if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                    &self.dc,
-                    &sheen_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
+                if let Some(ref sc) = cache.sheen {
                     let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                        center: D2D_POINT_2F {
-                            x: x + w * 0.5,
-                            y: y - h * 0.06,
-                        },
+                        center: D2D_POINT_2F { x: x + w * 0.5, y: y - h * 0.06 },
                         gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
                         radiusX: w * 0.62,
                         radiusY: (h * 0.52).max(22.0),
                     };
-                    if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, &sc) {
+                    if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, sc) {
                         self.dc.FillRoundedRectangle(&rr, &brush);
                     }
                 }
 
-                // 4b. Bottom luminous caustic refraction pool + Left/Right Fresnel end-cap lens blooms
-                if is_liquid || preset == "crystal" {
-                    let caustic_stops = [
-                        D2D1_GRADIENT_STOP {
-                            position: 0.0,
-                            color: Rgba::u8(215, 244, 255, (0.32 * spec).min(0.38)).to_d2d(),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 0.50,
-                            color: Rgba::u8(150, 218, 255, (0.10 * spec).min(0.14)).to_d2d(),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.0,
-                            color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d(),
-                        },
-                    ];
-                    if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                        &self.dc,
-                        &caustic_stops,
-                        D2D1_GAMMA_2_2,
-                        D2D1_EXTEND_MODE_CLAMP,
-                    ) {
+                if let Some(ref sc) = cache.caustic {
+                    let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        center: D2D_POINT_2F { x: x + w * 0.5, y: y + h + h * 0.14 },
+                        gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                        radiusX: w * 0.56,
+                        radiusY: (h * 0.52).max(20.0),
+                    };
+                    if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, sc) {
+                        self.dc.FillRoundedRectangle(&rr, &brush);
+                    }
+                }
+
+                if let Some(ref sc) = cache.cap_fresnel {
+                    for cap_x in [x + 2.0, x + w - 2.0] {
                         let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                            center: D2D_POINT_2F {
-                                x: x + w * 0.5,
-                                y: y + h + h * 0.14,
-                            },
+                            center: D2D_POINT_2F { x: cap_x, y: y + h * 0.52 },
                             gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                            radiusX: w * 0.56,
-                            radiusY: (h * 0.52).max(20.0),
+                            radiusX: (rad * 1.15).max(16.0),
+                            radiusY: (h * 0.62).max(18.0),
                         };
-                        if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, &sc) {
+                        if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, sc) {
                             self.dc.FillRoundedRectangle(&rr, &brush);
                         }
                     }
+                }
 
-                    // Curved left & right glass lens shoulder Fresnel highlights
-                    let cap_stops = [
-                        D2D1_GRADIENT_STOP {
-                            position: 0.0,
-                            color: Rgba::u8(230, 246, 255, (0.28 * spec).min(0.32)).to_d2d(),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 0.55,
-                            color: Rgba::u8(165, 224, 255, (0.07 * spec).min(0.10)).to_d2d(),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.0,
-                            color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d(),
-                        },
-                    ];
-                    if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                        &self.dc,
-                        &cap_stops,
-                        D2D1_GAMMA_2_2,
-                        D2D1_EXTEND_MODE_CLAMP,
-                    ) {
-                        for cap_x in [x + 2.0, x + w - 2.0] {
-                            let rprops = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                                center: D2D_POINT_2F {
-                                    x: cap_x,
-                                    y: y + h * 0.52,
-                                },
-                                gradientOriginOffset: D2D_POINT_2F { x: 0.0, y: 0.0 },
-                                radiusX: (rad * 1.15).max(16.0),
-                                radiusY: (h * 0.62).max(18.0),
-                            };
-                            if let Ok(brush) = self.dc.CreateRadialGradientBrush(&rprops, None, &sc)
-                            {
-                                self.dc.FillRoundedRectangle(&rr, &brush);
-                            }
-                        }
-                    }
-
-                    // Recessed inner glass wall thickness bevel (gives 3D lens edge depth!)
+                if let Some(ref sc) = cache.inner_bevel {
                     let inner_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
                             left: x + 2.2,
@@ -879,37 +892,15 @@ impl NativeRenderer {
                         radiusX: (rad - 2.2).max(1.0),
                         radiusY: (rad - 2.2).max(1.0),
                     };
-                    let inner_stops = [
-                        D2D1_GRADIENT_STOP {
-                            position: 0.0,
-                            color: Rgba::new(1.0, 1.0, 1.0, 0.28 * spec).to_d2d(),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 0.5,
-                            color: Rgba::u8(12, 22, 38, 0.14 * spec).to_d2d(),
-                        },
-                        D2D1_GRADIENT_STOP {
-                            position: 1.0,
-                            color: Rgba::u8(210, 240, 255, 0.34 * spec).to_d2d(),
-                        },
-                    ];
-                    if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                        &self.dc,
-                        &inner_stops,
-                        D2D1_GAMMA_2_2,
-                        D2D1_EXTEND_MODE_CLAMP,
-                    ) {
-                        let lprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                            startPoint: D2D_POINT_2F { x, y },
-                            endPoint: D2D_POINT_2F { x, y: y + h },
-                        };
-                        if let Ok(brush) = self.dc.CreateLinearGradientBrush(&lprops, None, &sc) {
-                            self.dc.DrawRoundedRectangle(&inner_rr, &brush, 1.6, None);
-                        }
+                    let lprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: D2D_POINT_2F { x, y },
+                        endPoint: D2D_POINT_2F { x, y: y + h },
+                    };
+                    if let Ok(brush) = self.dc.CreateLinearGradientBrush(&lprops, None, sc) {
+                        self.dc.DrawRoundedRectangle(&inner_rr, &brush, 1.6, None);
                     }
                 }
 
-                // 5. Crisp outer dark refractive contour (separates glass cleanly on light & dark wallpapers)
                 if is_liquid {
                     let outer_rr = D2D1_ROUNDED_RECT {
                         rect: D2D_RECT_F {
@@ -925,40 +916,12 @@ impl NativeRenderer {
                     self.dc.DrawRoundedRectangle(&outer_rr, &self.brush, 1.0, None);
                 }
 
-                // 6. Prismatic diagonal specular rim highlight (white -> icy cyan -> warm pearl -> bright caustic)
-                let rim_stops = [
-                    D2D1_GRADIENT_STOP {
-                        position: 0.0,
-                        color: Rgba::new(1.0, 1.0, 1.0, (0.78 * spec * boost).min(0.95)).to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.28,
-                        color: Rgba::u8(168, 232, 255, (0.36 * spec * boost).min(0.55)).to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.54,
-                        color: Rgba::new(1.0, 1.0, 1.0, (0.14 * spec).min(0.22)).to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 0.78,
-                        color: Rgba::u8(255, 218, 200, (0.26 * spec * boost).min(0.40)).to_d2d(),
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.0,
-                        color: Rgba::u8(226, 246, 255, (0.68 * spec * boost).min(0.88)).to_d2d(),
-                    },
-                ];
-                if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
-                    &self.dc,
-                    &rim_stops,
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                ) {
+                if let Some(ref sc) = cache.rim {
                     let lprops = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                         startPoint: D2D_POINT_2F { x, y },
                         endPoint: D2D_POINT_2F { x: x + w, y: y + h },
                     };
-                    if let Ok(brush) = self.dc.CreateLinearGradientBrush(&lprops, None, &sc) {
+                    if let Ok(brush) = self.dc.CreateLinearGradientBrush(&lprops, None, sc) {
                         self.dc.DrawRoundedRectangle(
                             &rr,
                             &brush,
@@ -1176,6 +1139,9 @@ impl NativeRenderer {
         let wide_locale = to_wide("en-US");
         let use_embedded = fam_trimmed.eq_ignore_ascii_case("Inter")
             || fam_trimmed.eq_ignore_ascii_case("Plus Jakarta Sans");
+        if use_embedded {
+            self.ensure_embedded_fonts();
+        }
 
         unsafe {
             let font_col = if use_embedded {

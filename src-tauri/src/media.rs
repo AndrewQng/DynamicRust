@@ -343,6 +343,7 @@ fn spawn_media_thread(
         let mut cached_thumb: Option<Arc<Vec<u8>>> = None;
         let mut cached_thumb_id: u64 = 0;
         let mut thumb_retries: u8 = 0;
+        let mut idle_ticks: u32 = 0;
         let mut pending_cmd: Option<MediaCommand> = None;
 
         loop {
@@ -450,8 +451,12 @@ fn spawn_media_thread(
                         cached_thumb = None;
                         cached_thumb_id = 0;
                         thumb_retries = 0;
-                        if let Some(yt) = detect_youtube_window_fallback() {
-                            next_info = yt;
+                        idle_ticks = idle_ticks.wrapping_add(1);
+                        // Only scan visible windows every 2nd idle tick (~6s) to cut idle CPU wakeups
+                        if idle_ticks % 2 == 1 {
+                            if let Some(yt) = detect_youtube_window_fallback() {
+                                next_info = yt;
+                            }
                         }
                     }
                     Err(_) => {
@@ -482,10 +487,16 @@ fn spawn_media_thread(
                 }
             }
 
-            let wait_ms = if latest.lock().map(|g| g.is_playing).unwrap_or(false) {
-                750
+            let (playing, has_sess) = latest
+                .lock()
+                .map(|g| (g.is_playing, g.has_session))
+                .unwrap_or((false, false));
+            let wait_ms = if playing {
+                1000 // UI smoothly extrapolates timeline locally every 250ms
+            } else if has_sess {
+                2000
             } else {
-                1500
+                3000 // Deep idle backoff when no media player is active
             };
             if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(wait_ms)) {
                 pending_cmd = Some(cmd);

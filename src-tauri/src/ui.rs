@@ -142,6 +142,7 @@ pub struct UiState {
     pub anchor_align: u8, // 0 = left, 1 = center, 2 = right
     pub eq_phase: f32,
     pub idle_measured_w: f32,
+    idle_width_sig: u64,
 
     // Playback position smooth ticker
     pub display_pos_secs: f64,
@@ -200,6 +201,7 @@ impl UiState {
             anchor_align: 1,
             eq_phase: 0.0,
             idle_measured_w: 170.0,
+            idle_width_sig: 0,
             display_pos_secs: 0.0,
             last_pos_tick: Instant::now(),
             seek_hold_until: None,
@@ -328,7 +330,8 @@ impl UiState {
             || self.collapse_at.is_some()
             || self.volume_hud_until.is_some();
 
-        let fps_live = self.show_studio() || self.config.show_fps_overlay;
+        // Only spin continuously for FPS meter when explicitly enabled (Studio idle = 0.0% CPU!)
+        let fps_live = self.config.show_fps_overlay;
 
         self.is_spring_moving()
             || eq_active
@@ -338,21 +341,20 @@ impl UiState {
     }
 
     /// Returns desired frame interval in microseconds:
-    /// - Full monitor Hz (e.g. 240Hz = 4166us) during spring morphs, slider drags, or Studio FPS monitor
-    /// - 30Hz/60Hz when ONLY tiny EQ bars or blinking caret is active (0.1% CPU!)
+    /// - Full monitor Hz (e.g. 240Hz = 4166us) ONLY during spring morphs, slider drags, or FPS overlay
+    /// - 24Hz/45Hz when ONLY tiny EQ bars are moving, 4Hz for blinking caret (ultra-low CPU!)
     pub fn desired_frame_us(&self, effective_hz: u32) -> u64 {
         let full_us = (1_000_000 / effective_hz.clamp(30, 500) as u64).max(1800);
         if self.is_spring_moving()
             || self.active_slider.is_some()
             || self.config.show_fps_overlay
-            || self.show_studio()
         {
             full_us
         } else if self.media.has_session && self.media.is_playing {
             if self.expanded {
-                16_666 // 60Hz silky EQ when expanded
+                22_222 // 45Hz smooth EQ when expanded
             } else {
-                33_333 // 30Hz ultra-low-CPU EQ when collapsed pill
+                41_666 // 24Hz ultra-low-CPU EQ when collapsed pill
             }
         } else if self.hover_open_at.is_some()
             || self.collapse_at.is_some()
@@ -411,11 +413,11 @@ impl UiState {
             }
         }
 
-        // Idle RAM working-set trim
+        // Idle RAM & GPU working-set trim (runs in both ultra-low and balanced modes!)
         if let Some(trim_at) = self.idle_trim_at {
             if now >= trim_at {
                 self.idle_trim_at = None;
-                if !self.expanded && self.config.memory_mode == "ultra-low" {
+                if !self.expanded && self.config.memory_mode != "performance" {
                     effects.push(UiEffect::TrimRam);
                 }
             }
@@ -606,6 +608,7 @@ impl UiState {
                     self.settings_open = false;
                     self.expanded = false;
                     self.focused_field = None;
+                    self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
                     effects.push(UiEffect::SetFocusable(false));
                 }
                 WidgetAction::SelectTab(tab) => {
@@ -994,8 +997,31 @@ impl UiState {
                 .and_then(|bytes| r.decode_art(bytes));
         }
 
-        // Measure dynamic idle pill width accurately via DirectWrite
-        self.update_idle_width(r);
+        // Measure dynamic idle pill width only when collapsed/idle inputs change (zero per-frame DirectWrite allocs!)
+        if !self.show_studio() {
+            let minute = (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                / 60) as u64;
+            let sig = ((self.media.has_session as u64) << 63)
+                ^ ((self.config.show_media_in_idle as u64) << 62)
+                ^ ((self.config.show_clock as u64) << 61)
+                ^ ((self.config.clock_24h as u64) << 60)
+                ^ ((self.config.show_sys_stats as u64) << 59)
+                ^ ((self.config.show_fps_overlay as u64) << 58)
+                ^ ((self.stats.cpu_percent as u64) << 48)
+                ^ ((self.stats.ram_percent as u64) << 40)
+                ^ ((self.live_fps as u64) << 28)
+                ^ (((self.config.scale * 100.0).round() as u64) << 20)
+                ^ (((self.config.font_scale * 100.0).round() as u64) << 12)
+                ^ (self.config.font_family.len() as u64)
+                ^ minute.wrapping_mul(2654435761);
+            if sig != self.idle_width_sig {
+                self.idle_width_sig = sig;
+                self.update_idle_width(r);
+            }
+        }
 
         let accent = Rgba::from_hex(&self.config.accent_color, 1.0);
         let crisp = self.config.font_sharpness == "crisp";

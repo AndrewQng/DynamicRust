@@ -97,7 +97,7 @@ impl TrayIcon {
             hIcon: hicon,
             ..Default::default()
         };
-        let tip = "Rustamic — Native 240Hz Liquid Island";
+        let tip = "Rustamic";
         for (i, ch) in tip.encode_utf16().take(127).enumerate() {
             nid.szTip[i] = ch;
         }
