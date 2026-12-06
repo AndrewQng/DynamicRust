@@ -42,12 +42,12 @@ Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly bur
 
 Measured live on Windows 11 (x64, 240Hz display):
 
-| Metric | Legacy WebView2 / Chromium | **Dynamic Rust `v1.0.0` (Native GPU)** | Improvement |
+| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.0.6` (Native GPU)** | Improvement |
 | :--- | :---: | :---: | :---: |
-| **Standalone `.exe` Size** | `3.64 MB` *(+ Edge WebView2)* | **`430 KB` (`0.42 MB`)** | **8.5× smaller** |
-| **Total Real RAM (Working Set)** | `~58.3 MB` *(Host + WebView2)* | **`12 – 14 MB`** *(1 process)* | **~76% less RAM** |
-| **Active 240Hz CPU Usage** | `24.9%` | **`~0.56%`** | **~44× lower CPU** |
-| **Idle CPU Usage** | `1–4%` | **`0.00%`** *(kernel sleep)* | **Zero idle drain** |
+| **Standalone `.exe` Size** | `3.64 MB` *(+ Edge WebView2)* | **`~915 KB` (`0.89 MB`)** *(incl. 2 fonts)* | **~4× smaller** |
+| **Total Real RAM (Working Set)** | `~58.3 MB` *(Host + WebView2)* | **`~11 – 13 MB`** *(1 process)* | **~78% less RAM** |
+| **Active Music / 240Hz CPU** | `24.9%` | **`~0.22% – 0.56%`** | **~44–100× lower CPU** |
+| **Idle CPU Usage** | `1–4%` | **`0.00%`** *(0-polling kernel sleep)* | **Zero idle drain** |
 | **WebView2 / Browser Processes** | `5–7 processes` | **`0`** | **100% Native** |
 | **Cold Startup Time** | `~600 ms` | **`< 20 ms`** | **Instant launch** |
 
@@ -55,33 +55,38 @@ Measured live on Windows 11 (x64, 240Hz display):
 
 ## ✨ Features
 
-### ⚡ Adaptive High-Refresh-Rate Engine (`60Hz – 360Hz+`)
+### ⚡ Event-Driven High-Refresh-Rate Engine (`60Hz – 360Hz+`)
 - **Auto Hardware Detection**: Reads your monitor's true refresh rate via `DwmGetCompositionTimingInfo` & `EnumDisplaySettingsW`, CPU cores, and system memory at startup.
 - **Frame-Rate-Independent Spring Physics**: Critically-damped exponential transitions (`1 - e^(-k·dt)`) scale seamlessly across 60Hz, 120Hz, 144Hz, 165Hz, 240Hz, and 360Hz displays.
-- **Demand-Driven Event Loop**: Renders at full monitor Hz during animations, drops to 30Hz/60Hz for the compact media visualizer, and sleeps inside `MsgWaitForMultipleObjectsEx` (**0.0% CPU**) when static.
-- **Sub-Millisecond Adaptive Hit-Testing**: Powered by Win32 `CreateWaitableTimerExW(HIGH_RESOLUTION)` — tracks at up to **240Hz–360Hz** near the Island while stepping down to ~18Hz when your cursor is mid-screen (gaming-friendly).
+- **Zero-Polling Kernel Architecture**:
+  - **Raw Input (`WM_INPUT` + `RIDEV_INPUTSINK`)** hit-testing — **0 wakeups/s** when your mouse is stationary, instant up to 360Hz tracking near the Island (with automatic rate-limiting for 4000Hz–8000Hz gaming mice).
+  - **100% Event-Driven Background Services**: WinRT SMTC callbacks, WinRT `NotificationChanged`, Core Audio `IAudioEndpointVolumeCallback`, kernel `RegNotifyChangeKeyValue` for Camera/Mic privacy dots, `SetWinEventHook` for `<1ms` Fullscreen Auto-Hide, and `WM_POWERBROADCAST` for instant battery/charging updates.
+  - **Demand-Driven GPU Loop**: Renders at full monitor Hz during spring morphs, drops to 24Hz/45Hz for the equalizer, skips static deadline frames completely, and blocks in `MsgWaitForMultipleObjectsEx` (**0.00% CPU**) when idle.
+- **Zero-Alloc Direct2D / DXGI Pipeline**: Cached `ID2D1LinearGradientBrush` / `ID2D1RadialGradientBrush` (0 COM allocations per frame), single-pass `ID2D1BitmapBrush` rounded artwork (no `PushLayer` offscreen targets), WIC `<=160px` album art downscaling, `IDXGIDevice3::Trim()`, and DXGI `Present1` dirty-rect composition.
 
 ### 🔤 Razor-Sharp DirectWrite Typography
 - **Zero Pixelation**: Rendered natively by Windows **DirectWrite** with Per-Monitor DPI Awareness V2 (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`) — no blurry CSS bitmap scaling or subpixel mush.
-- **Full Font Customization**: Pick presets (`Segoe UI Variable Text`, `Inter`, `SF Pro Display`, `Consolas`) or type **any installed Windows font**, plus adjustable **Font Scale (`85%–135%`)**, **Font Weight (`400–700`)**, and **Rendering Mode (`Crisp` / `Smooth` / `Native`)**.
+- **Full Font Customization**: Pick built-in subsetted variable fonts (`Inter`, `Plus Jakarta Sans`), `Segoe UI Variable Text`, or type **any installed Windows font**, plus adjustable **Font Scale (`85%–135%`)**, **Font Weight (`400–700`)**, and **Rendering Mode (`Crisp` / `Smooth` / `Native`)**.
 
 ### 🎵 Liquid Glass Dynamic Island & Media Controls
+- **Album-Art Adaptive Liquid Glass**: Extracts the vibrant dominant color tone from the active track's artwork (12-hue saturation-weighted analysis) and dynamically shifts the entire Liquid Glass capsule — body, top sheen, bottom caustic, fresnel caps, and prismatic specular rim — to match every song.
+- **Gapless Track Transitions**: Built-in 2.2s session grace period + automatic transparent-corner browser placeholder icon filtering eliminates Chrome logo flashes and "Ready for Music" flickers when skipping tracks on YouTube.
 - **Instant `0ms` Border-Leave Collapse**: Hover to liquid-morph open; move your cursor outside the Island border and it collapses immediately (while **Settings Studio** stays open until you finish configuring).
-- **Universal Media Integration (WinRT SMTC)**: Automatically connects to **Spotify**, **YouTube / YouTube Music** (Chrome, Edge, Cốc Cốc, Brave, Firefox, Opera, Zen), **Apple Music**, and **VLC** — with GPU-decoded album art (`WIC → ID2D1Bitmap`, zero base64 overhead), ambient artwork tint, interactive drag-to-seek timeline, multi-session switcher, middle-click Play/Pause, and hardware media-key fallback.
+- **Universal Media Integration (WinRT SMTC)**: Automatically connects to **Spotify**, **YouTube / YouTube Music** (Chrome, Edge, Cốc Cốc, Brave, Firefox, Opera, Zen), **Apple Music**, and **VLC** — with GPU-decoded album art (`WIC → ID2D1BitmapBrush`, zero retained raw bytes), interactive drag-to-seek timeline, multi-session switcher, middle-click Play/Pause, and hardware media-key fallback.
 - **Audio Output Device Switcher (CoreAudio)**: Switch between **Speakers**, **Headphones**, **Monitors**, and **Bluetooth** headsets in 1 click directly inside the expanded Liquid Glass Island.
-- **Dynamic Island Notifications**: iPhone-style popups for **Facebook**, **Instagram**, **Threads**, **Messenger**, **Zalo**, **Discord**, and all Windows Toast notifications — click to jump straight to the app or browser tab, with customizable auto-dismiss delay (`2s–15s`).
-- **Camera & Mic Privacy Dots + Laptop Battery**: Authentic iOS-style green (Camera) and orange (Mic) indicators powered by ConsentStore + live WASAPI capture session detection, plus crisp pixel-snapped battery level & charging indicator.
-- **Fullscreen Auto-Hide & Ghost Mode**: Automatically hides during fullscreen games or videos, and optional Ghost Mode (`WDA_EXCLUDEFROMCAPTURE`) hides the Island from OBS, Discord screen share, and screenshots.
+- **Dynamic Island Notifications**: iPhone-style popups for **Facebook**, **Instagram**, **Threads**, **Messenger**, **Zalo**, **Discord**, and all Windows Toast notifications — includes cached TabStrip UIA background browser tab detection (zero web DOM traversal, skips Electron apps) and 1-click jump straight to the matching app or tab.
+- **Camera & Mic Privacy Dots + Laptop Battery**: Authentic iOS-style green (Camera) and orange (Mic) indicators powered by kernel `RegNotifyChangeKeyValue` + WASAPI capture detection, plus crisp pixel-snapped battery level & charging indicator.
+- **Fullscreen Auto-Hide & Ghost Mode**: Automatically hides in `<1ms` during fullscreen games or videos, and optional Ghost Mode (`WDA_EXCLUDEFROMCAPTURE`) hides the Island from OBS, Discord screen share, and screenshots.
 - **Master Volume Flyout (WASAPI)**: Scroll your mouse wheel over the Island or press keyboard volume keys for an instant floating volume bar.
 
-### 🎛️ Built-In Dynamic Rust Studio
+### 🎛️ Built-In Rustamic Studio
 Click the **⚙** icon inside the expanded Island (or right-click the System Tray icon) to customize everything live — **every numeric setting supports both dragging the slider and typing exact values directly**:
 
 | Tab | Controls |
 | :--- | :--- |
 | **Engine & Font** | Live Hz / FPS / Real RAM telemetry · **Trim RAM** button · Target Refresh Rate (`Auto` or `30–500Hz`) · Hit-Test Rate (`Auto` or `30–500Hz`) · RAM Mode (`Ultra-Low` / `Balanced` / `Perf`) · Animation Speed · VSync / Reduce Motion / Live FPS Badge · Font Rendering, Family, Scale & Weight |
-| **Liquid Glass** | 4 GPU Glass Presets (`Liquid iOS`, `Crystal`, `Frosted`, `Smoked`) · Glass Opacity · Specular Rim & Sheen · Ambient Album Glow · 8 Accent Colors |
-| **Island Behavior** | Top Alignment (`Left` / `Center` / `Right`) · Hover Auto-Open & Delay · Instant `0ms` Collapse Toggle · Pixel-Exact `X / Y` Offsets · Vector Scale (`85%–125%`) · 24h/12h Clock · Zero-Alloc CPU & RAM Pill Telemetry · One-Click Reset |
+| **Liquid Glass** | 4 GPU Glass Presets (`Liquid`, `Crystal`, `Frosted`, `Smoked`) · Glass Opacity · Specular Rim & Sheen · Soft Drop Shadow · Ambient Album-Art Glass Glow · 8 Accent Colors |
+| **Island Behavior** | Language (`EN` / `VI` / `中文`) · Free Drag-Anywhere & Presets (`Taskbar Left` / `Left` / `Top` / `Right`) · Hover Auto-Open & Delay · Instant `0ms` Collapse · Vector Scale (`85%–125%`) · Clock · Battery · CPU & RAM Telemetry · Camera/Mic Privacy Dots · Notifications & Duration · Fullscreen Auto-Hide · Ghost Mode · Start with Windows · One-Click Reset |
 
 ---
 
@@ -90,27 +95,24 @@ Click the **⚙** icon inside the expanded Island (or right-click the System Tra
 ```mermaid
 flowchart LR
     subgraph OS["Windows 10 / 11 Kernel & APIs"]
-        SMTC["WinRT SMTC<br/>Media & Artwork"]
-        WASAPI["COM WASAPI<br/>Master Audio"]
-        SYS["Win32 Syscalls<br/>GetSystemTimes / Memory"]
-        DWM["DWM / GDI<br/>Monitor Hz & HighResTimer"]
+        SMTC["WinRT SMTC & Toasts<br/>Event Callbacks + TabStrip UIA"]
+        WASAPI["COM Core Audio<br/>Event-Driven Volume & Devices"]
+        SYS["Kernel Events<br/>RegNotify · WinEventHook · Power"]
+        RAW["Win32 Raw Input<br/>WM_INPUT (0 Idle Wakeups)"]
     end
 
-    subgraph CORE["Dynamic Rust (Single 430 KB Native Process)"]
-        BG["Zero-Alloc Background Workers<br/>(PostMessageW on delta only)"]
-        HIT["Adaptive 240Hz+ Hit-Tester<br/>(WS_EX_TRANSPARENT toggle)"]
-        LOOP["Demand-Driven Win32 Loop<br/>(0% Idle CPU · MsgWaitForMultipleObjectsEx)"]
-        UI["Spring Physics & Studio UI<br/>(ui.rs)"]
-        GPU["Direct3D 11 · Direct2D 1 · DirectWrite · WIC<br/>DirectComposition SwapChain"]
+    subgraph CORE["Rustamic (Single ~915 KB Native Process)"]
+        BG["Event-Driven Workers<br/>(0.00ms Idle CPU · 256 KB Stacks)"]
+        LOOP["Demand-Driven Win32 Loop<br/>(MsgWaitForMultipleObjectsEx + Raw Input)"]
+        UI["Spring Physics & Studio UI<br/>(ui.rs · Cached Text Metrics)"]
+        GPU["D3D11 · D2D1 · DirectWrite · WIC<br/>Cached Brushes · BitmapBrush · Present1 DirtyRects"]
     end
 
     SMTC --> BG
     WASAPI --> BG
     SYS --> BG
-    DWM --> HIT
-    DWM --> LOOP
+    RAW --> LOOP
     BG --> LOOP
-    HIT --> LOOP
     LOOP --> UI
     UI --> GPU
 ```
@@ -143,7 +145,7 @@ cargo build --release --manifest-path src-tauri/Cargo.toml
 
 Output binary:
 ```text
-src-tauri/target/release/dynamic-rust.exe  (~1.6 MB, includes embedded Inter & Plus Jakarta Sans fonts)
+src-tauri/target/release/dynamic-rust.exe  (~915 KB, includes subsetted embedded Inter & Plus Jakarta Sans fonts)
 ```
 
 ---
