@@ -127,6 +127,8 @@ pub enum WidgetAction {
     SetLyricsAlign(&'static str),
     SetLyricsTransition(&'static str),
     ToggleAutoBtLyricsOffset,
+    NudgeSongLyricOffset(f32),
+    ResetSongLyricOffset,
     SetVisualizerStyle(&'static str),
     SetProgressStyle(&'static str),
     SetIslandShape(&'static str),
@@ -315,6 +317,7 @@ pub struct UiState {
 
     // Per-frame interactive hit widgets
     widgets: Vec<HitItem>,
+    lyrics_stage_rect: Option<RectF>,
     pub capsule_rect: RectF,
     pub dirty: bool,
 }
@@ -411,6 +414,7 @@ impl UiState {
             art_id: 0,
             art: None,
             widgets: Vec::with_capacity(64),
+            lyrics_stage_rect: None,
             capsule_rect: RectF {
                 x: (CANVAS_W - 170.0) * 0.5,
                 y: 12.0,
@@ -445,12 +449,41 @@ impl UiState {
             .any(|d| d.is_default && d.is_bluetooth)
     }
 
+    pub fn active_song_offset_key(&self) -> Option<String> {
+        if let Some(vid) = self
+            .media
+            .browser_tab_hint
+            .as_ref()
+            .and_then(|h| h.video_id.as_deref())
+            .filter(|v| v.len() == 11)
+        {
+            return Some(format!("yt:{vid}"));
+        }
+        let title = self.media.title.trim();
+        if title.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}|{}",
+            title.to_lowercase(),
+            self.media.artist.trim().to_lowercase()
+        ))
+    }
+
+    pub fn current_song_offset(&self) -> f32 {
+        self.active_song_offset_key()
+            .and_then(|k| self.config.song_lyrics_offsets.get(&k).copied())
+            .unwrap_or(0.0)
+            .clamp(-60.0, 60.0)
+    }
+
     pub fn effective_lyrics_offset(&self) -> f64 {
-        if self.config.auto_bt_lyrics_offset && self.is_bluetooth_output_active() {
+        let base = if self.config.auto_bt_lyrics_offset && self.is_bluetooth_output_active() {
             self.config.lyrics_bt_offset_secs as f64
         } else {
             self.config.lyrics_offset_secs as f64
-        }
+        };
+        base + self.current_song_offset() as f64
     }
 
     pub fn show_system_hud(&self) -> bool {
@@ -1450,6 +1483,10 @@ impl UiState {
         } else {
             None
         };
+        let prev_lyr_hov = self
+            .lyrics_stage_rect
+            .map(|r| r.contains(self.mouse_x, self.mouse_y))
+            .unwrap_or(false);
         self.mouse_x = x;
         self.mouse_y = y;
         let mut effects = Vec::new();
@@ -1461,7 +1498,11 @@ impl UiState {
                 .widgets
                 .iter()
                 .rposition(|w| w.rect.contains(x, y));
-            if next_hov != prev_hov {
+            let next_lyr_hov = self
+                .lyrics_stage_rect
+                .map(|r| r.contains(x, y))
+                .unwrap_or(false);
+            if next_hov != prev_hov || next_lyr_hov != prev_lyr_hov {
                 self.dirty = true;
             }
         }
@@ -1639,6 +1680,42 @@ impl UiState {
                     self.config.auto_bt_lyrics_offset = !self.config.auto_bt_lyrics_offset;
                     self.sync_active_lyric(Instant::now(), 0.0);
                     effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::NudgeSongLyricOffset(delta) => {
+                    if let Some(key) = self.active_song_offset_key() {
+                        let cur = self
+                            .config
+                            .song_lyrics_offsets
+                            .get(&key)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let next = ((cur + delta) * 10.0).round() / 10.0;
+                        let clamped = next.clamp(-60.0, 60.0);
+                        if clamped.abs() < 0.05 {
+                            self.config.song_lyrics_offsets.remove(&key);
+                        } else {
+                            if !self.config.song_lyrics_offsets.contains_key(&key)
+                                && self.config.song_lyrics_offsets.len() >= 200
+                            {
+                                if let Some(first_k) =
+                                    self.config.song_lyrics_offsets.keys().next().cloned()
+                                {
+                                    self.config.song_lyrics_offsets.remove(&first_k);
+                                }
+                            }
+                            self.config.song_lyrics_offsets.insert(key, clamped);
+                        }
+                        self.sync_active_lyric(Instant::now(), 0.0);
+                        effects.push(UiEffect::SaveConfig);
+                    }
+                }
+                WidgetAction::ResetSongLyricOffset => {
+                    if let Some(key) = self.active_song_offset_key() {
+                        if self.config.song_lyrics_offsets.remove(&key).is_some() {
+                            self.sync_active_lyric(Instant::now(), 0.0);
+                            effects.push(UiEffect::SaveConfig);
+                        }
+                    }
                 }
                 WidgetAction::SetVisualizerStyle(style) => {
                     self.config.visualizer_style = style.to_string();
@@ -2154,6 +2231,7 @@ impl UiState {
     /// Renders a complete GPU Direct2D frame!
     pub fn render(&mut self, r: &mut NativeRenderer) {
         self.widgets.clear();
+        self.lyrics_stage_rect = None;
 
         // Decode updated album art lazily on GPU only when thumbnail_id changes,
         // filtering out temporary transparent-corner browser icons (Chrome/Edge logo flash!)
@@ -5071,6 +5149,163 @@ impl UiState {
                 }
             }
             r.pop_rect_clip();
+
+            // Per-song quick lyric sync nudge pill: invisible unless hovering the lyrics box
+            // (or showing a tiny saved offset readout when non-zero for an MV!)
+            let stage_rect = RectF {
+                x: stage_x,
+                y: stage_y,
+                w: stage_w,
+                h: stage_h,
+            };
+            self.lyrics_stage_rect = Some(stage_rect);
+            let song_off = self.current_song_offset();
+            let stage_hov = stage_rect.contains(self.mouse_x, self.mouse_y);
+            if stage_hov {
+                let bh = 18.0;
+                let by = stage_y + 5.0;
+                let minus_rect = RectF {
+                    x: stage_x + stage_w - 86.0,
+                    y: by,
+                    w: 22.0,
+                    h: bh,
+                };
+                let val_rect = RectF {
+                    x: stage_x + stage_w - 62.0,
+                    y: by,
+                    w: 36.0,
+                    h: bh,
+                };
+                let plus_rect = RectF {
+                    x: stage_x + stage_w - 24.0,
+                    y: by,
+                    w: 20.0,
+                    h: bh,
+                };
+                let m_hov = minus_rect.contains(self.mouse_x, self.mouse_y);
+                let v_hov = val_rect.contains(self.mouse_x, self.mouse_y);
+                let p_hov = plus_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    minus_rect.x,
+                    minus_rect.y,
+                    minus_rect.w,
+                    minus_rect.h,
+                    9.0,
+                    m_hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    "-",
+                    minus_rect.x,
+                    minus_rect.y,
+                    minus_rect.w,
+                    minus_rect.h,
+                    family,
+                    11.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.95),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: minus_rect,
+                    action: WidgetAction::NudgeSongLyricOffset(-0.5),
+                });
+
+                r.draw_glass_pill_btn(
+                    val_rect.x,
+                    val_rect.y,
+                    val_rect.w,
+                    val_rect.h,
+                    9.0,
+                    v_hov,
+                    song_off.abs() >= 0.05,
+                    accent,
+                );
+                let off_lbl = if song_off.abs() < 0.05 {
+                    "0s".to_string()
+                } else {
+                    format!("{song_off:+.1}s")
+                };
+                r.draw_text(
+                    &off_lbl,
+                    val_rect.x,
+                    val_rect.y,
+                    val_rect.w,
+                    val_rect.h,
+                    family,
+                    9.5 * fscale,
+                    700,
+                    if song_off.abs() >= 0.05 {
+                        accent
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.82)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: val_rect,
+                    action: WidgetAction::ResetSongLyricOffset,
+                });
+
+                r.draw_glass_pill_btn(
+                    plus_rect.x,
+                    plus_rect.y,
+                    plus_rect.w,
+                    plus_rect.h,
+                    9.0,
+                    p_hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    "+",
+                    plus_rect.x,
+                    plus_rect.y,
+                    plus_rect.w,
+                    plus_rect.h,
+                    family,
+                    11.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.95),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: plus_rect,
+                    action: WidgetAction::NudgeSongLyricOffset(0.5),
+                });
+            } else if song_off.abs() >= 0.05 {
+                let tag_rect = RectF {
+                    x: stage_x + stage_w - 44.0,
+                    y: stage_y + 5.0,
+                    w: 38.0,
+                    h: 16.0,
+                };
+                r.fill_rounded_rect(
+                    tag_rect.x,
+                    tag_rect.y,
+                    tag_rect.w,
+                    tag_rect.h,
+                    8.0,
+                    Rgba::new(1.0, 1.0, 1.0, 0.12),
+                );
+                r.draw_text(
+                    &format!("{song_off:+.1}s"),
+                    tag_rect.x,
+                    tag_rect.y,
+                    tag_rect.w,
+                    tag_rect.h,
+                    family,
+                    9.0 * fscale,
+                    700,
+                    accent.with_alpha(0.90),
+                    TextAlign::Center,
+                    crisp,
+                );
+            }
         }
 
         let media_base_h =
@@ -8688,5 +8923,42 @@ mod tests {
         // Wheel up cycles backwards
         assert!(ui.on_wheel(120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Perf);
+    }
+
+    #[test]
+    fn per_song_lyric_offset_keys_by_youtube_video_id_and_adds_to_base() {
+        let cfg = AppConfig {
+            lyrics_offset_secs: 0.2,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.media.title = "Nếu Những Tiếc Nuối".to_string();
+        ui.media.artist = "Vũ.".to_string();
+        ui.media.browser_tab_hint = Some(crate::notifications::BrowserTabHint {
+            hwnd: 0,
+            tab_index: Some(0),
+            tab_title: "Nếu Những Tiếc Nuối - YouTube Music".to_string(),
+            video_id: Some("e5Td3zrVdX4".to_string()),
+        });
+        assert_eq!(
+            ui.active_song_offset_key().as_deref(),
+            Some("yt:e5Td3zrVdX4")
+        );
+        ui.config
+            .song_lyrics_offsets
+            .insert("yt:e5Td3zrVdX4".to_string(), -12.0);
+        assert!((ui.effective_lyrics_offset() - (-11.8)).abs() < 1e-4);
+
+        // Switching to the Official Audio cut (different videoId) uses its own 0.0s per-song offset!
+        ui.media.browser_tab_hint.as_mut().unwrap().video_id = Some("AAAAAAAAAAA".to_string());
+        assert!((ui.effective_lyrics_offset() - 0.2).abs() < 1e-4);
     }
 }

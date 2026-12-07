@@ -1348,7 +1348,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 5;
+const DISK_CACHE_VERSION: u32 = 6;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -2416,6 +2416,199 @@ fn maybe_align_mv_lyrics(
     }
 }
 
+fn decode_xml_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            match ent {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    if let Some(c) = u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        out.push(c);
+                    }
+                }
+                _ if ent.starts_with('#') => {
+                    if let Some(c) = ent[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                        out.push(c);
+                    }
+                }
+                _ => {
+                    out.push('&');
+                    out.push_str(ent);
+                    out.push(';');
+                }
+            }
+            rest = &after[semi + 1..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_ttml_clock(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(ms) = t.strip_suffix("ms") {
+        return ms.trim().parse::<f64>().ok().map(|v| v / 1000.0);
+    }
+    if let Some(s) = t.strip_suffix('s') {
+        return s.trim().parse::<f64>().ok();
+    }
+    let parts: Vec<&str> = t.split(':').collect();
+    match parts.len() {
+        1 => parts[0].parse::<f64>().ok(),
+        2 => {
+            let m: f64 = parts[0].parse().ok()?;
+            let s: f64 = parts[1].parse().ok()?;
+            Some(m * 60.0 + s)
+        }
+        3 => {
+            let h: f64 = parts[0].parse().ok()?;
+            let m: f64 = parts[1].parse().ok()?;
+            let s: f64 = parts[2].parse().ok()?;
+            Some(h * 3600.0 + m * 60.0 + s)
+        }
+        _ => None,
+    }
+}
+
+fn extract_xml_attr<'a>(tag_attrs: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=");
+    let pos = tag_attrs.find(&needle)?;
+    let rest = tag_attrs[pos + needle.len()..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &rest[1..];
+    let end = inner.find(quote)?;
+    Some(&inner[..end])
+}
+
+/// Lightweight zero-crate TTML `<p begin="..." end="...">...</p>` parser for community synced lyrics.
+pub fn parse_ttml_lines(xml: &str, song_dur: Option<f64>) -> Vec<LyricLine> {
+    let mut timed_lines: Vec<(f64, Option<f64>, String)> = Vec::new();
+    let mut rest = xml;
+    while let Some(open) = rest.find("<p") {
+        let after_p = &rest[open + 2..];
+        let next_ch = after_p.chars().next().unwrap_or(' ');
+        if !next_ch.is_whitespace() && next_ch != '>' {
+            rest = after_p;
+            continue;
+        }
+        let Some(tag_end) = after_p.find('>') else {
+            break;
+        };
+        let attrs = &after_p[..tag_end];
+        let body_start = &after_p[tag_end + 1..];
+        let Some(close) = body_start.find("</p>") else {
+            break;
+        };
+        let inner = &body_start[..close];
+        rest = &body_start[close + 4..];
+
+        if let Some(begin) = extract_xml_attr(attrs, "begin").and_then(parse_ttml_clock) {
+            let end_opt = extract_xml_attr(attrs, "end").and_then(parse_ttml_clock);
+            // Strip nested <span> / <br/> tags and collapse whitespace cleanly
+            let mut stripped = String::with_capacity(inner.len());
+            let mut in_tag = false;
+            for ch in inner.chars() {
+                match ch {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    _ if !in_tag => stripped.push(ch),
+                    _ => {}
+                }
+            }
+            let decoded = decode_xml_entities(&stripped);
+            let clean: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !clean.is_empty() {
+                timed_lines.push((begin.max(0.0), end_opt.map(|e| e.max(0.0)), clean));
+            }
+        }
+    }
+    timed_lines.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    insert_instrumental_breaks(timed_lines, song_dur)
+}
+
+/// Queries the public Unison community synced lyrics database keyed directly by YouTube `videoId`.
+/// Returns `(lines, exact_video_match, clean)` where `exact_video_match` indicates the timestamps
+/// were specifically authored for that exact video ID (so no MV intro shifting is needed).
+fn fetch_unison_by_video_id(
+    http: &mut WinHttpClient,
+    video_id: &str,
+    clean_title: &str,
+    clean_artist: &str,
+    duration_secs: f64,
+) -> (Vec<LyricLine>, bool, bool) {
+    if !is_valid_yt_video_id(video_id) {
+        return (Vec::new(), false, true);
+    }
+    let mut path = format!("/lyrics?v={}", url_encode_component(video_id));
+    if !clean_title.is_empty() {
+        path.push_str("&song=");
+        path.push_str(&url_encode_component(clean_title));
+    }
+    if !clean_artist.is_empty() {
+        path.push_str("&artist=");
+        path.push_str(&url_encode_component(clean_artist));
+    }
+    if duration_secs >= 15.0 {
+        path.push_str(&format!("&duration={}", duration_secs.round() as u32));
+    }
+    let (status, body) = match http.get(
+        "unison.betterlyrics.org",
+        &path,
+        "Accept: application/json\r\n",
+    ) {
+        Ok(res) => res,
+        Err(()) => return (Vec::new(), false, false),
+    };
+    if status == 404 {
+        return (Vec::new(), false, true);
+    }
+    if status != 200 {
+        return (Vec::new(), false, false);
+    }
+    let Ok(val) = serde_json::from_str::<Value>(&body) else {
+        return (Vec::new(), false, true);
+    };
+    let data = &val["data"];
+    let Some(fmt) = data["format"].as_str() else {
+        return (Vec::new(), false, true);
+    };
+    let Some(text) = data["lyrics"].as_str() else {
+        return (Vec::new(), false, true);
+    };
+    let song_dur_opt = (duration_secs >= 15.0).then_some(duration_secs);
+    let lines = match fmt {
+        "lrc" => parse_lrc_with_duration(text, song_dur_opt),
+        "ttml" => parse_ttml_lines(text, song_dur_opt),
+        _ => Vec::new(),
+    };
+    let matched_vid = data["videoId"].as_str() == Some(video_id);
+    (lines, matched_vid, true)
+}
+
 fn fetch_synced_lyrics(
     http: &mut WinHttpClient,
     raw_title: &str,
@@ -2425,12 +2618,41 @@ fn fetch_synced_lyrics(
     source_hint: &str,
     video_id: Option<&str>,
 ) -> FetchOutcome {
+    let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
+    let clean_title = truncate_chars(&raw_ct, 160);
+    let clean_artist = truncate_chars(&raw_ca, 120);
+
+    // 0. For YouTube / YouTube Music tracks with a known videoId, check Unison's videoId-keyed
+    // community synced lyrics first — when matched by exact videoId, timestamps already match that cut!
+    if let Some(vid) = video_id.filter(|v| is_valid_yt_video_id(v)) {
+        let (u_lines, exact_vid, _u_clean) =
+            fetch_unison_by_video_id(http, vid, &clean_title, &clean_artist, duration_secs);
+        if !u_lines.is_empty() {
+            let mut lines = u_lines;
+            if !exact_vid {
+                maybe_align_mv_lyrics(
+                    http,
+                    &mut lines,
+                    (duration_secs >= 15.0).then_some(duration_secs),
+                    raw_title,
+                    &clean_title,
+                    &clean_artist,
+                    duration_secs,
+                    source_hint,
+                    video_id,
+                );
+            }
+            return FetchOutcome {
+                lines,
+                duration_secs: (duration_secs >= 15.0).then_some(duration_secs),
+                clean: true,
+            };
+        }
+    }
+
     let mut outcome =
         fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs);
     if !outcome.lines.is_empty() {
-        let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
-        let clean_title = truncate_chars(&raw_ct, 160);
-        let clean_artist = truncate_chars(&raw_ca, 120);
         maybe_align_mv_lyrics(
             http,
             &mut outcome.lines,
@@ -3368,5 +3590,20 @@ mod tests {
             Some(201.0)
         ));
         assert!((same_dur[0].time_secs - 15.65).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_parse_ttml_synced_lines_and_entities() {
+        let xml = r#"<tt><body><div>
+            <p begin="00:12.500" end="00:16.000"><span>Hello</span> <span>world &amp; friends</span></p>
+            <p begin="1:05.25" end="1:09.00">Second &quot;line&quot;</p>
+        </div></body></tt>"#;
+        let lines = parse_ttml_lines(xml, Some(180.0));
+        let sung: Vec<&LyricLine> = lines.iter().filter(|l| !l.text.is_empty()).collect();
+        assert_eq!(sung.len(), 2);
+        assert!((sung[0].time_secs - 12.5).abs() < 0.01);
+        assert_eq!(sung[0].text, "Hello world & friends");
+        assert!((sung[1].time_secs - 65.25).abs() < 0.01);
+        assert_eq!(sung[1].text, "Second \"line\"");
     }
 }
