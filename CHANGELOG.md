@@ -2,7 +2,7 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
-## [Unreleased]
+## [v1.6.0] - 2026-12-08
 
 ### Added
 - **Auto-Hide at Top Screen Edge & Magnetic Auto-Snap** (#18):

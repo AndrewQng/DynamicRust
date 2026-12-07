@@ -9,7 +9,7 @@
 
 <p>
   <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.5.0-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.5.0" />
+    <img src="https://img.shields.io/badge/Release-v1.6.0-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.6.0" />
   </a>
   <a href="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/AndrewQng/DynamicRust/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status" />
@@ -54,7 +54,7 @@
 
 Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly burning **60–250 MB of RAM** and **10–25% CPU** in the background while stuttering on high-refresh-rate monitors.
 
-**Rustamic (Dynamic Rust) v1.5.0** is engineered in **100% native Rust** across all three desktop operating systems — **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, WinHTTP, and Win32/WinRT** on **Windows**, a **100% Pure Rust `objc2` AppKit + CoreAudio + Apple Events backend** on **macOS (Universal Apple Silicon & Intel)**, and a **100% Pure Rust Wayland/X11 + MPRIS2 + PipeWire/PulseAudio backend** on **Linux** — shipping on Windows as a single **~1.3 MB portable `.exe`** (with native Live Synced Lyrics, WASAPI FFT spectrum, Focus Timer, File Drop Shelf, System Monitor, subsetted embedded Inter & Plus Jakarta Sans fonts, and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
+**Rustamic (Dynamic Rust) v1.6.0** is engineered in **100% native Rust** across all three desktop operating systems — **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, WinHTTP, and Win32/WinRT** on **Windows**, a **100% Pure Rust `objc2` AppKit + CoreAudio + Apple Events backend** on **macOS (Universal Apple Silicon & Intel)**, and a **100% Pure Rust Wayland/X11 + direct `swash` + MPRIS2 + PipeWire/PulseAudio backend** (~10 MB idle RAM) on **Linux** — shipping on Windows as a single **~1.3 MB portable `.exe`** (with native Live Synced Lyrics, WASAPI FFT spectrum, Focus Timer, File Drop Shelf, System Monitor, Auto-Hide Top Edge, Magnetic Auto-Snap, subsetted embedded Inter & Plus Jakarta Sans fonts, and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
 
 ---
 
@@ -62,7 +62,7 @@ Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly bur
 
 Measured live on Windows 11 (x64, 240Hz display):
 
-| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.5.0` (Native GPU)** | Improvement |
+| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.6.0` (Native GPU)** | Improvement |
 | :--- | :---: | :---: | :---: |
 | **Standalone `.exe` Size** | `3.64 MB` *(+ Edge WebView2)* | **`~1.2 MB`** *(incl. 2 fonts + lyrics engine)* | **~3× smaller** |
 | **Total Real RAM (Working Set)** | `~58.3 MB` *(Host + WebView2)* | **`~11 – 14 MB`** *(1 process)* | **~76% less RAM** |
@@ -101,6 +101,7 @@ Measured live on Windows 11 (x64, 240Hz display):
 - **Album-Art Adaptive Liquid Glass & Race-Free Artwork Sync**: Extracts the vibrant dominant color tone from each track's artwork (12-hue saturation-weighted analysis) to dynamically tint the entire Liquid Glass capsule. A dedicated `ThumbnailTracker` eliminates Chromium's two-stage stale cover flashes and supports full-resolution `1280×720` YouTube PNG covers up to `8 MB`.
 - **Web Browsing Mode**: Optional toggle in **Rustamic Studio** that automatically filters out noisy short social/web feed clips (Threads, TikTok, Facebook, Instagram, X/Twitter, Reddit, YouTube Shorts, `< 60s` clips, and unattributed HTML5 web videos) while keeping actively playing browser music, artwork, and synced lyrics uninterrupted.
 - **Double-Click to Jump to Playing App / Tab**: Double-click the Island (or click the album art / source badge) to immediately restore and focus the active music app or switch straight to the exact playing browser tab — supporting Chrome, Edge, Cốc Cốc, Brave, Firefox, Opera, Vivaldi, Zen, Arc, Vertical Tabs, and paused Spotify Web tabs.
+- **Auto-Hide at Top Edge & Magnetic Auto-Snap**: Optional top-edge tuck mode folds the idle pill into an unobtrusive translucent edge lip (`0.00%` CPU) that reveals instantly on edge hover, HUDs, or notifications; dragging magnetically snaps cleanly to Top-Center, corners, Taskbar-Left, and screen edges (hold `Shift` to bypass).
 - **Single-Instance & True Multi-Monitor Support**: Process-wide Windows Named Mutex enforces strictly one Island instance across multi-monitor setups (auto-revealing the running Island on relaunch), with free drag-anywhere across negative virtual coordinates, mixed-DPI persistence, and strict single-monitor bezel clamping.
 - **Universal Media Integration (WinRT SMTC)**: Automatically connects to **Spotify**, **YouTube / YouTube Music**, **Apple Music**, and **VLC** — with bounded WinRT async timeouts, GPU-decoded album art (`WIC → ID2D1BitmapBrush`, zero retained raw bytes), interactive drag-to-seek timeline, real OS multi-session switcher (`1/2`), middle-click Play/Pause, and hardware media-key fallback.
 - **Instant `0ms` Border-Leave Collapse**: Hover to liquid-morph open; move your cursor outside the Island border and it collapses immediately (while **Settings Studio** stays open until you finish configuring).
@@ -117,7 +118,7 @@ Click the **⚙** icon inside the expanded Island (or right-click the System Tra
 | :--- | :--- |
 | **Engine & Font** | Live Hz / FPS / Real RAM telemetry · **Trim RAM** button · Target Refresh Rate (`Auto` or `30–500Hz`) · Hit-Test Rate (`Auto` or `30–500Hz`) · RAM Mode (`Ultra-Low` / `Balanced` / `Perf`) · Animation Speed · VSync / Reduce Motion / Live FPS Badge · Font Rendering, Family, Scale & Weight |
 | **Liquid Glass** | 4 GPU Glass Presets (`Liquid`, `Crystal`, `Frosted`, `Smoked`) · Glass Opacity · Specular Rim & Sheen · Soft Drop Shadow · Ambient Album-Art Glass Glow · 8 Accent Colors |
-| **Island Behavior** | Language (`EN` / `VI` / `中文`) · Free Drag-Anywhere & Multi-Monitor Presets (`Taskbar Left` / `Left` / `Top` / `Right`) · Hover Auto-Open & Delay · Instant `0ms` Collapse · Vector Scale (`85%–125%`) · **Live Synced Lyrics** (Toggle, Lines, Width, Align, Icon, Transition, Speed, Sync Offset) · **Web Browsing Mode** · Clock · Battery · CPU & RAM Telemetry · Camera/Mic Privacy Dots · Notifications & Duration · Fullscreen Auto-Hide · Ghost Mode · Start with Windows · One-Click Reset |
+| **Island Behavior** | Language (`EN` / `VI` / `中文`) · Free Drag-Anywhere, **Magnetic Auto-Snap** & Multi-Monitor Presets (`Taskbar Left` / `Left` / `Top` / `Right`) · **Auto-Hide at Top Edge** · Hover Auto-Open & Delay · Instant `0ms` Collapse · Vector Scale (`85%–125%`) · **Live Synced Lyrics** (Toggle, Lines, Width, Align, Icon, Transition, Speed, Wired/Bluetooth & Per-Song Offset) · **Web Browsing Mode** · Clock · Battery · CPU & RAM Telemetry · Camera/Mic Privacy Dots · Notifications & Duration · Fullscreen Auto-Hide · Ctrl+Hover Click-Through · Ghost Mode · Start with Windows · One-Click Reset |
 
 ---
 
@@ -156,10 +157,10 @@ flowchart LR
 
 No Node.js, Electron, or WebView2 runtime required — grab the native build for your OS from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**:
 
-1. **Windows 10 / 11 (x64)**: Download **`DynamicRust-v1.5.0-windows-x64.exe`** (portable) or **`Rustamic-1.5.0.0-x64.msix`** (MSIX / Microsoft Store package).
-2. **macOS 13+ (Universal — Apple Silicon & Intel)**: Download **`Rustamic-v1.5.0-macos-universal.dmg`**, open it, and drag **Rustamic.app** into **Applications**.
+1. **Windows 10 / 11 (x64)**: Download **`DynamicRust-v1.6.0-windows-x64.exe`** (portable) or **`Rustamic-1.6.0.0-x64.msix`** (MSIX / Microsoft Store package).
+2. **macOS 13+ (Universal — Apple Silicon & Intel)**: Download **`Rustamic-v1.6.0-macos-universal.dmg`**, open it, and drag **Rustamic.app** into **Applications**.
    - *Free ad-hoc signed build note*: On first launch, if macOS Gatekeeper warns about an unidentified developer, **Right-click → Open** (or run `xattr -dr com.apple.quarantine /Applications/Rustamic.app`).
-3. **Linux (x86_64 — Wayland & X11)**: Download **`Rustamic-v1.5.0-linux-x86_64.tar.gz`**, extract, and run `./rustamic`.
+3. **Linux (x86_64 — Wayland & X11)**: Download **`Rustamic-v1.6.0-linux-x86_64.tar.gz`**, extract, and run `./rustamic`.
 4. Hover the pill to expand Media Controls, double-click to jump straight to the playing app/tab, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
 
 > **Tip:** Click/right-click the **Rustamic** tray / menu bar icon to quickly **Show/Hide Island**, open **Rustamic Studio**, or **Quit**.  
@@ -183,7 +184,7 @@ cargo build --release
 Output binaries:
 ```text
 Windows: target/release/dynamic-rust.exe  (~1.2 MB portable executable)
-macOS:   ./packaging/build-macos-dmg.sh v1.5.0  (Universal arm64 + x86_64 .dmg)
+macOS:   ./packaging/build-macos-dmg.sh v1.6.0  (Universal arm64 + x86_64 .dmg)
 Linux:   target/release/dynamic-rust      (Native Wayland & X11 binary)
 ```
 
@@ -193,6 +194,8 @@ Linux:   target/release/dynamic-rust      (Native Wayland & X11 binary)
 
 Huge thanks to everyone who reported bugs and suggested features (see full details & screenshots in [CHANGELOG.md](CHANGELOG.md)):
 
+- **@Imaginalities** — cross-platform `swash` font pipeline, 10 MB Linux RSS & rendering/audio/lyrics optimization overhaul (`v1.6.0`, PR #14)
+- **hoangf._.cun**, **adsk043**, **alt.dxdiag**, **odd.ynd** — compact number jitter, Chrome `Alt+Tab` lag, file-drop Shelf bug reports & top-edge auto-hide / magnetic auto-snap suggestions (`v1.6.0`)
 - **buh_buh.dark** — Windows 11 Taskbar Z-order occlusion report (`v1.3.0`)
 - **inshostline** — 3-monitor duplicate Island report (`v1.2.1`)
 - **dinbatrenxega**, **_baothanhbin_**, **norsche.33** — lyrics matching & ~1s sync delay reports (`v1.2.0`)
