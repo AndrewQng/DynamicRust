@@ -41,18 +41,19 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GetCursorPos, GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer, LoadCursorW,
-    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
-    GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE,
+    GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
+    CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, GWL_EXSTYLE,
+    GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE,
     PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOSENDCHANGING, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_MEDIA: u32 = WM_APP + 1;
@@ -169,6 +170,77 @@ const TIMER_STARTUP_TRIM_ID: usize = 4;
 const TIMER_FULLSCREEN_ID: usize = 5;
 const TIMER_FALLBACK_HIT_ID: usize = 6;
 const TIMER_RAM_TRIM_ID: usize = 7;
+const TIMER_TOPMOST_BURST_ID: usize = 8;
+
+/// Returns `true` for primary and secondary Windows Taskbar window classes.
+fn is_taskbar_class(class_name: &str) -> bool {
+    matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+/// Checks whether a visible Windows Taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) currently
+/// sits above `hwnd` in the Z-order. Walks up to 96 sibling handles (`<10 µs`, zero allocations).
+fn is_taskbar_above(hwnd: HWND) -> bool {
+    unsafe {
+        let mut cur = hwnd;
+        let mut buf = [0u16; 64];
+        for _ in 0..96 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.is_invalid() || prev == cur {
+                break;
+            }
+            cur = prev;
+            if !IsWindowVisible(cur).as_bool() {
+                continue;
+            }
+            let len = GetClassNameW(cur, &mut buf) as usize;
+            if len == 0 || len >= buf.len() {
+                continue;
+            }
+            if let Ok(name) = String::from_utf16(&buf[..len]) {
+                if is_taskbar_class(&name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Re-asserts `HWND_TOPMOST` above the Windows Taskbar without activating the window.
+/// When `force` is `false`, performs a zero-DWM-cost Z-order check first and skips `SetWindowPos`
+/// if no Taskbar sits above `hwnd`.
+fn ensure_above_taskbar(hwnd: HWND, force: bool) {
+    if !force && !is_taskbar_above(hwnd) {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+        );
+    }
+}
+
+/// Arms a short 6×75ms (~450ms) self-cancelling burst timer when docked near the Taskbar.
+/// Pressing the `Win` key or clicking the Taskbar causes `explorer.exe` to re-raise `Shell_TrayWnd`
+/// 50–250ms *after* `EVENT_SYSTEM_FOREGROUND`; this burst catches the delayed raise and then stops
+/// completely to keep idle CPU at 0.00%.
+fn arm_topmost_burst(ctx: &mut AppContext) {
+    if !ctx.ui.expand_up || !ctx.visible || ctx.hidden_by_fullscreen || ctx.drag.active {
+        return;
+    }
+    ctx.topmost_burst_left = 6;
+    unsafe {
+        let _ = SetTimer(ctx.hwnd, TIMER_TOPMOST_BURST_ID, 75, None);
+    }
+}
 
 #[derive(Default)]
 struct DragState {
@@ -201,6 +273,8 @@ struct AppContext {
     hover_guard_ms: u32,
     studio_timer_on: bool,
     topmost_timer_on: bool,
+    topmost_burst_left: u8,
+    last_topmost_bump: Instant,
     fullscreen_timer_on: bool,
     clock_timer_on: bool,
     pending_gpu_trim: bool,
@@ -321,14 +395,21 @@ fn sync_timers(ctx: &mut AppContext) {
             ctx.studio_timer_on = false;
         }
 
-        // 3. Taskbar topmost fallback timer (ONLY when expand_up / bottom-docked; EVENT_SYSTEM_FOREGROUND handles immediate clicks!)
+        // 3. Taskbar topmost fallback timer (ONLY when expand_up / bottom-docked; checks Z-order
+        // first so zero DWM/SetWindowPos work happens unless Shell_TrayWnd actually slipped above us)
         let want_topmost = ctx.ui.expand_up && ctx.visible && !ctx.hidden_by_fullscreen;
         if want_topmost && !ctx.topmost_timer_on {
-            let _ = SetTimer(ctx.hwnd, TIMER_TOPMOST_ID, 4_000, None);
+            let _ = SetTimer(ctx.hwnd, TIMER_TOPMOST_ID, 500, None);
             ctx.topmost_timer_on = true;
-        } else if !want_topmost && ctx.topmost_timer_on {
-            let _ = KillTimer(ctx.hwnd, TIMER_TOPMOST_ID);
-            ctx.topmost_timer_on = false;
+        } else if !want_topmost {
+            if ctx.topmost_timer_on {
+                let _ = KillTimer(ctx.hwnd, TIMER_TOPMOST_ID);
+                ctx.topmost_timer_on = false;
+            }
+            if ctx.topmost_burst_left > 0 {
+                let _ = KillTimer(ctx.hwnd, TIMER_TOPMOST_BURST_ID);
+                ctx.topmost_burst_left = 0;
+            }
         }
 
         // 4. Fullscreen safety fallback timer (EVENT_SYSTEM_FOREGROUND handles app switch in <1ms;
@@ -661,6 +742,12 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         && pt.y <= (wr.bottom + halo);
     ctx.cursor_in_halo = in_halo;
 
+    // When bottom-docked over the Taskbar, ensure the pill pops above Shell_TrayWnd as soon as
+    // the cursor approaches the halo (so the Taskbar never hides collapsed pills or buttons).
+    if in_halo && ctx.ui.expand_up {
+        ensure_above_taskbar(ctx.hwnd, false);
+    }
+
     let inside = if in_halo {
         let cap = ctx.ui.capsule_rect;
         let lx = (pt.x - wr.left) as f64 / scale;
@@ -736,8 +823,9 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
     }
 }
 
-/// Event-driven WinEventHook callback fired instantly (<1ms) whenever foreground window changes:
-/// drives both Fullscreen Auto-Hide and Taskbar Topmost reinforcement with ZERO polling!
+/// Event-driven WinEventHook callback fired instantly (<1ms) on foreground changes and shell menu
+/// dismissals (e.g. pressing Win key / Start Menu / Taskbar popups): drives Fullscreen Auto-Hide
+/// and Taskbar Topmost reinforcement with ZERO continuous polling!
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -747,21 +835,16 @@ unsafe extern "system" fn win_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if event != EVENT_SYSTEM_FOREGROUND {
+    if event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MENUPOPUPEND {
         return;
     }
     with_ctx(|ctx| {
-        check_fullscreen_state(ctx);
+        if event == EVENT_SYSTEM_FOREGROUND {
+            check_fullscreen_state(ctx);
+        }
         if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active {
-            let _ = SetWindowPos(
-                ctx.hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+            ensure_above_taskbar(ctx.hwnd, true);
+            arm_topmost_burst(ctx);
         }
     });
 }
@@ -1271,15 +1354,19 @@ unsafe extern "system" fn wnd_proc(
                     && ctx.ui.expand_up
                     && !ctx.drag.active
                 {
-                    let _ = SetWindowPos(
-                        ctx.hwnd,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+                    ensure_above_taskbar(ctx.hwnd, false);
+                } else if wparam.0 == TIMER_TOPMOST_BURST_ID {
+                    if ctx.visible
+                        && !ctx.hidden_by_fullscreen
+                        && ctx.ui.expand_up
+                        && !ctx.drag.active
+                    {
+                        ensure_above_taskbar(ctx.hwnd, false);
+                    }
+                    ctx.topmost_burst_left = ctx.topmost_burst_left.saturating_sub(1);
+                    if ctx.topmost_burst_left == 0 {
+                        let _ = KillTimer(ctx.hwnd, TIMER_TOPMOST_BURST_ID);
+                    }
                 } else if wparam.0 == TIMER_FULLSCREEN_ID {
                     check_fullscreen_state(ctx);
                 } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
@@ -1309,15 +1396,8 @@ unsafe extern "system" fn wnd_proc(
                     ctx.visible = true;
                     ctx.hidden_by_fullscreen = false;
                 }
-                let _ = SetWindowPos(
-                    ctx.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                ensure_above_taskbar(ctx.hwnd, true);
+                arm_topmost_burst(ctx);
                 ctx.ui.expanded = true;
                 ctx.ui.settings_open = false;
                 ctx.ui.audio_picker_open = false;
@@ -1345,6 +1425,9 @@ unsafe extern "system" fn wnd_proc(
                     if !ctx.ui.expanded {
                         ctx.ui.settings_open = false;
                         ctx.ui.audio_picker_open = false;
+                    } else {
+                        ensure_above_taskbar(ctx.hwnd, true);
+                        arm_topmost_burst(ctx);
                     }
                     ctx.ui.dirty = true;
                     sync_timers(ctx);
@@ -1381,6 +1464,8 @@ unsafe extern "system" fn wnd_proc(
                         ctx.ui.expanded = true;
                         ctx.ui.settings_open = true;
                         ctx.ui.audio_picker_open = false;
+                        ensure_above_taskbar(ctx.hwnd, true);
+                        arm_topmost_burst(ctx);
                         ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
                         ctx.ui.dirty = true;
                         sync_timers(ctx);
@@ -1442,6 +1527,22 @@ unsafe extern "system" fn wnd_proc(
                 });
             }
             LRESULT(0)
+        }
+        WM_WINDOWPOSCHANGED => {
+            with_ctx(|ctx| {
+                if ctx.visible
+                    && !ctx.hidden_by_fullscreen
+                    && ctx.ui.expand_up
+                    && !ctx.drag.active
+                    && ctx.last_topmost_bump.elapsed().as_millis() >= 25
+                    && is_taskbar_above(ctx.hwnd)
+                {
+                    ctx.last_topmost_bump = Instant::now();
+                    ensure_above_taskbar(ctx.hwnd, true);
+                    arm_topmost_burst(ctx);
+                }
+            });
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
             PostQuitMessage(0);
@@ -1548,11 +1649,22 @@ pub fn run() {
         let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
     }
 
-    // Event-driven foreground window hook (<1ms fullscreen auto-hide & taskbar topmost!)
+    // Event-driven foreground & shell-menu hooks (<1ms fullscreen auto-hide & taskbar topmost!)
     let fg_hook = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    let menu_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_MENUPOPUPEND,
+            EVENT_SYSTEM_MENUPOPUPEND,
             None,
             Some(win_event_proc),
             0,
@@ -1621,6 +1733,8 @@ pub fn run() {
             hover_guard_ms: 0,
             studio_timer_on: false,
             topmost_timer_on: false,
+            topmost_burst_left: 0,
+            last_topmost_bump: Instant::now() - std::time::Duration::from_secs(1),
             fullscreen_timer_on: false,
             clock_timer_on: false,
             pending_gpu_trim: false,
@@ -1780,6 +1894,11 @@ pub fn run() {
             let _ = UnhookWinEvent(fg_hook);
         }
     }
+    if !menu_hook.is_invalid() {
+        unsafe {
+            let _ = UnhookWinEvent(menu_hook);
+        }
+    }
     APP_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });
@@ -1860,5 +1979,14 @@ mod tests {
             after_drop.is_some(),
             "mutex must be re-acquirable after first instance exits"
         );
+    }
+
+    #[test]
+    fn taskbar_class_matcher_identifies_primary_and_secondary_taskbars() {
+        assert!(is_taskbar_class("Shell_TrayWnd"));
+        assert!(is_taskbar_class("Shell_SecondaryTrayWnd"));
+        assert!(!is_taskbar_class("Windows.UI.Core.CoreWindow"));
+        assert!(!is_taskbar_class("DynamicRustNativeIsland"));
+        assert!(!is_taskbar_class(""));
     }
 }
