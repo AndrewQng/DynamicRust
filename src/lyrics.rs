@@ -753,72 +753,112 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     parse_lrc_with_duration(lrc, None)
 }
 
+/// Splits a single raw LRC line into separate segments whenever a valid `[mm:ss.xx]` (or
+/// `[h:mm:ss.xx]`) timestamp appears AFTER lyric text on the same line (handles broken LRCLIB
+/// uploads missing `\n` newlines), while preserving leading multi-timestamp chorus lines like
+/// `[00:12.00][01:45.00] Chorus text`.
+fn split_inline_lrc_segments(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut seg_start = 0usize;
+    let mut has_text_in_seg = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(rel_close) = line[i + 1..].find(']') {
+                let close = i + 1 + rel_close;
+                if parse_lrc_timestamp(&line[i + 1..close]).is_some() {
+                    if has_text_in_seg && i > seg_start {
+                        out.push(line[seg_start..i].trim());
+                        seg_start = i;
+                        has_text_in_seg = false;
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            has_text_in_seg = true;
+        }
+        i += 1;
+    }
+    let tail = line[seg_start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLine> {
     let mut entries: Vec<(f64, Option<f64>, String)> = Vec::new();
     let mut offset_secs: f64 = 0.0;
 
     for raw_line in lrc.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('{') {
+        let trimmed_raw = raw_line.trim();
+        if trimmed_raw.is_empty() || trimmed_raw.starts_with('{') {
             // Skip blank lines and NetEase JSON credit headers (`{"t":0,"c":[...]}`)
             continue;
         }
-        // Check [offset:±ms]
-        if let Some(rest) = line.strip_prefix("[offset:") {
-            if let Some(end) = rest.find(']') {
-                if let Ok(ms) = rest[..end].trim().parse::<f64>() {
-                    offset_secs = ms / 1000.0;
+        for line in split_inline_lrc_segments(trimmed_raw) {
+            // Check [offset:±ms]
+            if let Some(rest) = line.strip_prefix("[offset:") {
+                if let Some(end) = rest.find(']') {
+                    if let Ok(ms) = rest[..end].trim().parse::<f64>() {
+                        offset_secs = ms / 1000.0;
+                    }
+                }
+                continue;
+            }
+
+            let mut timestamps = Vec::new();
+            let mut cursor = line;
+            while cursor.starts_with('[') {
+                let Some(close_idx) = cursor.find(']') else {
+                    break;
+                };
+                let tag = &cursor[1..close_idx];
+                if let Some(ts) = parse_lrc_timestamp(tag) {
+                    timestamps.push(ts);
+                    cursor = &cursor[close_idx + 1..];
+                } else {
+                    // Non-timestamp metadata tag like [ar:...], [ti:...] -> skip segment
+                    timestamps.clear();
+                    break;
                 }
             }
-            continue;
-        }
 
-        let mut timestamps = Vec::new();
-        let mut cursor = line;
-        while cursor.starts_with('[') {
-            let Some(close_idx) = cursor.find(']') else {
-                break;
-            };
-            let tag = &cursor[1..close_idx];
-            if let Some(ts) = parse_lrc_timestamp(tag) {
-                timestamps.push(ts);
-                cursor = &cursor[close_idx + 1..];
-            } else {
-                // Non-timestamp metadata tag like [ar:...], [ti:...] -> skip line
-                timestamps.clear();
-                break;
+            if timestamps.is_empty() {
+                continue;
             }
-        }
 
-        if timestamps.is_empty() {
-            continue;
-        }
-
-        let (cleaned, last_word_ts) = strip_enhanced_lrc_tags(cursor.trim());
-        if !cleaned.is_empty() && is_credit_or_notice_line(&cleaned) {
-            continue;
-        }
-        // Treat pure-symbol / music-note placeholders (e.g. "[00:00.00] ♪", "♫", "...", "---")
-        // as empty instrumental markers so the pill shows the full song title instead of a bare "♪"!
-        let text = if cleaned.chars().any(|c| c.is_alphanumeric()) {
-            cleaned
-        } else {
-            String::new()
-        };
-        let multi = timestamps.len() > 1;
-        for ts in timestamps {
-            if entries.len() >= 2000 {
-                break;
+            let (cleaned, last_word_ts) = strip_enhanced_lrc_tags(cursor.trim());
+            if !cleaned.is_empty() && is_credit_or_notice_line(&cleaned) {
+                continue;
             }
-            let start = (ts - offset_secs).max(0.0);
-            // If Enhanced LRC provided word end timestamps on a single-stamp line, keep a slight
-            // tail (+0.6s) as the sung line's approximate end for instrumental gap clearing.
-            let end_opt = if !multi {
-                last_word_ts.map(|w| (w - offset_secs + 0.6).max(start))
+            // Treat pure-symbol / music-note placeholders (e.g. "[00:00.00] ♪", "♫", "...", "---")
+            // as empty instrumental markers so the pill shows the full song title instead of a bare "♪"!
+            let text = if cleaned.chars().any(|c| c.is_alphanumeric()) {
+                cleaned
             } else {
-                None
+                String::new()
             };
-            entries.push((start, end_opt, text.clone()));
+            let multi = timestamps.len() > 1;
+            for ts in timestamps {
+                if entries.len() >= 2000 {
+                    break;
+                }
+                let start = (ts - offset_secs).max(0.0);
+                // If Enhanced LRC provided word end timestamps on a single-stamp line, keep a slight
+                // tail (+0.6s) as the sung line's approximate end for instrumental gap clearing.
+                let end_opt = if !multi {
+                    last_word_ts.map(|w| (w - offset_secs + 0.6).max(start))
+                } else {
+                    None
+                };
+                entries.push((start, end_opt, text.clone()));
+            }
         }
     }
 
@@ -1278,7 +1318,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 2;
+const DISK_CACHE_VERSION: u32 = 3;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -2341,6 +2381,31 @@ mod tests {
         assert_eq!(lines[3].text, "");
         assert!((lines[4].time_secs - 62.0).abs() < 0.01);
         assert_eq!(lines[4].text, "Điệp khúc lặp lại");
+    }
+
+    #[test]
+    fn test_parse_inline_missing_newline_lrc_timestamps() {
+        // Real LRCLIB failure mode: multiple timed lines concatenated onto one line without `\n`
+        let lrc = "[00:38.20] Không còn nhớ gì nữa [00:41.86] Và ta nhớ về một chiều mưa [00:46.11] Mình đã ôm lấy nhau [00:47.44] Vì sao lại thế\n[01:10.00][02:10.00] Điệp khúc lặp lại";
+        let lines = parse_lrc(lrc);
+        let texts: Vec<&str> = lines
+            .iter()
+            .filter(|l| !l.text.is_empty())
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Không còn nhớ gì nữa",
+                "Và ta nhớ về một chiều mưa",
+                "Mình đã ôm lấy nhau",
+                "Vì sao lại thế",
+                "Điệp khúc lặp lại",
+                "Điệp khúc lặp lại",
+            ]
+        );
+        // Ensure zero raw `[mm:ss.xx]` timestamps leak into lyric lines
+        assert!(lines.iter().all(|l| !l.text.contains('[')));
     }
 
     #[test]
