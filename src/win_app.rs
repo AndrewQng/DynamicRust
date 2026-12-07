@@ -1,5 +1,5 @@
 ﻿use crate::{audio, config, i18n, lyrics, media, notifications, perf, system, tray};
-use crate::audio::{AudioDevice, VolumeState};
+use crate::audio::{AudioDevice, AudioSpectrum, VolumeState};
 use crate::config::AppConfig;
 use crate::lyrics::LyricsController;
 use crate::media::{MediaCommand, MediaController};
@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use crate::system::SystemController;
 use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
-use crate::ui::{UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
+use crate::ui::{SystemHudKind, UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
@@ -25,7 +25,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
@@ -38,7 +38,10 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
     GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
@@ -51,7 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT,
+    WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -174,6 +178,9 @@ const TIMER_FULLSCREEN_ID: usize = 5;
 const TIMER_FALLBACK_HIT_ID: usize = 6;
 const TIMER_RAM_TRIM_ID: usize = 7;
 const TIMER_TOPMOST_BURST_ID: usize = 8;
+const TIMER_BRIGHTNESS_ID: usize = 9;
+const DBT_DEVICEARRIVAL: usize = 0x8000;
+const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
 /// Returns `true` for primary and secondary Windows Taskbar window classes.
 fn is_taskbar_class(class_name: &str) -> bool {
@@ -347,6 +354,16 @@ struct AppContext {
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
+    spectrum: AudioSpectrum,
+    caps_lock_on: bool,
+    num_lock_on: bool,
+    ctrl_held: bool,
+    has_laptop_lcd: bool,
+    last_brightness: Option<u8>,
+    brightness_timer_on: bool,
+    last_device_hud_at: Instant,
+    prev_bt_names: Vec<String>,
+    pending_drag_out_path: Option<String>,
     drag: DragState,
     last_capsule_click: Option<(Instant, POINT, bool)>,
     click_through: bool,
@@ -526,6 +543,16 @@ fn sync_timers(ctx: &mut AppContext) {
             let _ = SetTimer(ctx.hwnd, TIMER_FALLBACK_HIT_ID, want_guard_ms, None);
             ctx.hover_guard_ms = want_guard_ms;
         }
+
+        // 6. Laptop LCD brightness HUD monitor (ONLY on laptops with \\.\LCD + show_system_huds; 0 timers on desktops!)
+        let want_bright = ctx.has_laptop_lcd && ctx.ui.config.show_system_huds && ctx.visible;
+        if want_bright && !ctx.brightness_timer_on {
+            let _ = SetTimer(ctx.hwnd, TIMER_BRIGHTNESS_ID, 450, None);
+            ctx.brightness_timer_on = true;
+        } else if !want_bright && ctx.brightness_timer_on {
+            let _ = KillTimer(ctx.hwnd, TIMER_BRIGHTNESS_ID);
+            ctx.brightness_timer_on = false;
+        }
     }
 }
 
@@ -557,24 +584,20 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32,
     let pad_top_px = (12.0 * scale).round() as i32;
     let bottom_anchor_px = ((CANVAS_H - BOTTOM_PAD) * scale).round() as i32;
 
+    let top_y_px = if cfg.island_shape == "notch" {
+        mon.top
+    } else {
+        mon.top + (10.0 * scale).round() as i32 - pad_top_px
+    };
+
     let (final_x, final_y, expand_up, anchor_align) = match cfg.dock_position.as_str() {
         "taskbar-left" => {
             let taskbar_top = mon.bottom - taskbar_h;
             let pill_bottom = taskbar_top + (taskbar_h + pill_h_px) / 2;
             (mon.left, pill_bottom - bottom_anchor_px, true, 0u8)
         }
-        "top-left" => (
-            mon.left,
-            mon.top + (10.0 * scale).round() as i32 - pad_top_px,
-            false,
-            0u8,
-        ),
-        "top-right" => (
-            mon.right - phys_w,
-            mon.top + (10.0 * scale).round() as i32 - pad_top_px,
-            false,
-            2u8,
-        ),
+        "top-left" => (mon.left, top_y_px, false, 0u8),
+        "top-right" => (mon.right - phys_w, top_y_px, false, 2u8),
         "custom"
             if (cfg.custom_screen_x.is_some() && cfg.custom_screen_y.is_some())
                 || (cfg.custom_x >= 0 && cfg.custom_y >= 0) =>
@@ -610,12 +633,7 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32,
             };
             (wx, wy, expand_up, align)
         }
-        _ => (
-            mon.left + (mon_w - phys_w) / 2,
-            mon.top + (10.0 * scale).round() as i32 - pad_top_px,
-            false,
-            1u8,
-        ),
+        _ => (mon.left + (mon_w - phys_w) / 2, top_y_px, false, 1u8),
     };
 
     let (final_x, final_y) = clamp_window_to_monitor(final_x, final_y, phys_w, phys_h, mon);
@@ -848,11 +866,20 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         false
     };
 
-    let should_ignore = !inside;
+    let ctrl_now = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0;
+    ctx.ctrl_held = ctrl_now;
+    let pass_through =
+        ctx.ui.config.ctrl_click_through && ctrl_now && inside && !ctx.ui.show_studio();
+    if ctx.ui.ctrl_passthrough != pass_through {
+        ctx.ui.ctrl_passthrough = pass_through;
+        ctx.ui.dirty = true;
+    }
+
+    let should_ignore = !inside || pass_through;
     if ctx.click_through != should_ignore {
         set_click_through(ctx.hwnd, should_ignore);
         ctx.click_through = should_ignore;
-        if inside {
+        if inside && !pass_through {
             // Reinforce TOPMOST when entering Island so borderless games never steal hover/clicks,
             // while avoiding unnecessary Z-order nudges when already above our Taskbar owner.
             let has_owner = !ctx.taskbar_owner.is_invalid();
@@ -1111,6 +1138,12 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     );
                 }
             }
+            UiEffect::OpenFilePath(path) => {
+                system::open_file_path(&path);
+            }
+            UiEffect::StartFileDragOut(path) => {
+                ctx.pending_drag_out_path = Some(path);
+            }
             UiEffect::TrimRam => {
                 ctx.pending_gpu_trim = true;
                 perf::trim_process_working_set();
@@ -1168,12 +1201,64 @@ unsafe extern "system" fn wnd_proc(
         WM_INPUT => {
             with_ctx(|ctx| {
                 ctx.last_raw_input_at = Instant::now();
-                evaluate_hover_from_cursor(ctx, false);
+                let caps_now = (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0;
+                if caps_now != ctx.caps_lock_on {
+                    ctx.caps_lock_on = caps_now;
+                    ctx.ui.on_system_hud(SystemHudKind::CapsLock(caps_now));
+                }
+                let num_now = (GetKeyState(VK_NUMLOCK.0 as i32) & 1) != 0;
+                if num_now != ctx.num_lock_on {
+                    ctx.num_lock_on = num_now;
+                    ctx.ui.on_system_hud(SystemHudKind::NumLock(num_now));
+                }
+                let ctrl_now = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+                let ctrl_changed = ctrl_now != ctx.ctrl_held;
+                evaluate_hover_from_cursor(ctx, ctrl_changed);
                 if ctx.hover_guard_ms == 16 {
                     set_hover_guard_ms(ctx, 120);
                 }
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            let mut dropped = Vec::with_capacity(count as usize);
+            let mut buf = vec![0u16; 512];
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, Some(&mut buf)) as usize;
+                if len > 0 && len < buf.len() {
+                    if let Ok(path) = String::from_utf16(&buf[..len]) {
+                        dropped.push(path);
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !dropped.is_empty() {
+                with_ctx(|ctx| {
+                    let eff = ctx.ui.on_files_dropped(dropped);
+                    apply_effects(ctx, eff);
+                });
+            }
+            LRESULT(0)
+        }
+        WM_DEVICECHANGE => {
+            if wparam.0 == DBT_DEVICEARRIVAL || wparam.0 == DBT_DEVICEREMOVECOMPLETE {
+                with_ctx(|ctx| {
+                    if ctx.ui.config.show_system_huds
+                        && ctx.last_device_hud_at.elapsed().as_millis() >= 1_500
+                    {
+                        ctx.last_device_hud_at = Instant::now();
+                        let kind = if wparam.0 == DBT_DEVICEARRIVAL {
+                            SystemHudKind::DeviceConnected("Device Connected".to_string())
+                        } else {
+                            SystemHudKind::DeviceDisconnected("Device Disconnected".to_string())
+                        };
+                        ctx.ui.on_system_hud(kind);
+                    }
+                });
+            }
+            LRESULT(1)
         }
         WM_MOUSEMOVE => {
             with_ctx(|ctx| {
@@ -1371,7 +1456,29 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_AUDIO_DEVICES => {
             with_ctx(|ctx| {
                 if let Ok(devs) = ctx.audio_devices_latest.lock() {
-                    ctx.ui.audio_devices = devs.clone();
+                    let new_devs = devs.clone();
+                    drop(devs);
+                    let next_bt: Vec<String> = new_devs
+                        .iter()
+                        .filter(|d| d.is_bluetooth)
+                        .map(|d| d.name.clone())
+                        .collect();
+                    if !ctx.prev_bt_names.is_empty() || !ctx.ui.audio_devices.is_empty() {
+                        if let Some(added) =
+                            next_bt.iter().find(|n| !ctx.prev_bt_names.contains(n))
+                        {
+                            ctx.last_device_hud_at = Instant::now();
+                            ctx.ui.on_system_hud(SystemHudKind::DeviceConnected(added.clone()));
+                        } else if let Some(removed) =
+                            ctx.prev_bt_names.iter().find(|n| !next_bt.contains(n))
+                        {
+                            ctx.last_device_hud_at = Instant::now();
+                            ctx.ui
+                                .on_system_hud(SystemHudKind::DeviceDisconnected(removed.clone()));
+                        }
+                    }
+                    ctx.prev_bt_names = next_bt;
+                    ctx.ui.audio_devices = new_devs;
                     ctx.ui.dirty = true;
                 }
             });
@@ -1468,6 +1575,16 @@ unsafe extern "system" fn wnd_proc(
                     }
                 } else if wparam.0 == TIMER_FULLSCREEN_ID {
                     check_fullscreen_state(ctx);
+                } else if wparam.0 == TIMER_BRIGHTNESS_ID {
+                    if let Some(b) = system::read_laptop_brightness() {
+                        if ctx.last_brightness != Some(b) {
+                            let had_prev = ctx.last_brightness.is_some();
+                            ctx.last_brightness = Some(b);
+                            if had_prev {
+                                ctx.ui.on_system_hud(SystemHudKind::Brightness(b));
+                            }
+                        }
+                    }
                 } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
                     // Hybrid in-game / Admin-window hover guard:
                     // If WM_INPUT is actively delivering events (normal desktop), stay relaxed at 120ms.
@@ -1704,7 +1821,7 @@ pub fn run() {
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
     }
 
     let mut initial_cfg = config::load_config();
@@ -1758,6 +1875,9 @@ pub fn run() {
 
     apply_ghost_mode(hwnd, initial_cfg.ghost_mode);
     extend_dwm_glass_frame(hwnd);
+    unsafe {
+        DragAcceptFiles(hwnd, true);
+    }
 
     let (phys_w, phys_h, init_expand_up, init_align, init_rect, actual_dpi) =
         position_window(hwnd, &initial_cfg, dpi);
@@ -1770,15 +1890,23 @@ pub fn run() {
     let mut renderer = NativeRenderer::new(hwnd, phys_w, phys_h, actual_dpi)
         .expect("Failed to initialize Direct2D/DirectComposition GPU renderer");
 
-    // Register Raw Input mouse sink -> ultra-low-latency desktop hover (hybrid watchdog handles games/Admin apps)
+    // Register Raw Input mouse + keyboard sinks -> ultra-low-latency hover, Ctrl click-through & Caps/NumLock HUDs!
     unsafe {
-        let rid = RAWINPUTDEVICE {
-            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
-            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
-            dwFlags: RIDEV_INPUTSINK,
-            hwndTarget: hwnd,
-        };
-        let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        let rids = [
+            RAWINPUTDEVICE {
+                usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+                usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            },
+            RAWINPUTDEVICE {
+                usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+                usUsage: 0x06,     // HID_USAGE_GENERIC_KEYBOARD
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            },
+        ];
+        let _ = RegisterRawInputDevices(&rids, std::mem::size_of::<RAWINPUTDEVICE>() as u32);
     }
 
     // Event-driven foreground & shell-menu hooks (<1ms fullscreen auto-hide & taskbar topmost!)
@@ -1843,6 +1971,11 @@ pub fn run() {
         let _ = SetTimer(hwnd, TIMER_RAM_TRIM_ID, 45_000, None);
     }
 
+    let init_brightness = system::read_laptop_brightness();
+    let spectrum = AudioSpectrum::start();
+    let init_caps = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
+    let init_num = unsafe { (GetKeyState(VK_NUMLOCK.0 as i32) & 1) != 0 };
+
     APP_CTX.with(|cell| {
         let mut ctx = AppContext {
             hwnd,
@@ -1856,6 +1989,16 @@ pub fn run() {
             sys_ctrl,
             volume_latest,
             audio_devices_latest,
+            spectrum,
+            caps_lock_on: init_caps,
+            num_lock_on: init_num,
+            ctrl_held: false,
+            has_laptop_lcd: init_brightness.is_some(),
+            last_brightness: init_brightness,
+            brightness_timer_on: false,
+            last_device_hud_at: Instant::now() - std::time::Duration::from_secs(5),
+            prev_bt_names: Vec::new(),
+            pending_drag_out_path: None,
             drag: DragState::default(),
             last_capsule_click: None,
             click_through: true,
@@ -1910,9 +2053,17 @@ pub fn run() {
         }
 
         let mut wait_us: Option<u64> = None;
+        let mut drag_out_path: Option<String> = None;
 
         APP_CTX.with(|cell| {
             if let Some(ctx) = cell.borrow_mut().as_mut() {
+                if let Some(p) = ctx.pending_drag_out_path.take() {
+                    if !ctx.taskbar_owner.is_invalid() {
+                        set_window_owner(ctx.hwnd, HWND::default());
+                        ctx.taskbar_owner = HWND::default();
+                    }
+                    drag_out_path = Some(p);
+                }
                 if ctx.pending_gpu_trim {
                     ctx.pending_gpu_trim = false;
                     if ctx.ui.media.is_playing && !ctx.ui.show_studio() {
@@ -1964,6 +2115,17 @@ pub fn run() {
                         evaluate_hover_from_cursor(ctx, true);
                     }
 
+                    let want_spec = ctx.ui.wants_live_spectrum();
+                    ctx.spectrum.set_active(want_spec);
+                    if want_spec {
+                        let (bands, beat) = ctx.spectrum.read();
+                        ctx.ui.spectrum_bands = bands;
+                        ctx.ui.spectrum_beat = beat;
+                    } else {
+                        ctx.ui.spectrum_bands = [0.0; 5];
+                        ctx.ui.spectrum_beat = 0.0;
+                    }
+
                     if animating || ctx.ui.dirty {
                         ctx.ui.render(&mut renderer);
                     }
@@ -1987,10 +2149,21 @@ pub fn run() {
                 } else if let Some(deadline_sleep) = ctx.ui.next_deadline_us() {
                     // Static deadline pending (e.g. Volume HUD or Notification banner):
                     // 0 GPU redraws! Just sleep in kernel until the exact deadline expires!
+                    ctx.spectrum.set_active(false);
                     wait_us = Some(deadline_sleep);
+                } else {
+                    ctx.spectrum.set_active(false);
                 }
             }
         });
+
+        if let Some(path) = drag_out_path {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let _ = system::start_file_drag_out(&path);
+            with_ctx(sync_taskbar_owner);
+        }
 
         unsafe {
             match wait_us {
@@ -2038,6 +2211,9 @@ pub fn run() {
     APP_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });
+    unsafe {
+        OleUninitialize();
+    }
 }
 
 #[cfg(test)]

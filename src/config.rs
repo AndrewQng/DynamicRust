@@ -45,9 +45,17 @@ pub struct AppConfig {
     pub lyrics_idle_lines: u8,      // 1..=3 lines visible in collapsed lyric pill
     pub lyrics_dynamic_width: bool,   // true = spring-stretch pill width to each sentence; false = fixed per-song width
     pub lyrics_align: String,         // "left" | "center" | "right"
-    pub lyrics_transition: String,    // "fade" | "slide" | "wipe" | "none" (1-line compact mode only)
+    pub lyrics_transition: String,    // "fade" | "slide" | "wipe" | "karaoke" | "none" (1-line compact mode)
     pub lyrics_transition_speed: f32, // 0.3..2.5 (1.0 = normal ~320ms, <1 slower, >1 snappier)
-    pub lyrics_offset_secs: f32,      // -60.0..60.0s manual sync fine-tune (+delays lyrics, -advances)
+    pub lyrics_offset_secs: f32,      // -60.0..60.0s wired/default sync offset (+delays lyrics, -advances)
+    pub lyrics_bt_offset_secs: f32,   // -60.0..60.0s automatic Bluetooth output sync offset
+    pub auto_bt_lyrics_offset: bool,  // switch offset automatically when default output is Bluetooth
+    pub visualizer_style: String,     // "bars" (WASAPI FFT) | "pulse" (beat orb) | "classic" (lightweight sine)
+    pub progress_style: String,       // "wavy" | "slim"
+    pub island_shape: String,         // "pill" | "notch" (flush top bezel)
+    pub ctrl_click_through: bool,     // hold Ctrl while hovering to pass clicks through Island
+    pub show_system_huds: bool,       // CapsLock/NumLock, laptop brightness, USB/Bluetooth device HUDs
+    pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
     pub show_volume_hud: bool,
     pub ambient_glow: bool,
     pub enable_island: bool,
@@ -117,6 +125,14 @@ impl Default for AppConfig {
             lyrics_transition: "fade".to_string(),
             lyrics_transition_speed: 1.0,
             lyrics_offset_secs: 0.0,
+            lyrics_bt_offset_secs: 0.22,
+            auto_bt_lyrics_offset: true,
+            visualizer_style: "bars".to_string(),
+            progress_style: "wavy".to_string(),
+            island_shape: "pill".to_string(),
+            ctrl_click_through: true,
+            show_system_huds: true,
+            pinned_files: Vec::new(),
             show_volume_hud: true,
             ambient_glow: true,
             enable_island: true,

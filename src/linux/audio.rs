@@ -24,6 +24,21 @@ pub struct AudioDevice {
     pub name: String,
     pub is_default: bool,
     pub is_headphone: bool,
+    pub is_bluetooth: bool,
+}
+
+#[allow(dead_code)]
+pub struct AudioSpectrum;
+
+#[allow(dead_code)]
+impl AudioSpectrum {
+    pub fn start() -> Self {
+        Self
+    }
+    pub fn set_active(&self, _want: bool) {}
+    pub fn read(&self) -> ([f32; 5], f32) {
+        ([0.0; 5], 0.0)
+    }
 }
 
 fn parse_pactl_percent(output: &str) -> Option<u32> {
@@ -169,18 +184,22 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
             desc.clone()
         };
         let low = name.to_lowercase();
-        let is_headphone = low.contains("headphone")
+        let is_bluetooth = low.contains("bluetooth")
+            || low.contains("bluez")
+            || low.contains("airpod")
+            || low.contains("buds")
+            || low.contains("a2dp");
+        let is_headphone = is_bluetooth
+            || low.contains("headphone")
             || low.contains("headset")
             || low.contains("earbud")
-            || low.contains("airpod")
-            || low.contains("bluetooth")
-            || low.contains("buds")
             || low.contains("usb audio");
         out_vec.push(AudioDevice {
             is_default: *id == default_sink,
             id: std::mem::take(id),
             name,
             is_headphone,
+            is_bluetooth,
         });
         desc.clear();
     };

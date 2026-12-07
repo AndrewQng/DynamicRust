@@ -25,6 +25,21 @@ pub struct AudioDevice {
     pub name: String,
     pub is_default: bool,
     pub is_headphone: bool,
+    pub is_bluetooth: bool,
+}
+
+#[allow(dead_code)]
+pub struct AudioSpectrum;
+
+#[allow(dead_code)]
+impl AudioSpectrum {
+    pub fn start() -> Self {
+        Self
+    }
+    pub fn set_active(&self, _want: bool) {}
+    pub fn read(&self) -> ([f32; 5], f32) {
+        ([0.0; 5], 0.0)
+    }
 }
 
 const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
@@ -415,19 +430,23 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
             continue;
         };
         let low = name.to_lowercase();
-        let is_headphone = low.contains("airpods")
-            || low.contains("headphone")
-            || low.contains("headset")
-            || low.contains("buds")
+        let is_bluetooth = low.contains("airpods")
             || low.contains("bluetooth")
+            || low.contains("buds")
             || low.contains("beats")
             || low.contains("bose")
+            || low.contains("wh-1000")
+            || low.contains("wf-1000");
+        let is_headphone = is_bluetooth
+            || low.contains("headphone")
+            || low.contains("headset")
             || low.contains("sony");
         out.push(AudioDevice {
             id: id.to_string(),
             name,
             is_default: id == default_id,
             is_headphone,
+            is_bluetooth,
         });
     }
     out
