@@ -1407,8 +1407,8 @@ impl NativeRenderer {
         if self.fonts[alt].as_ref().charmap().map(ch) != 0 {
             return alt;
         }
-        for i in 2..self.fonts.len() {
-            if self.fonts[i].as_ref().charmap().map(ch) != 0 {
+        for (i, font) in self.fonts.iter().enumerate().skip(2) {
+            if font.as_ref().charmap().map(ch) != 0 {
                 return i;
             }
         }

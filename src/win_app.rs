@@ -2090,6 +2090,8 @@ pub fn run() {
     ensure_above_taskbar(hwnd, true);
 
     // Demand-driven 0%-idle-CPU / 240Hz-native GPU event loop!
+    let mut renderer_opt = Some(renderer);
+    let mut device_lost_retry_at: Option<Instant> = None;
     let frame_timer = HighResTimer::new();
     let mut last_frame = Instant::now();
     let mut msg = MSG::default();
@@ -2121,15 +2123,19 @@ pub fn run() {
                     ctx.pending_gpu_trim = false;
                     let manual = ctx.pending_manual_trim;
                     ctx.pending_manual_trim = false;
-                    if ctx.ui.media.is_playing && !manual {
-                        // Playing music/lyrics: drop only transient WIC decoder (0ms, zero stutter!)
-                        renderer.trim_transient_caches();
-                    } else {
-                        renderer.trim_gpu_memory();
-                        perf::trim_process_working_set();
-                        if !manual {
-                            ctx.idle_trimmed = true;
+                    if let Some(renderer) = renderer_opt.as_mut() {
+                        if ctx.ui.media.is_playing && !manual {
+                            // Playing music/lyrics: drop only transient WIC decoder (0ms, zero stutter!)
+                            renderer.trim_transient_caches();
+                        } else {
+                            renderer.trim_gpu_memory();
+                            perf::trim_process_working_set();
+                            if !manual {
+                                ctx.idle_trimmed = true;
+                            }
                         }
+                    } else if manual || !ctx.ui.media.is_playing {
+                        perf::trim_process_working_set();
                     }
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                     if manual {
@@ -2140,14 +2146,31 @@ pub fn run() {
                 let scale = (ctx.dpi / 96.0).max(1.0);
                 let target_pw = (CANVAS_W * scale).round() as u32;
                 let target_ph = (CANVAS_H * scale).round() as u32;
-                if renderer.device_lost {
-                    if let Ok(rebuilt) = NativeRenderer::new(hwnd, target_pw, target_ph, ctx.dpi) {
-                        renderer = rebuilt;
-                        ctx.ui.art = None;
-                        ctx.ui.art_id = 0;
-                        ctx.ui.dirty = true;
+                let needs_rebuild = renderer_opt.as_ref().is_none_or(|r| r.device_lost);
+                if needs_rebuild
+                    && device_lost_retry_at.is_none_or(|retry_at| Instant::now() >= retry_at)
+                {
+                    // Drop the old renderer FIRST so DesktopWindowTarget / IDCompositionTarget
+                    // cleanly detaches from `hwnd` before NativeRenderer::new binds a new target.
+                    drop(renderer_opt.take());
+                    match NativeRenderer::new(hwnd, target_pw, target_ph, ctx.dpi) {
+                        Ok(rebuilt) => {
+                            renderer_opt = Some(rebuilt);
+                            device_lost_retry_at = None;
+                            ctx.ui.art = None;
+                            ctx.ui.art_id = 0;
+                            ctx.ui.dirty = true;
+                        }
+                        Err(_) => {
+                            device_lost_retry_at =
+                                Some(Instant::now() + std::time::Duration::from_millis(500));
+                        }
                     }
                 }
+                let Some(renderer) = renderer_opt.as_mut() else {
+                    wait_us = Some(500_000);
+                    return;
+                };
                 renderer.resize(target_pw, target_ph, ctx.dpi);
 
                 let animating = ctx.ui.is_animating();
@@ -2204,7 +2227,7 @@ pub fn run() {
 
                     if animating || ctx.ui.dirty {
                         ctx.idle_trimmed = false;
-                        ctx.ui.render(&mut renderer);
+                        ctx.ui.render(renderer);
                     }
 
                     // Schedule next wake: continuous animation budget OR single one-shot deadline sleep!
