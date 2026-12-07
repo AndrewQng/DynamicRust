@@ -824,6 +824,16 @@ impl MacApp {
 
         if force_render || animating || self.ui.dirty || deadline_due {
             let now = Instant::now();
+            if animating && !force_render && !self.ui.dirty {
+                let target_hz = perf::resolve_fps_target(
+                    self.perf.detected_refresh_hz,
+                    self.ui.config.target_fps,
+                );
+                let budget_us = self.ui.desired_frame_us(target_hz);
+                if (now.duration_since(self.last_frame).as_micros() as u64) < budget_us {
+                    return;
+                }
+            }
             let dt = if animating {
                 now.duration_since(self.last_frame)
                     .as_secs_f32()

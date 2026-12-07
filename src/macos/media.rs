@@ -521,7 +521,9 @@ return ""
     })
 }
 
-fn fetch_art_url(url: &str, cache: &mut HashMap<String, Option<(Arc<Vec<u8>>, u64)>>) -> Option<(Arc<Vec<u8>>, u64)> {
+type ArtEntry = Option<(Arc<Vec<u8>>, u64)>;
+
+fn fetch_art_url(url: &str, cache: &mut HashMap<String, ArtEntry>) -> ArtEntry {
     if url.is_empty() {
         return None;
     }
@@ -586,7 +588,7 @@ fn run_media_loop(
     web_browsing_mode: Arc<AtomicBool>,
 ) {
     let mc_bin = find_media_control_bin();
-    let mut art_cache: HashMap<String, Option<(Arc<Vec<u8>>, u64)>> = HashMap::new();
+    let mut art_cache: HashMap<String, ArtEntry> = HashMap::new();
     let mut pinned_id: Option<String> = None;
 
     loop {

@@ -54,15 +54,14 @@ pub fn activate_media_target(
             return;
         }
     }
-    if raw_app_id.contains('.') {
-        if Command::new("/usr/bin/open")
+    if raw_app_id.contains('.')
+        && Command::new("/usr/bin/open")
             .args(["-b", raw_app_id])
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
-        {
-            return;
-        }
+    {
+        return;
     }
     focus_macos_app(app_name);
 }
