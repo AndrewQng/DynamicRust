@@ -1167,6 +1167,7 @@ fn spawn_media_thread(
             let mut prev_was_playing = false;
             let mut cached_is_apple_music = false;
             let mut cached_tab_hint: Option<crate::notifications::BrowserTabHint> = None;
+            let mut tab_hint_attempts: u8 = 0;
             let mut am_sync = AppleMusicSyncState::new(Instant::now());
 
             loop {
@@ -1617,20 +1618,26 @@ fn spawn_media_thread(
                                         if next_info.app_name == "Apple Music" {
                                             cached_is_apple_music = true;
                                             cached_tab_hint = None;
+                                            tab_hint_attempts = 0;
                                         } else if !is_browser_app_id(&next_info.raw_app_id)
                                             || next_info.title.trim().is_empty()
                                         {
                                             cached_is_apple_music = false;
                                             cached_tab_hint = None;
-                                        } else if track_changed || cached_tab_hint.is_none() {
+                                            tab_hint_attempts = 0;
+                                        } else if track_changed
+                                            || (cached_tab_hint.is_none() && tab_hint_attempts < 2)
+                                        {
                                             let cooldown_ok = last_apple_music_uia_check
                                                 .map(|t| t.elapsed() >= Duration::from_millis(1200))
                                                 .unwrap_or(true);
                                             if track_changed {
                                                 cached_tab_hint = None;
+                                                tab_hint_attempts = 0;
                                             }
                                             if cooldown_ok {
                                                 last_apple_music_uia_check = Some(Instant::now());
+                                                tab_hint_attempts = tab_hint_attempts.saturating_add(1);
                                                 let (is_am, hint) =
                                                     crate::notifications::inspect_browser_media_tab(
                                                         &next_info.raw_app_id,

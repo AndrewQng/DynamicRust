@@ -363,21 +363,9 @@ struct MprisSnapshot {
 }
 
 fn read_mpris_player(conn: &Connection, bus: &str) -> MprisSnapshot {
-    let status = get_mpris_prop(conn, bus, "PlaybackStatus")
-        .and_then(|v| value_as_string(&Value::from(v)))
-        .unwrap_or_default();
-    let is_playing = status.eq_ignore_ascii_case("Playing");
-
-    let playback_rate = get_mpris_prop(conn, bus, "Rate")
-        .and_then(|v| value_as_f64(&Value::from(v)))
-        .filter(|&r| r > 0.1 && r <= 4.0)
-        .unwrap_or(1.0);
-
-    let position_us = get_mpris_prop(conn, bus, "Position")
-        .and_then(|v| value_as_i64(&Value::from(v)))
-        .unwrap_or(0)
-        .max(0);
-
+    let mut is_playing = false;
+    let mut playback_rate = 1.0f64;
+    let mut position_us: Option<i64> = None;
     let mut title = String::new();
     let mut artist = String::new();
     let mut album = String::new();
@@ -385,33 +373,107 @@ fn read_mpris_player(conn: &Connection, bus: &str) -> MprisSnapshot {
     let mut track_id = None;
     let mut length_us = 0i64;
 
-    if let Some(meta_val) = get_mpris_prop(conn, bus, "Metadata") {
-        if let Ok(map) = HashMap::<String, OwnedValue>::try_from(meta_val) {
-            if let Some(v) = map.get("xesam:title") {
-                title = value_as_string(v).unwrap_or_default();
+    let all_props = conn
+        .call_method(
+            Some(bus),
+            "/org/mpris/MediaPlayer2",
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &("org.mpris.MediaPlayer2.Player",),
+        )
+        .ok()
+        .and_then(|r| r.body().deserialize::<HashMap<String, OwnedValue>>().ok());
+
+    if let Some(mut props) = all_props {
+        if let Some(v) = props.get("PlaybackStatus") {
+            is_playing = value_as_string(v)
+                .map(|s| s.eq_ignore_ascii_case("Playing"))
+                .unwrap_or(false);
+        }
+        if let Some(v) = props.get("Rate") {
+            playback_rate = value_as_f64(v)
+                .filter(|&r| r > 0.1 && r <= 4.0)
+                .unwrap_or(1.0);
+        }
+        if let Some(v) = props.get("Position") {
+            position_us = value_as_i64(v).map(|n| n.max(0));
+        }
+        if let Some(meta_val) = props.remove("Metadata") {
+            if let Ok(map) = HashMap::<String, OwnedValue>::try_from(meta_val) {
+                if let Some(v) = map.get("xesam:title") {
+                    title = value_as_string(v).unwrap_or_default();
+                }
+                if let Some(v) = map.get("xesam:artist") {
+                    let list = value_as_string_list(v);
+                    artist = list
+                        .into_iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                }
+                if let Some(v) = map.get("xesam:album") {
+                    album = value_as_string(v).unwrap_or_default();
+                }
+                if let Some(v) = map.get("mpris:artUrl") {
+                    art_url = value_as_string(v).unwrap_or_default();
+                }
+                if let Some(v) = map.get("mpris:trackid") {
+                    track_id = value_as_string(v);
+                }
+                if let Some(v) = map.get("mpris:length") {
+                    length_us = value_as_i64(v).unwrap_or(0).max(0);
+                }
             }
-            if let Some(v) = map.get("xesam:artist") {
-                let list = value_as_string_list(v);
-                artist = list
-                    .into_iter()
-                    .filter(|s| !s.trim().is_empty())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-            }
-            if let Some(v) = map.get("xesam:album") {
-                album = value_as_string(v).unwrap_or_default();
-            }
-            if let Some(v) = map.get("mpris:artUrl") {
-                art_url = value_as_string(v).unwrap_or_default();
-            }
-            if let Some(v) = map.get("mpris:trackid") {
-                track_id = value_as_string(v);
-            }
-            if let Some(v) = map.get("mpris:length") {
-                length_us = value_as_i64(v).unwrap_or(0).max(0);
+        }
+    } else {
+        let status = get_mpris_prop(conn, bus, "PlaybackStatus")
+            .and_then(|v| value_as_string(&Value::from(v)))
+            .unwrap_or_default();
+        is_playing = status.eq_ignore_ascii_case("Playing");
+        playback_rate = get_mpris_prop(conn, bus, "Rate")
+            .and_then(|v| value_as_f64(&Value::from(v)))
+            .filter(|&r| r > 0.1 && r <= 4.0)
+            .unwrap_or(1.0);
+        if let Some(meta_val) = get_mpris_prop(conn, bus, "Metadata") {
+            if let Ok(map) = HashMap::<String, OwnedValue>::try_from(meta_val) {
+                if let Some(v) = map.get("xesam:title") {
+                    title = value_as_string(v).unwrap_or_default();
+                }
+                if let Some(v) = map.get("xesam:artist") {
+                    let list = value_as_string_list(v);
+                    artist = list
+                        .into_iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                }
+                if let Some(v) = map.get("xesam:album") {
+                    album = value_as_string(v).unwrap_or_default();
+                }
+                if let Some(v) = map.get("mpris:artUrl") {
+                    art_url = value_as_string(v).unwrap_or_default();
+                }
+                if let Some(v) = map.get("mpris:trackid") {
+                    track_id = value_as_string(v);
+                }
+                if let Some(v) = map.get("mpris:length") {
+                    length_us = value_as_i64(v).unwrap_or(0).max(0);
+                }
             }
         }
     }
+
+    // Many MPRIS players omit Position from GetAll (per spec); query directly only when playing.
+    let pos_us = position_us.unwrap_or_else(|| {
+        if is_playing {
+            get_mpris_prop(conn, bus, "Position")
+                .and_then(|v| value_as_i64(&Value::from(v)))
+                .unwrap_or(0)
+                .max(0)
+        } else {
+            0
+        }
+    });
 
     MprisSnapshot {
         is_playing,
@@ -420,7 +482,7 @@ fn read_mpris_player(conn: &Connection, bus: &str) -> MprisSnapshot {
         album,
         art_url,
         track_id,
-        position_secs: (position_us as f64 / 1_000_000.0).max(0.0),
+        position_secs: (pos_us as f64 / 1_000_000.0).max(0.0),
         duration_secs: (length_us as f64 / 1_000_000.0).round().max(0.0),
         playback_rate,
     }
@@ -774,11 +836,12 @@ pub fn start_media_service(
 
                         let mut fresh_thumb: Option<Arc<Vec<u8>>> = None;
                         if snap.art_url != cached_art_url {
-                            cached_art_url = snap.art_url.clone();
                             if snap.art_url.is_empty() {
+                                cached_art_url.clear();
                                 cached_art_id = 0;
                                 cached_art_hash = 0;
                             } else if let Some(bytes) = fetch_art_bytes(&snap.art_url) {
+                                cached_art_url = snap.art_url.clone();
                                 let h = hash_bytes(&bytes);
                                 if h != cached_art_hash {
                                     cached_art_hash = h;
@@ -789,6 +852,13 @@ pub fn start_media_service(
                             } else {
                                 cached_art_id = 0;
                                 cached_art_hash = 0;
+                                // Avoid tight-looping failed art URLs forever by caching after failure only for non-http URLs;
+                                // HTTP transient errors retry on next poll if URL persists? Cap via cached_art_url on second fail.
+                                if cached_art_url.starts_with("fail:") && cached_art_url[5..] == snap.art_url {
+                                    cached_art_url = snap.art_url.clone();
+                                } else {
+                                    cached_art_url = format!("fail:{}", snap.art_url);
+                                }
                             }
                         }
 

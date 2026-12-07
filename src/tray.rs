@@ -71,6 +71,7 @@ pub fn show_context_menu(hwnd: HWND, lang: Lang) {
 
 pub struct TrayIcon {
     hwnd: HWND,
+    callback_msg: u32,
     hicon: HICON,
     owns_icon: bool,
     added: bool,
@@ -107,26 +108,32 @@ fn load_resource_icon() -> (HICON, bool) {
 impl TrayIcon {
     pub fn new(hwnd: HWND, callback_msg: u32) -> Self {
         let (hicon, owns_icon) = load_resource_icon();
+        let mut tray = Self {
+            hwnd,
+            callback_msg,
+            hicon,
+            owns_icon,
+            added: false,
+        };
+        tray.re_add();
+        tray
+    }
+
+    pub fn re_add(&mut self) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
+            hWnd: self.hwnd,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: callback_msg,
-            hIcon: hicon,
+            uCallbackMessage: self.callback_msg,
+            hIcon: self.hicon,
             ..Default::default()
         };
         let tip = "Rustamic";
         for (i, ch) in tip.encode_utf16().take(127).enumerate() {
             nid.szTip[i] = ch;
         }
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
-        Self {
-            hwnd,
-            hicon,
-            owns_icon,
-            added,
-        }
+        self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
     }
 }
 

@@ -50,21 +50,29 @@ pub fn activate_media_target(
     _is_playing: bool,
     tab_hint: Option<BrowserTabHint>,
 ) {
-    if let Some(hint) = tab_hint {
-        if !hint.tab_title.trim().is_empty() && activate_browser_tab(raw_app_id, &hint.tab_title) {
-            return;
-        }
-    }
-    if raw_app_id.contains('.')
-        && Command::new("/usr/bin/open")
-            .args(["-b", raw_app_id])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    {
-        return;
-    }
-    focus_macos_app(app_name);
+    let raw_id = raw_app_id.to_string();
+    let app = app_name.to_string();
+    let _ = std::thread::Builder::new()
+        .name("focus-macos".to_string())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            if let Some(hint) = tab_hint {
+                if !hint.tab_title.trim().is_empty() && activate_browser_tab(&raw_id, &hint.tab_title)
+                {
+                    return;
+                }
+            }
+            if raw_id.contains('.')
+                && Command::new("/usr/bin/open")
+                    .args(["-b", &raw_id])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            focus_macos_app(&app);
+        });
 }
 
 fn activate_browser_tab(bundle_id: &str, tab_title: &str) -> bool {
@@ -104,7 +112,7 @@ fn focus_macos_app(hint: &str) {
     if q.is_empty() {
         return;
     }
-    let _ = Command::new("/usr/bin/open").args(["-a", q]).status();
+    let _ = Command::new("/usr/bin/open").args(["-a", q]).spawn();
 }
 
 pub fn start_notification_service(
@@ -113,14 +121,7 @@ pub fn start_notification_service(
 ) -> NotificationController {
     let latest = Arc::new(Mutex::new(None));
     let enabled_flag = Arc::new(AtomicBool::new(initial_enabled));
-    let (wake_tx, wake_rx) = mpsc::channel::<NotifWake>();
-
-    let _ = std::thread::Builder::new()
-        .name("notif-macos".to_string())
-        .stack_size(128 * 1024)
-        .spawn(move || {
-            while wake_rx.recv().is_ok() {}
-        });
+    let (wake_tx, _wake_rx) = mpsc::channel::<NotifWake>();
 
     NotificationController {
         latest,

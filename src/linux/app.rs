@@ -1,13 +1,13 @@
-use crate::audio::{self, AudioDevice, VolumeState};
+use crate::audio::{self, AudioCmd, AudioCommander, AudioDevice, VolumeState};
 use crate::config;
 use crate::lyrics::{self, LyricsController};
 use crate::media::{self, MediaCommand, MediaController};
 use crate::notifications::{self, NotifWake, NotificationController};
 use crate::perf::{self, PerfState};
-use crate::renderer::NativeRenderer;
+use crate::renderer::{DirtyRect, NativeRenderer};
 use crate::system::{self, SystemController};
 use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
-use crate::ui::{RectF, UiEffect, UiState, CANVAS_H, CANVAS_W};
+use crate::ui::{RectF, SystemHudKind, UiEffect, UiState, CANVAS_H, CANVAS_W};
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
@@ -22,6 +22,7 @@ enum AppEvent {
     VolumeUpdated(bool),
     AudioDevicesUpdated,
     StatsUpdated,
+    BrightnessChanged(u8),
     NotifUpdated,
     TrayCmd(u32),
 }
@@ -97,6 +98,58 @@ impl SingleInstanceLock {
     }
 }
 
+fn evdev_to_char(code: u32, shift: bool) -> Option<char> {
+    let c = match code {
+        1 => '\u{001b}',
+        14 => '\u{0008}',
+        28 | 96 => '\r',
+        57 => ' ',
+        2 => if shift { '!' } else { '1' },
+        3 => if shift { '@' } else { '2' },
+        4 => if shift { '#' } else { '3' },
+        5 => if shift { '$' } else { '4' },
+        6 => if shift { '%' } else { '5' },
+        7 => if shift { '^' } else { '6' },
+        8 => if shift { '&' } else { '7' },
+        9 => if shift { '*' } else { '8' },
+        10 => if shift { '(' } else { '9' },
+        11 => if shift { ')' } else { '0' },
+        12 => if shift { '_' } else { '-' },
+        13 => if shift { '+' } else { '=' },
+        16 => if shift { 'Q' } else { 'q' },
+        17 => if shift { 'W' } else { 'w' },
+        18 => if shift { 'E' } else { 'e' },
+        19 => if shift { 'R' } else { 'r' },
+        20 => if shift { 'T' } else { 't' },
+        21 => if shift { 'Y' } else { 'y' },
+        22 => if shift { 'U' } else { 'u' },
+        23 => if shift { 'I' } else { 'i' },
+        24 => if shift { 'O' } else { 'o' },
+        25 => if shift { 'P' } else { 'p' },
+        30 => if shift { 'A' } else { 'a' },
+        31 => if shift { 'S' } else { 's' },
+        32 => if shift { 'D' } else { 'd' },
+        33 => if shift { 'F' } else { 'f' },
+        34 => if shift { 'G' } else { 'g' },
+        35 => if shift { 'H' } else { 'h' },
+        36 => if shift { 'J' } else { 'j' },
+        37 => if shift { 'K' } else { 'k' },
+        38 => if shift { 'L' } else { 'l' },
+        44 => if shift { 'Z' } else { 'z' },
+        45 => if shift { 'X' } else { 'x' },
+        46 => if shift { 'C' } else { 'c' },
+        47 => if shift { 'V' } else { 'v' },
+        48 => if shift { 'B' } else { 'b' },
+        49 => if shift { 'N' } else { 'n' },
+        50 => if shift { 'M' } else { 'm' },
+        51 => if shift { '<' } else { ',' },
+        52 => if shift { '>' } else { '.' },
+        53 => if shift { '?' } else { '/' },
+        _ => return None,
+    };
+    Some(c)
+}
+
 struct CoreRuntime {
     ui: UiState,
     perf: PerfState,
@@ -104,17 +157,22 @@ struct CoreRuntime {
     lyrics_ctrl: LyricsController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
+    audio_cmd: AudioCommander,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
+    audio_devices_seeded: bool,
     _tray: TrayIcon,
     ev_rx: Receiver<AppEvent>,
     visible: bool,
     should_quit: bool,
     reposition_requested: bool,
     focusable_requested: Option<bool>,
+    idle_trim_triggered: bool,
     last_capsule_click: Option<(Instant, (f32, f32), bool)>,
     last_clock_minute: u64,
-    last_trim_at: Instant,
+    last_render_at: Instant,
+    last_transient_trim: Instant,
+    idle_trimmed: bool,
 }
 
 impl CoreRuntime {
@@ -153,8 +211,14 @@ impl CoreRuntime {
             make_wake(ev_tx.clone(), || AppEvent::NotifUpdated),
             cfg.show_notifications,
         );
+        let tx_bright = ev_tx.clone();
+        let wake_bright: Arc<dyn Fn(u8) + Send + Sync> = Arc::new(move |pct| {
+            let _ = tx_bright.send(AppEvent::BrightnessChanged(pct));
+            signal_pipe();
+        });
         let sys_ctrl = system::start_system_monitor(
             make_wake(ev_tx.clone(), || AppEvent::StatsUpdated),
+            wake_bright,
             cfg.show_sys_stats,
             cfg.show_battery,
             cfg.show_privacy_dots,
@@ -166,9 +230,16 @@ impl CoreRuntime {
             let _ = tx_vol.send(AppEvent::VolumeUpdated(silent));
             signal_pipe();
         });
+        let wake_devs = make_wake(ev_tx.clone(), || AppEvent::AudioDevicesUpdated);
+        let audio_cmd = AudioCommander::start(
+            wake_vol.clone(),
+            wake_devs.clone(),
+            volume_latest.clone(),
+            audio_devices_latest.clone(),
+        );
         audio::start_volume_monitor(
             wake_vol,
-            make_wake(ev_tx.clone(), || AppEvent::AudioDevicesUpdated),
+            wake_devs,
             volume_latest.clone(),
             audio_devices_latest.clone(),
         );
@@ -190,17 +261,22 @@ impl CoreRuntime {
             lyrics_ctrl,
             notif_ctrl,
             sys_ctrl,
+            audio_cmd,
             volume_latest,
             audio_devices_latest,
+            audio_devices_seeded: false,
             _tray: tray,
             ev_rx,
             visible: true,
             should_quit: false,
             reposition_requested: false,
             focusable_requested: None,
+            idle_trim_triggered: false,
             last_capsule_click: None,
             last_clock_minute: current_unix_minute(),
-            last_trim_at: Instant::now(),
+            last_render_at: Instant::now(),
+            last_transient_trim: Instant::now(),
+            idle_trimmed: false,
         }
     }
 
@@ -243,7 +319,29 @@ impl CoreRuntime {
                 }
                 AppEvent::AudioDevicesUpdated => {
                     if let Ok(devs) = self.audio_devices_latest.lock() {
-                        self.ui.audio_devices = devs.clone();
+                        let next_devs = devs.clone();
+                        drop(devs);
+                        if self.audio_devices_seeded {
+                            if let Some(added) = next_devs
+                                .iter()
+                                .find(|d| !self.ui.audio_devices.iter().any(|o| o.id == d.id))
+                            {
+                                self.ui
+                                    .on_system_hud(SystemHudKind::DeviceConnected(added.name.clone()));
+                            } else if let Some(removed) = self
+                                .ui
+                                .audio_devices
+                                .iter()
+                                .find(|o| !next_devs.iter().any(|d| d.id == o.id))
+                            {
+                                self.ui.on_system_hud(SystemHudKind::DeviceDisconnected(
+                                    removed.name.clone(),
+                                ));
+                            }
+                        } else {
+                            self.audio_devices_seeded = true;
+                        }
+                        self.ui.audio_devices = next_devs;
                         self.ui.dirty = true;
                     }
                 }
@@ -253,6 +351,9 @@ impl CoreRuntime {
                         self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                         self.ui.dirty = true;
                     }
+                }
+                AppEvent::BrightnessChanged(pct) => {
+                    self.ui.on_system_hud(SystemHudKind::Brightness(pct));
                 }
                 AppEvent::NotifUpdated => {
                     let banner = self
@@ -330,7 +431,7 @@ impl CoreRuntime {
                         .set_web_browsing_mode(self.ui.config.web_browsing_mode);
                     self.sys_ctrl
                         .active_flag
-                        .store(self.ui.config.show_sys_stats, Ordering::Relaxed);
+                        .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);
                     self.sys_ctrl
                         .battery_flag
                         .store(self.ui.config.show_battery, Ordering::Relaxed);
@@ -355,34 +456,33 @@ impl CoreRuntime {
                 }
                 UiEffect::MediaCmd(cmd) => self.media_ctrl.send(cmd),
                 UiEffect::SetVolume(lvl) => {
-                    if let Ok(v) = audio::set_volume(lvl) {
-                        self.ui.volume = v;
-                        self.ui.dirty = true;
-                    }
+                    let clamped = lvl.min(100);
+                    self.ui.volume = VolumeState {
+                        level: clamped,
+                        muted: false,
+                    };
+                    self.ui.dirty = true;
+                    self.audio_cmd.send(AudioCmd::SetVolume(clamped));
                 }
                 UiEffect::AdjustVolume(delta) => {
-                    if let Ok(v) = audio::adjust_volume(delta) {
-                        self.ui.on_volume_external(v);
-                    }
+                    let next = (self.ui.volume.level as i32 + delta).clamp(0, 100) as u32;
+                    let vol = VolumeState {
+                        level: next,
+                        muted: false,
+                    };
+                    self.ui.on_volume_external(vol);
+                    self.audio_cmd.send(AudioCmd::SetVolume(next));
                 }
                 UiEffect::ToggleMute => {
-                    if let Ok(v) = audio::toggle_mute() {
-                        self.ui.volume = v;
-                        self.ui.dirty = true;
-                    }
+                    self.ui.volume.muted = !self.ui.volume.muted;
+                    self.ui.dirty = true;
+                    self.audio_cmd.send(AudioCmd::ToggleMute);
                 }
                 UiEffect::RefreshAudioDevices => {
-                    self.ui.audio_devices = audio::list_output_devices();
-                    self.ui.dirty = true;
+                    self.audio_cmd.send(AudioCmd::RefreshDevices);
                 }
                 UiEffect::SetAudioOutputDevice(id) => {
-                    if audio::set_default_output_device(&id) {
-                        self.ui.audio_devices = audio::list_output_devices();
-                        if let Ok(v) = audio::get_volume() {
-                            self.ui.volume = v;
-                        }
-                        self.ui.dirty = true;
-                    }
+                    self.audio_cmd.send(AudioCmd::SetDefaultDevice(id));
                 }
                 UiEffect::ApplyGhostMode(_) => {}
                 UiEffect::ApplyStartWithWindows(enable) => {
@@ -416,12 +516,35 @@ impl CoreRuntime {
                 UiEffect::TrimRam => {
                     renderer.trim_gpu_memory();
                     perf::trim_process_working_set();
+                    self.idle_trim_triggered = true;
                     self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
-                    self.ui.dirty = true;
+                    self.ui.dirty = self.ui.expanded;
                 }
                 UiEffect::ResetConfig => {
-                    self.ui.config = config::AppConfig::default();
-                    let _ = config::save_config(&self.ui.config);
+                    let mut def = config::AppConfig::default();
+                    let _ = system::set_start_with_windows(false);
+                    def.start_with_windows = false;
+                    let _ = config::save_config(&def);
+                    self.ui.config = def;
+                    self.perf.update_from_config(&self.ui.config);
+                    self.ui.hardware = self.perf.profile(&self.ui.config);
+                    self.media_ctrl
+                        .set_web_browsing_mode(self.ui.config.web_browsing_mode);
+                    self.sys_ctrl
+                        .active_flag
+                        .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);
+                    self.sys_ctrl
+                        .battery_flag
+                        .store(self.ui.config.show_battery, Ordering::Relaxed);
+                    self.sys_ctrl
+                        .privacy_flag
+                        .store(self.ui.config.show_privacy_dots, Ordering::Relaxed);
+                    self.sys_ctrl.trigger_refresh();
+                    self.notif_ctrl
+                        .enabled_flag
+                        .store(self.ui.config.show_notifications, Ordering::Relaxed);
+                    let _ = self.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
+                    self.sync_lyrics_request();
                     let (expand_up, align) = anchor_for_config(&self.ui.config);
                     self.ui.set_anchor(expand_up, align);
                     self.reposition_requested = true;
@@ -466,11 +589,9 @@ impl CoreRuntime {
         }
     }
 
-    /// Runs one tick + render pass if needed. Returns `(rendered, next_wait_ms)`.
     fn step(&mut self, renderer: &mut NativeRenderer, last_frame: &mut Instant) -> (bool, i32) {
         self.drain_events();
 
-        // Minute clock tick
         let cur_min = current_unix_minute();
         if cur_min != self.last_clock_minute {
             self.last_clock_minute = cur_min;
@@ -479,16 +600,17 @@ impl CoreRuntime {
             }
         }
 
-        // Gentle 60s heap trim when idle
-        if self.last_trim_at.elapsed() >= Duration::from_secs(60) {
-            self.last_trim_at = Instant::now();
-            if self.ui.media.is_playing {
-                renderer.trim_transient_caches();
-            } else {
-                renderer.trim_gpu_memory();
-                perf::trim_process_working_set();
-            }
+        if !self.idle_trimmed && !self.ui.media.is_playing && !self.ui.is_animating() && self.last_render_at.elapsed() >= Duration::from_secs(5) {
+            self.idle_trimmed = true;
+            renderer.trim_gpu_memory();
+            perf::trim_process_working_set();
+            self.idle_trim_triggered = true;
             self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+        } else if self.ui.media.is_playing
+            && self.last_transient_trim.elapsed() >= Duration::from_secs(60)
+        {
+            self.last_transient_trim = Instant::now();
+            renderer.trim_transient_caches();
         }
 
         let want_sys = self.ui.wants_live_sys_stats();
@@ -524,6 +646,8 @@ impl CoreRuntime {
             if animating || self.ui.dirty {
                 self.ui.render(renderer);
                 rendered = true;
+                self.last_render_at = Instant::now();
+                self.idle_trimmed = false;
             }
 
             if self.ui.is_animating() {
@@ -545,16 +669,22 @@ impl CoreRuntime {
             wait_us = Some(d);
         }
 
-        // Also wake on next clock minute boundary if clock is shown
         let clock_ms = if self.ui.config.show_clock {
             ms_until_next_minute() as i32
         } else {
             60_000
         };
-        let timeout_ms = match wait_us {
+        let mut timeout_ms = match wait_us {
             Some(us) => ((us / 1000).max(1) as i32).min(clock_ms),
             None => clock_ms,
         };
+        if !self.idle_trimmed && !self.ui.media.is_playing && !self.ui.is_animating() {
+            let rem_ms = Duration::from_secs(5)
+                .saturating_sub(self.last_render_at.elapsed())
+                .as_millis()
+                .max(1) as i32;
+            timeout_ms = timeout_ms.min(rem_ms);
+        }
         (rendered, timeout_ms)
     }
 }
@@ -571,18 +701,16 @@ fn anchor_for_config(cfg: &config::AppConfig) -> (bool, u8) {
 fn current_unix_minute() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        / 60
+        .map(|d| d.as_secs() / 60)
+        .unwrap_or(0)
 }
 
 fn ms_until_next_minute() -> u64 {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let rem = 60 - (secs % 60);
-    (rem * 1000 + 80).clamp(500, 61_000)
+        .map(|d| d.as_secs() % 60)
+        .unwrap_or(0);
+    ((60 - secs).max(1) * 1000).min(60_000)
 }
 
 static QUIT_SIGNAL: AtomicBool = AtomicBool::new(false);
@@ -602,7 +730,6 @@ pub fn run() {
         libc::signal(libc::SIGTERM, handle_posix_signal as *const () as usize);
     }
 
-    // 1. Prefer native Wayland Layer-Shell (`zwlr_layer_shell_v1` — Hyprland, KDE Plasma 6, Sway, COSMIC, Wayfire)
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
         match wayland_backend::run_wayland() {
             Ok(()) => return,
@@ -612,7 +739,6 @@ pub fn run() {
         }
     }
 
-    // 2. Universal X11 / XWayland fallback (Ubuntu GNOME via XWayland, Linux Mint, XFCE, i3, bspwm, Cinnamon...)
     if let Err(err) = x11_backend::run_x11() {
         eprintln!("Rustamic Linux error: {err}");
     }
@@ -625,10 +751,14 @@ mod wayland_backend {
     use super::*;
     use std::os::fd::AsFd;
     use wayland_client::protocol::{
-        wl_buffer, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_registry,
-        wl_seat, wl_shm, wl_shm_pool, wl_surface,
+        wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
+        wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
     };
     use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+    use wayland_protocols::wp::fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+    };
+    use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
     use wayland_protocols_plasma::blur::client::{
         org_kde_kwin_blur, org_kde_kwin_blur_manager,
     };
@@ -641,8 +771,6 @@ mod wayland_backend {
         fd: OwnedFd,
         ptr: *mut u8,
         len: usize,
-        width: u32,
-        height: u32,
         wl_buf: wl_buffer::WlBuffer,
         pool: wl_shm_pool::WlShmPool,
     }
@@ -653,6 +781,7 @@ mod wayland_backend {
             qh: &QueueHandle<WlState>,
             width: u32,
             height: u32,
+            slot: usize,
         ) -> Result<Self, String> {
             let stride = width * 4;
             let len = (stride * height) as usize;
@@ -686,24 +815,19 @@ mod wayland_backend {
                 stride as i32,
                 wl_shm::Format::Argb8888,
                 qh,
-                (),
+                slot,
             );
             Ok(Self {
                 fd,
                 ptr: ptr as *mut u8,
                 len,
-                width,
-                height,
                 wl_buf,
                 pool,
             })
         }
 
-        fn copy_from(&mut self, bgra: &[u8]) {
-            let n = bgra.len().min(self.len);
-            unsafe {
-                std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.ptr, n);
-            }
+        fn as_mut_slice(&mut self) -> &mut [u8] {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
         }
     }
 
@@ -723,6 +847,8 @@ mod wayland_backend {
         shm: Option<wl_shm::WlShm>,
         layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
         kde_blur_mgr: Option<org_kde_kwin_blur_manager::OrgKdeKwinBlurManager>,
+        viewporter: Option<wp_viewporter::WpViewporter>,
+        frac_scale_mgr: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
         seat: Option<wl_seat::WlSeat>,
         pointer: Option<wl_pointer::WlPointer>,
         keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -732,7 +858,13 @@ mod wayland_backend {
         configured: bool,
         closed: bool,
         output_hz: u32,
-        scale: i32,
+        int_scale: i32,
+        frac_scale_120: Option<u32>,
+        slot_in_use: [bool; 2],
+        frame_pending: bool,
+        shift_held: bool,
+        ctrl_held: bool,
+        scroll_accum_y: f64,
         pointer_x: f32,
         pointer_y: f32,
         pointer_inside: bool,
@@ -747,9 +879,7 @@ mod wayland_backend {
         ButtonUp(u32, f32, f32),
         Scroll(i32),
         KeyChar(char),
-        Backspace,
-        EnterKey,
-        EscapeKey,
+        CtrlChanged,
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for WlState {
@@ -769,8 +899,12 @@ mod wayland_backend {
             {
                 match interface.as_str() {
                     "wl_compositor" => {
-                        state.compositor =
-                            Some(reg.bind::<wl_compositor::WlCompositor, _, _>(name, version.min(5), qh, ()));
+                        state.compositor = Some(reg.bind::<wl_compositor::WlCompositor, _, _>(
+                            name,
+                            version.min(6),
+                            qh,
+                            (),
+                        ));
                     }
                     "wl_shm" => {
                         state.shm = Some(reg.bind::<wl_shm::WlShm, _, _>(name, 1, qh, ()));
@@ -792,9 +926,20 @@ mod wayland_backend {
                             ),
                         );
                     }
+                    "wp_viewporter" => {
+                        state.viewporter =
+                            Some(reg.bind::<wp_viewporter::WpViewporter, _, _>(name, 1, qh, ()));
+                    }
+                    "wp_fractional_scale_manager_v1" => {
+                        state.frac_scale_mgr = Some(
+                            reg.bind::<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _, _>(
+                                name, 1, qh, (),
+                            ),
+                        );
+                    }
                     "wl_seat" => {
                         state.seat =
-                            Some(reg.bind::<wl_seat::WlSeat, _, _>(name, version.min(7), qh, ()));
+                            Some(reg.bind::<wl_seat::WlSeat, _, _>(name, version.min(8), qh, ()));
                     }
                     "wl_output" => {
                         let _ = reg.bind::<wl_output::WlOutput, _, _>(name, version.min(4), qh, ());
@@ -814,8 +959,33 @@ mod wayland_backend {
     impl Dispatch<wl_shm_pool::WlShmPool, ()> for WlState {
         fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
     }
-    impl Dispatch<wl_buffer::WlBuffer, ()> for WlState {
-        fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    impl Dispatch<wl_buffer::WlBuffer, usize> for WlState {
+        fn event(
+            state: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            event: wl_buffer::Event,
+            slot: &usize,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_buffer::Event::Release) && *slot < 2 {
+                state.slot_in_use[*slot] = false;
+            }
+        }
+    }
+    impl Dispatch<wl_callback::WlCallback, ()> for WlState {
+        fn event(
+            state: &mut Self,
+            _: &wl_callback::WlCallback,
+            event: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(event, wl_callback::Event::Done { .. }) {
+                state.frame_pending = false;
+            }
+        }
     }
     impl Dispatch<wl_region::WlRegion, ()> for WlState {
         fn event(_: &mut Self, _: &wl_region::WlRegion, _: wl_region::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
@@ -830,7 +1000,7 @@ mod wayland_backend {
             _: &QueueHandle<Self>,
         ) {
             if let wl_surface::Event::PreferredBufferScale { factor } = event {
-                state.scale = factor.clamp(1, 4);
+                state.int_scale = factor.clamp(1, 4);
             }
         }
     }
@@ -864,6 +1034,31 @@ mod wayland_backend {
     impl Dispatch<org_kde_kwin_blur::OrgKdeKwinBlur, ()> for WlState {
         fn event(_: &mut Self, _: &org_kde_kwin_blur::OrgKdeKwinBlur, _: org_kde_kwin_blur::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
     }
+    impl Dispatch<wp_viewporter::WpViewporter, ()> for WlState {
+        fn event(_: &mut Self, _: &wp_viewporter::WpViewporter, _: wp_viewporter::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wp_viewport::WpViewport, ()> for WlState {
+        fn event(_: &mut Self, _: &wp_viewport::WpViewport, _: wp_viewport::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, ()> for WlState {
+        fn event(_: &mut Self, _: &wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1, _: wp_fractional_scale_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for WlState {
+        fn event(
+            state: &mut Self,
+            _: &wp_fractional_scale_v1::WpFractionalScaleV1,
+            event: wp_fractional_scale_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+                if (60..=480).contains(&scale) {
+                    state.frac_scale_120 = Some(scale);
+                }
+            }
+        }
+    }
     impl Dispatch<wl_output::WlOutput, ()> for WlState {
         fn event(
             state: &mut Self,
@@ -887,7 +1082,7 @@ mod wayland_backend {
                     }
                 }
                 wl_output::Event::Scale { factor } if factor >= 1 => {
-                    state.scale = state.scale.max(factor.min(4));
+                    state.int_scale = state.int_scale.max(factor.min(4));
                 }
                 _ => {}
             }
@@ -933,6 +1128,7 @@ mod wayland_backend {
                     state.pointer_x = surface_x as f32;
                     state.pointer_y = surface_y as f32;
                     state.pointer_inside = true;
+                    state.scroll_accum_y = 0.0;
                     state.pending_events.push(WlInputEvent::Enter);
                     state
                         .pending_events
@@ -940,6 +1136,7 @@ mod wayland_backend {
                 }
                 wl_pointer::Event::Leave { .. } => {
                     state.pointer_inside = false;
+                    state.scroll_accum_y = 0.0;
                     state.pending_events.push(WlInputEvent::Leave);
                 }
                 wl_pointer::Event::Motion {
@@ -979,8 +1176,19 @@ mod wayland_backend {
                     value,
                     ..
                 } => {
-                    let delta = if value < 0.0 { 120 } else { -120 };
-                    state.pending_events.push(WlInputEvent::Scroll(delta));
+                    state.scroll_accum_y += value;
+                    const STEP: f64 = 10.0;
+                    while state.scroll_accum_y <= -STEP {
+                        state.scroll_accum_y += STEP;
+                        state.pending_events.push(WlInputEvent::Scroll(120));
+                    }
+                    while state.scroll_accum_y >= STEP {
+                        state.scroll_accum_y -= STEP;
+                        state.pending_events.push(WlInputEvent::Scroll(-120));
+                    }
+                }
+                wl_pointer::Event::AxisStop { .. } => {
+                    state.scroll_accum_y = 0.0;
                 }
                 _ => {}
             }
@@ -995,27 +1203,25 @@ mod wayland_backend {
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            if let wl_keyboard::Event::Key {
-                key,
-                state: WEnum::Value(wl_keyboard::KeyState::Pressed),
-                ..
-            } = event
-            {
-                // Linux evdev keycodes for numeric/text Studio input fields
-                match key {
-                    1 => state.pending_events.push(WlInputEvent::EscapeKey),
-                    14 => state.pending_events.push(WlInputEvent::Backspace),
-                    28 | 96 => state.pending_events.push(WlInputEvent::EnterKey),
-                    11 => state.pending_events.push(WlInputEvent::KeyChar('0')),
-                    2..=10 => {
-                        let digit = (b'1' + (key - 2) as u8) as char;
-                        state.pending_events.push(WlInputEvent::KeyChar(digit));
+            match event {
+                wl_keyboard::Event::Modifiers { mods_depressed, .. } => {
+                    state.shift_held = (mods_depressed & 1) != 0;
+                    let ctrl = (mods_depressed & 4) != 0;
+                    if ctrl != state.ctrl_held {
+                        state.ctrl_held = ctrl;
+                        state.pending_events.push(WlInputEvent::CtrlChanged);
                     }
-                    12 => state.pending_events.push(WlInputEvent::KeyChar('-')),
-                    52 => state.pending_events.push(WlInputEvent::KeyChar('.')),
-                    57 => state.pending_events.push(WlInputEvent::KeyChar(' ')),
-                    _ => {}
                 }
+                wl_keyboard::Event::Key {
+                    key,
+                    state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+                    ..
+                } => {
+                    if let Some(ch) = evdev_to_char(key, state.shift_held) {
+                        state.pending_events.push(WlInputEvent::KeyChar(ch));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1024,26 +1230,69 @@ mod wayland_backend {
         ls: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         cfg: &config::AppConfig,
     ) {
+        let top_m = if cfg.island_shape == "notch" { 0 } else { 4 };
         let (anchor, top, right, bottom, left) = match cfg.dock_position.as_str() {
-            "top-left" => (Anchor::Top | Anchor::Left, 4, 0, 0, 8),
-            "top-right" => (Anchor::Top | Anchor::Right, 4, 8, 0, 0),
+            "top-left" => (Anchor::Top | Anchor::Left, top_m, 0, 0, 8),
+            "top-right" => (Anchor::Top | Anchor::Right, top_m, 8, 0, 0),
             "taskbar-left" => (Anchor::Bottom | Anchor::Left, 0, 0, 8, 8),
-            _ => (Anchor::Top, 4, 0, 0, 0),
+            _ => (Anchor::Top, top_m, 0, 0, 0),
         };
         ls.set_anchor(anchor);
         ls.set_margin(top, right, bottom, left);
     }
 
+    fn add_rounded_blur_rects(region: &wl_region::WlRegion, cap: RectF, rad: f32, notch: bool) {
+        let r = rad.min(cap.w * 0.5).min(cap.h * 0.5).max(0.0);
+        if r < 4.0 {
+            region.add(
+                cap.x.round().max(0.0) as i32,
+                cap.y.round().max(0.0) as i32,
+                cap.w.round() as i32,
+                cap.h.round() as i32,
+            );
+            return;
+        }
+        let bands = 5i32;
+        let step = (r / bands as f32).max(1.0);
+        for i in 0..bands {
+            let y_top = cap.y + i as f32 * step;
+            let y_next = cap.y + ((i + 1) as f32 * step).min(r);
+            let dy = r - ((y_top + y_next) * 0.5 - cap.y);
+            let dx = (r - (r * r - dy * dy).max(0.0).sqrt()).ceil();
+            let bw = (cap.w - 2.0 * dx).floor().max(1.0) as i32;
+            let bh = (y_next - y_top).ceil().max(1.0) as i32;
+            if !notch {
+                region.add((cap.x + dx).round().max(0.0) as i32, y_top.floor().max(0.0) as i32, bw, bh);
+            }
+            let y_bot = cap.y + cap.h - ((i + 1) as f32 * step).min(r);
+            region.add((cap.x + dx).round().max(0.0) as i32, y_bot.floor().max(0.0) as i32, bw, bh);
+        }
+        let mid_top = if notch { cap.y } else { cap.y + r };
+        let mid_h = (cap.y + cap.h - r - mid_top).ceil();
+        if mid_h >= 1.0 {
+            region.add(
+                cap.x.round().max(0.0) as i32,
+                mid_top.floor().max(0.0) as i32,
+                cap.w.round() as i32,
+                mid_h as i32,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn update_input_and_blur_regions(
         compositor: &wl_compositor::WlCompositor,
         surface: &wl_surface::WlSurface,
         kde_blur: Option<&org_kde_kwin_blur::OrgKdeKwinBlur>,
         qh: &QueueHandle<WlState>,
         cap: RectF,
+        rad: f32,
         visible: bool,
+        input_enabled: bool,
+        notch: bool,
     ) {
         let input_region = compositor.create_region(qh, ());
-        if visible && cap.w > 2.0 && cap.h > 2.0 {
+        if visible && input_enabled && cap.w > 2.0 && cap.h > 2.0 {
             input_region.add(
                 (cap.x - 2.0).floor().max(0.0) as i32,
                 (cap.y - 2.0).floor().max(0.0) as i32,
@@ -1057,17 +1306,28 @@ mod wayland_backend {
         if let Some(blur) = kde_blur {
             let blur_region = compositor.create_region(qh, ());
             if visible && cap.w > 2.0 && cap.h > 2.0 {
-                blur_region.add(
-                    cap.x.round().max(0.0) as i32,
-                    cap.y.round().max(0.0) as i32,
-                    cap.w.round() as i32,
-                    cap.h.round() as i32,
-                );
+                add_rounded_blur_rects(&blur_region, cap, rad, notch);
             }
             blur.set_region(Some(&blur_region));
             blur.commit();
             blur_region.destroy();
         }
+    }
+
+    fn effective_scale_120(wl: &WlState, has_viewport: bool) -> u32 {
+        if has_viewport {
+            if let Some(s) = wl.frac_scale_120 {
+                return s.clamp(60, 480);
+            }
+        }
+        (wl.int_scale.clamp(1, 4) as u32) * 120
+    }
+
+    fn phys_dims(scale_120: u32) -> (u32, u32, f32) {
+        let scale = scale_120 as f32 / 120.0;
+        let pw = (CANVAS_W * scale).round().max(1.0) as u32;
+        let ph = (CANVAS_H * scale).round().max(1.0) as u32;
+        (pw, ph, 96.0 * scale)
     }
 
     pub fn run_wayland() -> Result<(), String> {
@@ -1081,6 +1341,8 @@ mod wayland_backend {
             shm: None,
             layer_shell: None,
             kde_blur_mgr: None,
+            viewporter: None,
+            frac_scale_mgr: None,
             seat: None,
             pointer: None,
             keyboard: None,
@@ -1090,7 +1352,13 @@ mod wayland_backend {
             configured: false,
             closed: false,
             output_hz: 60,
-            scale: 1,
+            int_scale: 1,
+            frac_scale_120: None,
+            slot_in_use: [false, false],
+            frame_pending: false,
+            shift_held: false,
+            ctrl_held: false,
+            scroll_accum_y: 0.0,
             pointer_x: 0.0,
             pointer_y: 0.0,
             pointer_inside: false,
@@ -1114,6 +1382,21 @@ mod wayland_backend {
         let mut core = CoreRuntime::new(wake.write_raw(), wl.output_hz);
 
         let surface = compositor.create_surface(&qh, ());
+        let viewport = wl
+            .viewporter
+            .as_ref()
+            .map(|vp| vp.get_viewport(&surface, &qh, ()));
+        let frac_scale = if viewport.is_some() {
+            wl.frac_scale_mgr
+                .as_ref()
+                .map(|fm| fm.get_fractional_scale(&surface, &qh, ()))
+        } else {
+            None
+        };
+        if let Some(ref vp) = viewport {
+            vp.set_destination(CANVAS_W as i32, CANVAS_H as i32);
+        }
+
         let ls = layer_shell.get_layer_surface(
             &surface,
             None,
@@ -1143,13 +1426,25 @@ mod wayland_backend {
         if wl.closed {
             return Ok(());
         }
+        let _ = queue.roundtrip(&mut wl);
 
-        let mut cur_scale = wl.scale.max(1);
-        let mut phys_w = (CANVAS_W as u32) * cur_scale as u32;
-        let mut phys_h = (CANVAS_H as u32) * cur_scale as u32;
-        let mut renderer = NativeRenderer::new(phys_w, phys_h, 96.0 * cur_scale as f32)?;
-        let mut shm_buf = ShmBuffer::new(&shm, &qh, phys_w, phys_h)?;
+        let has_vp = viewport.is_some();
+        let mut cur_scale_120 = effective_scale_120(&wl, has_vp);
+        let (mut phys_w, mut phys_h, mut cur_dpi) = phys_dims(cur_scale_120);
+        let mut renderer = NativeRenderer::new(phys_w, phys_h, cur_dpi)?;
+        let full_rect = DirtyRect {
+            x: 0,
+            y: 0,
+            w: phys_w,
+            h: phys_h,
+        };
+        let mut shm_slots: [Option<ShmBuffer>; 2] = [
+            Some(ShmBuffer::new(&shm, &qh, phys_w, phys_h, 0)?),
+            None,
+        ];
+        let mut slot_dirty: [DirtyRect; 2] = [full_rect, full_rect];
         let mut last_frame = Instant::now();
+        let mut frame_requested_at = Instant::now();
         let mut last_cap = RectF {
             x: 0.0,
             y: 0.0,
@@ -1157,6 +1452,9 @@ mod wayland_backend {
             h: 0.0,
         };
         let mut was_visible = true;
+        let mut was_input_enabled = true;
+        let mut was_notch = core.ui.is_notch_mode();
+        let mut last_buffer_scale = 1i32;
         let mut btn_drag_armed = false;
 
         loop {
@@ -1166,14 +1464,24 @@ mod wayland_backend {
             wake.drain();
             let _ = queue.dispatch_pending(&mut wl);
 
-            if wl.scale.max(1) != cur_scale {
-                cur_scale = wl.scale.max(1);
-                phys_w = (CANVAS_W as u32) * cur_scale as u32;
-                phys_h = (CANVAS_H as u32) * cur_scale as u32;
-                renderer.resize(phys_w, phys_h, 96.0 * cur_scale as f32);
-                if let Ok(nb) = ShmBuffer::new(&shm, &qh, phys_w, phys_h) {
-                    shm_buf = nb;
-                }
+            let want_scale_120 = effective_scale_120(&wl, has_vp);
+            if want_scale_120 != cur_scale_120 {
+                cur_scale_120 = want_scale_120;
+                let (nw, nh, ndpi) = phys_dims(cur_scale_120);
+                phys_w = nw;
+                phys_h = nh;
+                cur_dpi = ndpi;
+                renderer.resize(phys_w, phys_h, cur_dpi);
+                shm_slots[0] = ShmBuffer::new(&shm, &qh, phys_w, phys_h, 0).ok();
+                shm_slots[1] = None;
+                wl.slot_in_use = [false, false];
+                let fr = DirtyRect {
+                    x: 0,
+                    y: 0,
+                    w: phys_w,
+                    h: phys_h,
+                };
+                slot_dirty = [fr, fr];
                 core.ui.dirty = true;
             }
 
@@ -1190,7 +1498,6 @@ mod wayland_backend {
                         core.apply_effects(eff, &mut renderer);
                     }
                     WlInputEvent::ButtonDown(btn, x, y) => {
-                        // Linux BTN_LEFT = 272, BTN_MIDDLE = 274
                         if btn == 272 {
                             let (eff, can_drag) = core.ui.on_mouse_down(x, y);
                             core.apply_effects(eff, &mut renderer);
@@ -1218,19 +1525,16 @@ mod wayland_backend {
                         let eff = core.ui.on_char(ch);
                         core.apply_effects(eff, &mut renderer);
                     }
-                    WlInputEvent::Backspace => {
-                        let eff = core.ui.on_char('\u{0008}');
-                        core.apply_effects(eff, &mut renderer);
-                    }
-                    WlInputEvent::EnterKey => {
-                        let eff = core.ui.on_char('\r');
-                        core.apply_effects(eff, &mut renderer);
-                    }
-                    WlInputEvent::EscapeKey => {
-                        let eff = core.ui.on_char('\u{001b}');
-                        core.apply_effects(eff, &mut renderer);
-                    }
+                    WlInputEvent::CtrlChanged => {}
                 }
+            }
+            let pass_through = core.ui.config.ctrl_click_through
+                && wl.ctrl_held
+                && wl.pointer_inside
+                && !core.ui.show_studio();
+            if core.ui.ctrl_passthrough != pass_through {
+                core.ui.ctrl_passthrough = pass_through;
+                core.ui.dirty = true;
             }
 
             if core.reposition_requested {
@@ -1247,9 +1551,40 @@ mod wayland_backend {
                 surface.commit();
             }
 
-            let (rendered, timeout_ms) = core.step(&mut renderer, &mut last_frame);
+            core.drain_events();
+
+            // Pace continuous animations cleanly to compositor VSync via wl_surface::frame
+            let wait_for_vsync = wl.frame_pending
+                && !core.ui.dirty
+                && core.ui.is_animating()
+                && frame_requested_at.elapsed() < Duration::from_millis(50);
+
+            let (rendered, mut timeout_ms) = if wait_for_vsync {
+                (false, 25)
+            } else {
+                core.step(&mut renderer, &mut last_frame)
+            };
+
+            if core.idle_trim_triggered {
+                core.idle_trim_triggered = false;
+                if !wl.slot_in_use[1] && shm_slots[1].is_some() {
+                    shm_slots[1] = None;
+                    slot_dirty[1] = DirtyRect {
+                        x: 0,
+                        y: 0,
+                        w: phys_w,
+                        h: phys_h,
+                    };
+                    perf::trim_process_working_set();
+                }
+            }
+
             let cap = core.ui.capsule_rect;
+            let input_enabled = !core.ui.ctrl_passthrough;
+            let cur_notch = core.ui.is_notch_mode();
             let cap_changed = was_visible != core.visible
+                || was_input_enabled != input_enabled
+                || was_notch != cur_notch
                 || (cap.x - last_cap.x).abs() > 0.5
                 || (cap.y - last_cap.y).abs() > 0.5
                 || (cap.w - last_cap.w).abs() > 0.5
@@ -1259,25 +1594,87 @@ mod wayland_backend {
                 if !core.visible {
                     renderer.begin_frame("crisp");
                 }
-                if cur_scale > 1 {
-                    surface.set_buffer_scale(cur_scale);
+                let dirty = renderer.take_present_dirty();
+                slot_dirty[0] = slot_dirty[0].union(dirty);
+                slot_dirty[1] = slot_dirty[1].union(dirty);
+
+                let slot_opt = if !wl.slot_in_use[0] {
+                    Some(0)
+                } else if !wl.slot_in_use[1] {
+                    if shm_slots[1].is_none() {
+                        if let Ok(nb) = ShmBuffer::new(&shm, &qh, phys_w, phys_h, 1) {
+                            shm_slots[1] = Some(nb);
+                            slot_dirty[1] = DirtyRect {
+                                x: 0,
+                                y: 0,
+                                w: phys_w,
+                                h: phys_h,
+                            };
+                        }
+                    }
+                    shm_slots[1].as_ref().map(|_| 1)
+                } else {
+                    None
+                };
+
+                if let Some(slot_idx) = slot_opt {
+                    if let Some(ref mut buf) = shm_slots[slot_idx] {
+                        let copy_rect = slot_dirty[slot_idx];
+                        renderer.swizzle_rect_to_bgra(buf.as_mut_slice(), copy_rect);
+                        slot_dirty[slot_idx] = DirtyRect {
+                            x: 0,
+                            y: 0,
+                            w: 0,
+                            h: 0,
+                        };
+                        if !has_vp {
+                            let iscale = (cur_scale_120 / 120).clamp(1, 4) as i32;
+                            if iscale != last_buffer_scale {
+                                surface.set_buffer_scale(iscale);
+                                last_buffer_scale = iscale;
+                            }
+                        }
+                        wl.slot_in_use[slot_idx] = true;
+                        surface.attach(Some(&buf.wl_buf), 0, 0);
+                        let dmg = if dirty.is_empty() { copy_rect } else { dirty };
+                        if !dmg.is_empty() {
+                            surface.damage_buffer(
+                                dmg.x as i32,
+                                dmg.y as i32,
+                                dmg.w as i32,
+                                dmg.h as i32,
+                            );
+                        }
+                        if cap_changed {
+                            update_input_and_blur_regions(
+                                &compositor,
+                                &surface,
+                                kde_blur.as_ref(),
+                                &qh,
+                                cap,
+                                core.ui.cur_r,
+                                core.visible,
+                                input_enabled,
+                                cur_notch,
+                            );
+                            last_cap = cap;
+                            was_visible = core.visible;
+                            was_input_enabled = input_enabled;
+                            was_notch = cur_notch;
+                        }
+                        if core.ui.is_animating() && !wl.frame_pending {
+                            let _ = surface.frame(&qh, ());
+                            wl.frame_pending = true;
+                            frame_requested_at = Instant::now();
+                        }
+                        surface.commit();
+                    }
+                } else {
+                    core.ui.dirty = true;
+                    timeout_ms = timeout_ms.min(8);
                 }
-                shm_buf.copy_from(renderer.as_bgra_premul());
-                surface.attach(Some(&shm_buf.wl_buf), 0, 0);
-                surface.damage_buffer(0, 0, shm_buf.width as i32, shm_buf.height as i32);
-                if cap_changed {
-                    update_input_and_blur_regions(
-                        &compositor,
-                        &surface,
-                        kde_blur.as_ref(),
-                        &qh,
-                        cap,
-                        core.visible,
-                    );
-                    last_cap = cap;
-                    was_visible = core.visible;
-                }
-                surface.commit();
+            } else if core.ui.is_animating() && wl.frame_pending {
+                timeout_ms = timeout_ms.min(25);
             }
 
             let _ = conn.flush();
@@ -1304,6 +1701,12 @@ mod wayland_backend {
             }
         }
 
+        if let Some(fs) = frac_scale {
+            fs.destroy();
+        }
+        if let Some(vp) = viewport {
+            vp.destroy();
+        }
         if let Some(b) = kde_blur {
             b.release();
         }
@@ -1316,7 +1719,6 @@ mod wayland_backend {
 
 // =========================================================================
 // Backend 2: Native X11 / XWayland Fallback (`x11rb`)
-// Works on Ubuntu GNOME (via XWayland), Linux Mint, XFCE, i3, bspwm, MATE...
 // =========================================================================
 mod x11_backend {
     use super::*;
@@ -1352,21 +1754,34 @@ mod x11_backend {
         None
     }
 
-    fn detect_primary_monitor(conn: &RustConnection, root: u32, fallback_w: i32, fallback_h: i32) -> (i32, i32, i32, i32, u32) {
+    fn detect_primary_monitor(
+        conn: &RustConnection,
+        root: u32,
+        fallback_w: i32,
+        fallback_h: i32,
+    ) -> (i32, i32, i32, i32, u32) {
         let mut hz = 60u32;
         if let Ok(res_cookie) = conn.randr_get_screen_resources_current(root) {
             if let Ok(res) = res_cookie.reply() {
                 if let Ok(out_cookie) = conn.randr_get_output_primary(root) {
                     if let Ok(primary) = out_cookie.reply() {
-                        if let Ok(oi) = conn.randr_get_output_info(primary.output, res.config_timestamp) {
+                        if let Ok(oi) =
+                            conn.randr_get_output_info(primary.output, res.config_timestamp)
+                        {
                             if let Ok(info) = oi.reply() {
                                 if info.crtc != 0 {
-                                    if let Ok(cc) = conn.randr_get_crtc_info(info.crtc, res.config_timestamp) {
+                                    if let Ok(cc) =
+                                        conn.randr_get_crtc_info(info.crtc, res.config_timestamp)
+                                    {
                                         if let Ok(crtc) = cc.reply() {
-                                            if let Some(mode) = res.modes.iter().find(|m| m.id == crtc.mode) {
-                                                let denom = (mode.htotal as u64) * (mode.vtotal as u64);
+                                            if let Some(mode) =
+                                                res.modes.iter().find(|m| m.id == crtc.mode)
+                                            {
+                                                let denom =
+                                                    (mode.htotal as u64) * (mode.vtotal as u64);
                                                 if let Some(computed) =
-                                                    (mode.dot_clock as u64 + denom / 2).checked_div(denom)
+                                                    (mode.dot_clock as u64 + denom / 2)
+                                                        .checked_div(denom)
                                                 {
                                                     let computed = computed as u32;
                                                     if (30..=500).contains(&computed) {
@@ -1497,7 +1912,6 @@ mod x11_backend {
         )
         .map_err(|e| e.to_string())?;
 
-        // Set EWMH dock/topmost/sticky/skip-taskbar hints for universal X11 & XWayland WMs
         let wm_type = intern(&conn, "_NET_WM_WINDOW_TYPE");
         let wm_type_dock = intern(&conn, "_NET_WM_WINDOW_TYPE_DOCK");
         let wm_state = intern(&conn, "_NET_WM_STATE");
@@ -1532,18 +1946,17 @@ mod x11_backend {
             .map_err(|e| e.to_string())?;
 
         let mut renderer = NativeRenderer::new(win_w as u32, win_h as u32, 96.0)?;
+        let mut strip_buf: Vec<u8> = Vec::new();
         core.ui.render(&mut renderer);
         update_xshape_input(&conn, win, core.ui.capsule_rect, true);
         conn.map_window(win).map_err(|e| e.to_string())?;
-        let _ = conn.configure_window(
-            win,
-            &ConfigureWindowAux::new().x(win_x).y(win_y),
-        );
+        let _ = conn.configure_window(win, &ConfigureWindowAux::new().x(win_x).y(win_y));
         let _ = conn.flush();
 
         let mut last_frame = Instant::now();
         let mut last_cap = core.ui.capsule_rect;
         let mut was_visible = true;
+        let mut was_input_enabled = true;
         let mut drag_armed = false;
         let mut drag_active = false;
         let mut drag_start_root = (0i32, 0i32);
@@ -1565,6 +1978,14 @@ mod x11_backend {
                         }
                     }
                     Event::MotionNotify(m) => {
+                        let ctrl_held = (m.state.bits() & 4) != 0;
+                        let pass = core.ui.config.ctrl_click_through
+                            && ctrl_held
+                            && !core.ui.show_studio();
+                        if core.ui.ctrl_passthrough != pass {
+                            core.ui.ctrl_passthrough = pass;
+                            core.ui.dirty = true;
+                        }
                         if drag_armed {
                             let dx = m.root_x as i32 - drag_start_root.0;
                             let dy = m.root_y as i32 - drag_start_root.1;
@@ -1630,43 +2051,11 @@ mod x11_backend {
                         }
                     }
                     Event::KeyPress(k) => {
-                        // X11 keycodes = evdev + 8
-                        let evdev = k.detail.saturating_sub(8);
-                        match evdev {
-                            1 => {
-                                let eff = core.ui.on_char('\u{001b}');
-                                core.apply_effects(eff, &mut renderer);
-                            }
-                            14 => {
-                                let eff = core.ui.on_char('\u{0008}');
-                                core.apply_effects(eff, &mut renderer);
-                            }
-                            28 | 96 => {
-                                let eff = core.ui.on_char('\r');
-                                core.apply_effects(eff, &mut renderer);
-                            }
-                            11 => {
-                                let eff = core.ui.on_char('0');
-                                core.apply_effects(eff, &mut renderer);
-                            }
-                            2..=10 => {
-                                let ch = (b'1' + (evdev - 2)) as char;
-                                let eff = core.ui.on_char(ch);
-                                core.apply_effects(eff, &mut renderer);
-                            }
-                            12 => {
-                                let eff = core.ui.on_char('-');
-                                core.apply_effects(eff, &mut renderer);
-                            }
-                            52 => {
-                                let eff = core.ui.on_char('.');
-                                core.apply_effects(eff, &mut renderer);
-                            }
-                            57 => {
-                                let eff = core.ui.on_char(' ');
-                                core.apply_effects(eff, &mut renderer);
-                            }
-                            _ => {}
+                        let evdev = (k.detail as u32).saturating_sub(8);
+                        let shift = (k.state.bits() & 1) != 0;
+                        if let Some(ch) = evdev_to_char(evdev, shift) {
+                            let eff = core.ui.on_char(ch);
+                            core.apply_effects(eff, &mut renderer);
                         }
                     }
                     _ => {}
@@ -1679,15 +2068,35 @@ mod x11_backend {
                     compute_x11_pos(&core.ui.config, mon_rect, win_w as i32, win_h as i32);
                 win_x = nx;
                 win_y = ny;
-                let _ = conn.configure_window(
-                    win,
-                    &ConfigureWindowAux::new().x(win_x).y(win_y),
-                );
+                let _ = conn.configure_window(win, &ConfigureWindowAux::new().x(win_x).y(win_y));
             }
 
-            let (rendered, timeout_ms) = core.step(&mut renderer, &mut last_frame);
+            if core.ui.ctrl_passthrough {
+                if let Ok(cookie) = conn.query_pointer(root) {
+                    if let Ok(rep) = cookie.reply() {
+                        let ctrl_held = (rep.mask.bits() & 4) != 0;
+                        if !ctrl_held || !core.ui.config.ctrl_click_through || core.ui.show_studio() {
+                            core.ui.ctrl_passthrough = false;
+                            core.ui.dirty = true;
+                        }
+                    }
+                }
+            }
+
+            let (rendered, mut timeout_ms) = core.step(&mut renderer, &mut last_frame);
+            if core.ui.ctrl_passthrough {
+                timeout_ms = if timeout_ms < 0 { 50 } else { timeout_ms.min(50) };
+            }
+            if core.idle_trim_triggered {
+                core.idle_trim_triggered = false;
+                strip_buf.clear();
+                strip_buf.shrink_to_fit();
+            }
+
             let cap = core.ui.capsule_rect;
+            let input_enabled = !core.ui.ctrl_passthrough;
             let cap_changed = was_visible != core.visible
+                || was_input_enabled != input_enabled
                 || (cap.x - last_cap.x).abs() > 0.5
                 || (cap.y - last_cap.y).abs() > 0.5
                 || (cap.w - last_cap.w).abs() > 0.5
@@ -1697,34 +2106,42 @@ mod x11_backend {
                 if !core.visible {
                     renderer.begin_frame("crisp");
                 }
-                let (rw, rh) = renderer.size();
-                let bgra = renderer.as_bgra_premul();
-                // Send in 64-row strips so each X11 PutImage request stays well below max-request-size
+                let (_, rh) = renderer.size();
+                let dirty = renderer.take_present_dirty();
+                let y_start = dirty.y.min(rh);
+                let y_end = (dirty.y + dirty.h).min(rh);
                 let strip_rows = 64u32;
-                let row_bytes = (rw * 4) as usize;
-                let mut y = 0u32;
-                while y < rh {
-                    let rows = strip_rows.min(rh - y);
-                    let start = (y as usize) * row_bytes;
-                    let end = start + (rows as usize) * row_bytes;
-                    let _ = conn.put_image(
-                        ImageFormat::Z_PIXMAP,
-                        win,
-                        gc,
-                        rw as u16,
-                        rows as u16,
-                        0,
-                        y as i16,
-                        0,
-                        depth,
-                        &bgra[start..end],
-                    );
+                let mut y = y_start;
+                while y < y_end {
+                    let rows = strip_rows.min(y_end - y);
+                    let sub = DirtyRect {
+                        x: dirty.x,
+                        y,
+                        w: dirty.w,
+                        h: rows,
+                    };
+                    let (cw, ch) = renderer.swizzle_rect_compact_to_bgra(sub, &mut strip_buf);
+                    if cw > 0 && ch > 0 {
+                        let _ = conn.put_image(
+                            ImageFormat::Z_PIXMAP,
+                            win,
+                            gc,
+                            cw as u16,
+                            ch as u16,
+                            sub.x as i16,
+                            sub.y as i16,
+                            0,
+                            depth,
+                            &strip_buf,
+                        );
+                    }
                     y += rows;
                 }
                 if cap_changed {
-                    update_xshape_input(&conn, win, cap, core.visible);
+                    update_xshape_input(&conn, win, cap, core.visible && input_enabled);
                     last_cap = cap;
                     was_visible = core.visible;
+                    was_input_enabled = input_enabled;
                 }
                 let _ = conn.flush();
             }

@@ -7,10 +7,16 @@ pub enum Lang {
 
 impl Lang {
     pub fn from_code(code: &str) -> Self {
-        match code.trim().to_ascii_lowercase().as_str() {
-            "vi" | "vi-vn" => Self::Vi,
-            "zh" | "zh-cn" | "zh-hans" => Self::Zh,
-            _ => Self::En,
+        let c = code.trim();
+        if c.eq_ignore_ascii_case("vi") || c.eq_ignore_ascii_case("vi-vn") {
+            Self::Vi
+        } else if c.eq_ignore_ascii_case("zh")
+            || c.eq_ignore_ascii_case("zh-cn")
+            || c.eq_ignore_ascii_case("zh-hans")
+        {
+            Self::Zh
+        } else {
+            Self::En
         }
     }
 }

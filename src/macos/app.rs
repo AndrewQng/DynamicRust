@@ -8,16 +8,17 @@ use crate::perf::{self, PerfState};
 use crate::renderer::NativeRenderer;
 use crate::system::{self, SystemController};
 use crate::tray::{CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
-use crate::ui::{UiEffect, UiState, CANVAS_H, CANVAS_W};
+use crate::ui::{SystemHudKind, UiEffect, UiState, CANVAS_H, CANVAS_W};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent, NSMenu,
-    NSMenuItem, NSPanel, NSScreen, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView,
-    NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask, NSMainMenuWindowLevel,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent,
+    NSEventModifierFlags, NSMenu, NSMenuItem, NSPanel, NSScreen, NSStatusBar, NSStatusItem,
+    NSVariableStatusItemLength, NSView, NSWindowCollectionBehavior, NSWindowSharingType,
+    NSWindowStyleMask, NSMainMenuWindowLevel,
 };
-use objc2_core_foundation::{CFData, CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CFData, CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
 };
@@ -87,6 +88,9 @@ struct MacApp {
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
+    audio_devices_seeded: bool,
+    color_space: Option<CFRetained<CGColorSpace>>,
+    scroll_accum_y: f32,
     ev_rx: Receiver<AppEvent>,
     ev_tx: Sender<AppEvent>,
     visible: bool,
@@ -273,16 +277,37 @@ define_class!(
             if dy.abs() < 0.01 {
                 return;
             }
-            let steps = if event.hasPreciseScrollingDeltas() {
-                (dy / 14.0).clamp(-3.0, 3.0)
-            } else {
-                dy.clamp(-3.0, 3.0)
-            };
-            let wheel_units = (steps * 120.0).round() as i32;
+            let precise = event.hasPreciseScrollingDeltas();
             with_app(|app| {
-                let eff = app.ui.on_wheel(wheel_units);
-                app.apply_effects(eff);
-                app.render_if_needed(true);
+                if precise {
+                    app.scroll_accum_y += dy;
+                    let step = if app.ui.show_studio() || app.ui.audio_picker_open {
+                        8.0
+                    } else {
+                        26.0
+                    };
+                    let mut fired = false;
+                    while app.scroll_accum_y >= step {
+                        app.scroll_accum_y -= step;
+                        let eff = app.ui.on_wheel(120);
+                        app.apply_effects(eff);
+                        fired = true;
+                    }
+                    while app.scroll_accum_y <= -step {
+                        app.scroll_accum_y += step;
+                        let eff = app.ui.on_wheel(-120);
+                        app.apply_effects(eff);
+                        fired = true;
+                    }
+                    if fired {
+                        app.render_if_needed(true);
+                    }
+                } else {
+                    let wheel_units = (dy.clamp(-3.0, 3.0) * 120.0).round() as i32;
+                    let eff = app.ui.on_wheel(wheel_units);
+                    app.apply_effects(eff);
+                    app.render_if_needed(true);
+                }
             });
         }
 
@@ -380,7 +405,8 @@ fn current_unix_minute() -> u64 {
 }
 
 fn screen_geometry(mtm: MainThreadMarker) -> (CGRect, f64) {
-    if let Some(screen) = NSScreen::mainScreen(mtm) {
+    let screens = NSScreen::screens(mtm);
+    if let Some(screen) = screens.firstObject().or_else(|| NSScreen::mainScreen(mtm)) {
         return (screen.frame(), screen.backingScaleFactor());
     }
     (
@@ -577,7 +603,27 @@ impl MacApp {
                 }
                 AppEvent::AudioDevicesUpdated => {
                     if let Ok(devs) = self.audio_devices_latest.lock() {
-                        self.ui.audio_devices = devs.clone();
+                        let next = devs.clone();
+                        drop(devs);
+                        if self.audio_devices_seeded {
+                            for d in &next {
+                                if !self.ui.audio_devices.iter().any(|p| p.id == d.id) {
+                                    self.ui
+                                        .on_system_hud(SystemHudKind::DeviceConnected(d.name.clone()));
+                                    break;
+                                }
+                            }
+                            for p in &self.ui.audio_devices {
+                                if !next.iter().any(|d| d.id == p.id) {
+                                    self.ui.on_system_hud(SystemHudKind::DeviceDisconnected(
+                                        p.name.clone(),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        self.audio_devices_seeded = true;
+                        self.ui.audio_devices = next;
                         self.ui.dirty = true;
                     }
                 }
@@ -639,7 +685,7 @@ impl MacApp {
                         .set_web_browsing_mode(self.ui.config.web_browsing_mode);
                     self.sys_ctrl
                         .active_flag
-                        .store(self.ui.config.show_sys_stats, Ordering::Relaxed);
+                        .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);
                     self.sys_ctrl
                         .battery_flag
                         .store(self.ui.config.show_battery, Ordering::Relaxed);
@@ -736,11 +782,34 @@ impl MacApp {
                     self.renderer.trim_gpu_memory();
                     perf::trim_process_working_set();
                     self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
-                    self.ui.dirty = true;
+                    self.ui.dirty = self.ui.expanded;
                 }
                 UiEffect::ResetConfig => {
-                    self.ui.config = AppConfig::default();
-                    let _ = config::save_config(&self.ui.config);
+                    let mut def = AppConfig::default();
+                    let _ = system::set_start_with_windows(false);
+                    def.start_with_windows = false;
+                    let _ = config::save_config(&def);
+                    self.ui.config = def;
+                    self.panel.setSharingType(NSWindowSharingType::ReadOnly);
+                    self.perf.update_from_config(&self.ui.config);
+                    self.ui.hardware = self.perf.profile(&self.ui.config);
+                    self.media_ctrl
+                        .set_web_browsing_mode(self.ui.config.web_browsing_mode);
+                    self.sys_ctrl
+                        .active_flag
+                        .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);
+                    self.sys_ctrl
+                        .battery_flag
+                        .store(self.ui.config.show_battery, Ordering::Relaxed);
+                    self.sys_ctrl
+                        .privacy_flag
+                        .store(self.ui.config.show_privacy_dots, Ordering::Relaxed);
+                    self.sys_ctrl.trigger_refresh();
+                    self.notif_ctrl
+                        .enabled_flag
+                        .store(self.ui.config.show_notifications, Ordering::Relaxed);
+                    let _ = self.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
+                    self.sync_lyrics_request();
                     self.reposition_window();
                     self.ui.dirty = true;
                 }
@@ -783,16 +852,24 @@ impl MacApp {
             && ly >= cap.y - pad
             && ly <= cap.y + cap.h + pad;
 
-        let should_ignore = !inside;
+        let ctrl_held = NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Control);
+        let pass_through =
+            self.ui.config.ctrl_click_through && ctrl_held && inside && !self.ui.show_studio();
+        if self.ui.ctrl_passthrough != pass_through {
+            self.ui.ctrl_passthrough = pass_through;
+            self.ui.dirty = true;
+        }
+
+        let should_ignore = !inside || pass_through;
         if self.click_through != should_ignore {
             self.panel.setIgnoresMouseEvents(should_ignore);
             self.click_through = should_ignore;
-            if inside {
+            if inside && !pass_through {
                 self.ui.on_hover_enter();
             } else {
                 self.ui.on_hover_leave();
             }
-        } else if inside && moved {
+        } else if inside && !pass_through && moved {
             let eff = self.ui.on_mouse_move(lx, ly);
             self.apply_effects(eff);
         }
@@ -803,27 +880,29 @@ impl MacApp {
         if w == 0 || h == 0 {
             return;
         }
-        let bytes = self.renderer.as_bgra_premul();
-        let cf_data = CFData::from_bytes(bytes);
-        let provider = CGDataProvider::with_cf_data(Some(&cf_data));
-        let color_space = CGColorSpace::new_device_rgb();
-        // kCGBitmapByteOrder32Little (0x2000) | kCGImageAlphaPremultipliedFirst -> native BGRA8 premul
-        let bitmap_info = CGBitmapInfo(0x2000 | CGImageAlphaInfo::PremultipliedFirst.0);
-        let cg_img = unsafe {
-            CGImage::new(
-                w as usize,
-                h as usize,
-                8,
-                32,
-                (w as usize) * 4,
-                color_space.as_deref(),
-                bitmap_info,
-                provider.as_deref(),
-                std::ptr::null(),
-                false,
-                CGColorRenderingIntent::RenderingIntentDefault,
-            )
-        };
+        let _ = self.renderer.take_present_dirty();
+        let color_space = self.color_space.as_deref();
+        // kCGBitmapByteOrder32Big (0x4000) | kCGImageAlphaPremultipliedLast -> native tiny-skia RGBA8 premul (ZERO swizzle!)
+        let bitmap_info = CGBitmapInfo(0x4000 | CGImageAlphaInfo::PremultipliedLast.0);
+        let cg_img = self.renderer.with_rgba_premul(|bytes| {
+            let cf_data = CFData::from_bytes(bytes);
+            let provider = CGDataProvider::with_cf_data(Some(&cf_data));
+            unsafe {
+                CGImage::new(
+                    w as usize,
+                    h as usize,
+                    8,
+                    32,
+                    (w as usize) * 4,
+                    color_space,
+                    bitmap_info,
+                    provider.as_deref(),
+                    std::ptr::null(),
+                    false,
+                    CGColorRenderingIntent::RenderingIntentDefault,
+                )
+            }
+        }).flatten();
         if let Some(img) = cg_img {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
@@ -1075,6 +1154,9 @@ pub fn run() {
         sys_ctrl,
         volume_latest,
         audio_devices_latest,
+        audio_devices_seeded: false,
+        color_space: CGColorSpace::new_device_rgb(),
+        scroll_accum_y: 0.0,
         ev_rx,
         ev_tx,
         visible: true,

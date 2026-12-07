@@ -36,7 +36,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::{
-    RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK,
+    RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
@@ -183,6 +183,7 @@ const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
 /// Returns `true` for primary and secondary Windows Taskbar window classes.
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_taskbar_class(class_name: &str) -> bool {
     matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
@@ -264,6 +265,20 @@ fn sync_taskbar_owner(ctx: &mut AppContext) {
     }
 }
 
+#[inline]
+fn wide_eq_ascii(wide: &[u16], ascii: &str) -> bool {
+    let b = ascii.as_bytes();
+    if wide.len() != b.len() {
+        return false;
+    }
+    for (&w, &c) in wide.iter().zip(b.iter()) {
+        if w != c as u16 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Checks whether a visible Windows Taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) on the
 /// SAME monitor currently sits above `hwnd` in the Z-order. Walks up to 96 sibling handles (`<10 µs`).
 fn is_taskbar_above(hwnd: HWND) -> bool {
@@ -286,12 +301,10 @@ fn is_taskbar_above(hwnd: HWND) -> bool {
             if len == 0 || len >= buf.len() {
                 continue;
             }
-            if let Ok(name) = String::from_utf16(&buf[..len]) {
-                if is_taskbar_class(&name)
-                    && MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST) == target_mon
-                {
-                    return true;
-                }
+            let is_tb = wide_eq_ascii(&buf[..len], "Shell_TrayWnd")
+                || wide_eq_ascii(&buf[..len], "Shell_SecondaryTrayWnd");
+            if is_tb && MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST) == target_mon {
+                return true;
             }
         }
     }
@@ -381,7 +394,10 @@ struct AppContext {
     fullscreen_timer_on: bool,
     clock_timer_on: bool,
     pending_gpu_trim: bool,
-    _tray: TrayIcon,
+    pending_manual_trim: bool,
+    idle_trimmed: bool,
+    raw_mouse_registered: bool,
+    tray: TrayIcon,
     visible: bool,
     hidden_by_fullscreen: bool,
 }
@@ -548,6 +564,30 @@ fn sync_timers(ctx: &mut AppContext) {
         } else if ctx.hover_guard_ms != want_guard_ms {
             let _ = SetTimer(ctx.hwnd, TIMER_FALLBACK_HIT_ID, want_guard_ms, None);
             ctx.hover_guard_ms = want_guard_ms;
+        }
+
+        // 5b. Unregister global mouse Raw Input when hidden/fullscreen so 1000-4000Hz gaming mice
+        // never wake our UI thread while the Island is hidden!
+        let want_raw_mouse = ctx.visible && !ctx.hidden_by_fullscreen;
+        if want_raw_mouse != ctx.raw_mouse_registered {
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: if want_raw_mouse {
+                    RIDEV_INPUTSINK
+                } else {
+                    RIDEV_REMOVE
+                },
+                hwndTarget: if want_raw_mouse {
+                    ctx.hwnd
+                } else {
+                    HWND::default()
+                },
+            };
+            if RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+            {
+                ctx.raw_mouse_registered = want_raw_mouse;
+            }
         }
 
         // 6. Laptop LCD brightness HUD monitor (ONLY on laptops with \\.\LCD + show_system_huds; 0 timers on desktops!)
@@ -1152,8 +1192,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             }
             UiEffect::TrimRam => {
                 ctx.pending_gpu_trim = true;
-                perf::trim_process_working_set();
-                ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+                ctx.pending_manual_trim = ctx.ui.expanded;
             }
             UiEffect::ResetConfig => {
                 let mut def = AppConfig::default();
@@ -1553,17 +1592,15 @@ unsafe extern "system" fn wnd_proc(
                 } else if wparam.0 == TIMER_STARTUP_TRIM_ID {
                     let _ = KillTimer(ctx.hwnd, TIMER_STARTUP_TRIM_ID);
                     ctx.pending_gpu_trim = true;
-                    perf::trim_process_working_set();
-                    ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                 } else if wparam.0 == TIMER_RAM_TRIM_ID {
-                    // Only run heavy OS/DXGI page eviction when music is paused/idle so active lyric
-                    // transitions NEVER suffer a soft-page-fault or GPU driver stall!
-                    if !ctx.ui.expanded
+                    // Only run heavy OS/DXGI page eviction once per idle stretch when paused/idle
+                    // so active lyric transitions NEVER suffer soft-page-faults or repeated GPU cache churn!
+                    if !ctx.idle_trimmed
+                        && !ctx.ui.expanded
                         && !ctx.ui.media.is_playing
                         && ctx.ui.config.memory_mode != "performance"
                     {
                         ctx.pending_gpu_trim = true;
-                        perf::trim_process_working_set();
                     }
                 } else if wparam.0 == TIMER_TOPMOST_ID
                     && ctx.visible
@@ -1598,18 +1635,19 @@ unsafe extern "system" fn wnd_proc(
                     }
                 } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
                     // Hybrid in-game / Admin-window hover guard:
-                    // If WM_INPUT is actively delivering events (normal desktop), stay relaxed at 120ms.
-                    // If WM_INPUT is blocked by a game (exclusive Raw Input / anti-cheat / Admin UIPI),
-                    // GetCursorPos still works -> boost to 16ms (60Hz) for crisp in-game hover!
+                    // Only boost to 16ms when WM_INPUT is silent AND the cursor actually moved
+                    // (never lock at 62.5Hz while the cursor is stationary near the Island!).
                     let raw_silent = ctx.last_raw_input_at.elapsed().as_millis() >= 150;
-                    if raw_silent || ctx.cursor_in_halo || ctx.ui.hovered {
-                        let moved = evaluate_hover_from_cursor(ctx, true);
-                        if raw_silent && (moved || ctx.cursor_in_halo || ctx.ui.hovered) {
+                    if raw_silent {
+                        let ctrl_now = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+                        let ctrl_changed = ctrl_now != ctx.ctrl_held;
+                        let moved = evaluate_hover_from_cursor(ctx, ctrl_changed);
+                        if moved {
                             set_hover_guard_ms(ctx, 16);
-                        } else {
+                        } else if ctx.hover_guard_ms != 120 {
                             set_hover_guard_ms(ctx, 120);
                         }
-                    } else {
+                    } else if ctx.hover_guard_ms != 120 {
                         set_hover_guard_ms(ctx, 120);
                     }
                 }
@@ -1796,6 +1834,7 @@ unsafe extern "system" fn wnd_proc(
             let is_taskbar_created = with_ctx(|ctx| {
                 if ctx.wm_taskbar_created != 0 && msg == ctx.wm_taskbar_created {
                     ctx.taskbar_owner = HWND::default();
+                    ctx.tray.re_add();
                     sync_timers(ctx);
                     true
                 } else {
@@ -2027,7 +2066,10 @@ pub fn run() {
             fullscreen_timer_on: false,
             clock_timer_on: false,
             pending_gpu_trim: false,
-            _tray: tray_icon,
+            pending_manual_trim: false,
+            idle_trimmed: false,
+            raw_mouse_registered: true,
+            tray: tray_icon,
             visible: true,
             hidden_by_fullscreen: false,
         };
@@ -2048,6 +2090,8 @@ pub fn run() {
     ensure_above_taskbar(hwnd, true);
 
     // Demand-driven 0%-idle-CPU / 240Hz-native GPU event loop!
+    let mut renderer_opt = Some(renderer);
+    let mut device_lost_retry_at: Option<Instant> = None;
     let frame_timer = HighResTimer::new();
     let mut last_frame = Instant::now();
     let mut msg = MSG::default();
@@ -2077,19 +2121,56 @@ pub fn run() {
                 }
                 if ctx.pending_gpu_trim {
                     ctx.pending_gpu_trim = false;
-                    if ctx.ui.media.is_playing && !ctx.ui.show_studio() {
-                        // Playing music/lyrics: drop only transient WIC decoder (0ms, zero stutter!)
-                        renderer.trim_transient_caches();
-                    } else {
-                        renderer.trim_gpu_memory();
+                    let manual = ctx.pending_manual_trim;
+                    ctx.pending_manual_trim = false;
+                    if let Some(renderer) = renderer_opt.as_mut() {
+                        if ctx.ui.media.is_playing && !manual {
+                            // Playing music/lyrics: drop only transient WIC decoder (0ms, zero stutter!)
+                            renderer.trim_transient_caches();
+                        } else {
+                            renderer.trim_gpu_memory();
+                            perf::trim_process_working_set();
+                            if !manual {
+                                ctx.idle_trimmed = true;
+                            }
+                        }
+                    } else if manual || !ctx.ui.media.is_playing {
                         perf::trim_process_working_set();
                     }
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+                    if manual {
+                        ctx.ui.dirty = true;
+                    }
                 }
 
                 let scale = (ctx.dpi / 96.0).max(1.0);
                 let target_pw = (CANVAS_W * scale).round() as u32;
                 let target_ph = (CANVAS_H * scale).round() as u32;
+                let needs_rebuild = renderer_opt.as_ref().is_none_or(|r| r.device_lost);
+                if needs_rebuild
+                    && device_lost_retry_at.is_none_or(|retry_at| Instant::now() >= retry_at)
+                {
+                    // Drop the old renderer FIRST so DesktopWindowTarget / IDCompositionTarget
+                    // cleanly detaches from `hwnd` before NativeRenderer::new binds a new target.
+                    drop(renderer_opt.take());
+                    match NativeRenderer::new(hwnd, target_pw, target_ph, ctx.dpi) {
+                        Ok(rebuilt) => {
+                            renderer_opt = Some(rebuilt);
+                            device_lost_retry_at = None;
+                            ctx.ui.art = None;
+                            ctx.ui.art_id = 0;
+                            ctx.ui.dirty = true;
+                        }
+                        Err(_) => {
+                            device_lost_retry_at =
+                                Some(Instant::now() + std::time::Duration::from_millis(500));
+                        }
+                    }
+                }
+                let Some(renderer) = renderer_opt.as_mut() else {
+                    wait_us = Some(500_000);
+                    return;
+                };
                 renderer.resize(target_pw, target_ph, ctx.dpi);
 
                 let animating = ctx.ui.is_animating();
@@ -2145,7 +2226,8 @@ pub fn run() {
                     }
 
                     if animating || ctx.ui.dirty {
-                        ctx.ui.render(&mut renderer);
+                        ctx.idle_trimmed = false;
+                        ctx.ui.render(renderer);
                     }
 
                     // Schedule next wake: continuous animation budget OR single one-shot deadline sleep!
@@ -2196,7 +2278,7 @@ pub fn run() {
                     last_frame = Instant::now();
                 }
                 Some(us) if us >= 500 => {
-                    if let Some(h) = frame_timer.raw_handle() {
+                    let waited = if let Some(h) = frame_timer.raw_handle() {
                         if frame_timer.arm_us(us) {
                             let handles: [HANDLE; 1] = [h];
                             let _ = MsgWaitForMultipleObjectsEx(
@@ -2205,10 +2287,24 @@ pub fn run() {
                                 QS_ALLINPUT,
                                 MWMO_INPUTAVAILABLE,
                             );
-                            if us > 50_000 {
-                                last_frame = Instant::now();
-                            }
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if !waited {
+                        let ms = (us / 1000).clamp(1, u32::MAX as u64) as u32;
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            Some(&[]),
+                            ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    }
+                    if us > 50_000 {
+                        last_frame = Instant::now();
                     }
                 }
                 _ => {}

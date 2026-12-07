@@ -6,8 +6,9 @@ use windows::core::{Interface, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, ID2D1Bitmap, ID2D1Bitmap1, ID2D1BitmapBrush, ID2D1Device, ID2D1DeviceContext,
@@ -18,9 +19,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_CAP_STYLE_ROUND, D2D1_CREATION_PROPERTIES, D2D1_DEBUG_LEVEL_NONE,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_DEFAULT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-    D2D1_THREADING_MODE_SINGLE_THREADED,
+    D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1_THREADING_MODE_SINGLE_THREADED,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -235,12 +236,27 @@ pub struct NativeRenderer {
     glass_panel_brushes: Option<GlassPanelCache>,
     btn_brushes: HashMap<GlassBtnKey, (ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>,
     format_cache: HashMap<TextFormatKey, IDWriteTextFormat>,
-    /// Tracks previous frame dirty rect & full-present counter for DXGI `Present1` dirty-rect optimization.
+    width_cache: HashMap<u64, f32>,
+    /// Tracks previous two frames' dirty rects (BufferCount: 2 flip-sequential) for clipped Clear & Present1.
     prev_dirty_rect: Option<RECT>,
+    prev2_dirty_rect: Option<RECT>,
     full_present_countdown: u8,
+    pub device_lost: bool,
     pub phys_w: u32,
     pub phys_h: u32,
     pub dpi: f32,
+}
+
+impl Drop for NativeRenderer {
+    fn drop(&mut self) {
+        if let Some(loader) = self._font_loader.take() {
+            unsafe {
+                if let Ok(factory5) = self.dwrite.cast::<IDWriteFactory5>() {
+                    let _ = factory5.UnregisterFontFileLoader(&loader);
+                }
+            }
+        }
+    }
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -389,6 +405,7 @@ impl NativeRenderer {
                 &D2D1_STROKE_STYLE_PROPERTIES {
                     startCap: D2D1_CAP_STYLE_ROUND,
                     endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
                     ..Default::default()
                 },
                 None,
@@ -416,8 +433,11 @@ impl NativeRenderer {
                 glass_panel_brushes: None,
                 btn_brushes: HashMap::with_capacity(16),
                 format_cache: HashMap::with_capacity(24),
+                width_cache: HashMap::with_capacity(64),
                 prev_dirty_rect: None,
+                prev2_dirty_rect: None,
                 full_present_countdown: 2,
+                device_lost: false,
                 phys_w,
                 phys_h,
                 dpi,
@@ -463,6 +483,8 @@ impl NativeRenderer {
         self.phys_h = h;
         self.dpi = dpi;
         self.prev_dirty_rect = None;
+        self.prev2_dirty_rect = None;
+        self.width_cache.clear();
         self.full_present_countdown = 2;
         unsafe {
             self.dc.SetTarget(None);
@@ -515,6 +537,8 @@ impl NativeRenderer {
     pub fn trim_gpu_memory(&mut self) {
         self.format_cache.clear();
         self.format_cache.shrink_to_fit();
+        self.width_cache.clear();
+        self.width_cache.shrink_to_fit();
         self.btn_brushes.clear();
         self.btn_brushes.shrink_to_fit();
         self.capsule_brushes = None;
@@ -545,12 +569,32 @@ impl NativeRenderer {
                 _ => D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
             };
             self.dc.SetTextAntialiasMode(mode);
-            self.dc.Clear(Some(&D2D1_COLOR_F {
+            let clear_col = D2D1_COLOR_F {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
                 a: 0.0,
-            }));
+            };
+            if self.full_present_countdown == 0 {
+                if let (Some(p1), Some(p2)) = (self.prev_dirty_rect, self.prev2_dirty_rect) {
+                    let u = union_rect(p1, p2);
+                    let inv_scale = 96.0 / self.dpi.max(72.0);
+                    let clip = D2D_RECT_F {
+                        left: (u.left as f32 * inv_scale - 2.0).max(0.0),
+                        top: (u.top as f32 * inv_scale - 2.0).max(0.0),
+                        right: (u.right as f32 * inv_scale + 2.0),
+                        bottom: (u.bottom as f32 * inv_scale + 2.0),
+                    };
+                    self.dc.PushAxisAlignedClip(
+                        &clip,
+                        windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    self.dc.Clear(Some(&clear_col));
+                    self.dc.PopAxisAlignedClip();
+                    return;
+                }
+            }
+            self.dc.Clear(Some(&clear_col));
         }
     }
 
@@ -570,14 +614,33 @@ impl NativeRenderer {
             bottom: (((dip_y + dip_h + pad_b) * scale).ceil() as i32).clamp(0, self.phys_h as i32),
         };
 
+        let is_lost_hr = |code: i32| -> bool {
+            const D2DERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;
+            const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005u32 as i32;
+            const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007u32 as i32;
+            matches!(
+                code,
+                D2DERR_RECREATE_TARGET | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+            )
+        };
+
         let sync = if vsync { 1 } else { 0 };
         unsafe {
-            let _ = self.dc.EndDraw(None, None);
+            if let Err(e) = self.dc.EndDraw(None, None) {
+                if is_lost_hr(e.code().0) {
+                    self.device_lost = true;
+                    return;
+                }
+            }
 
             if self.full_present_countdown > 0 {
                 self.full_present_countdown -= 1;
+                self.prev2_dirty_rect = self.prev_dirty_rect;
                 self.prev_dirty_rect = Some(cur);
-                let _ = self.swap_chain.Present(sync, Default::default());
+                let hr = self.swap_chain.Present(sync, Default::default());
+                if is_lost_hr(hr.0) {
+                    self.device_lost = true;
+                }
                 return;
             }
 
@@ -585,6 +648,7 @@ impl NativeRenderer {
                 Some(prev) => union_rect(cur, prev),
                 None => cur,
             };
+            self.prev2_dirty_rect = self.prev_dirty_rect;
             self.prev_dirty_rect = Some(cur);
 
             if dirty.right > dirty.left && dirty.bottom > dirty.top {
@@ -594,15 +658,24 @@ impl NativeRenderer {
                     pScrollRect: std::ptr::null_mut(),
                     pScrollOffset: std::ptr::null_mut(),
                 };
-                if self
+                let hr1 = self
                     .swap_chain
-                    .Present1(sync, Default::default(), &params)
-                    .is_err()
-                {
-                    let _ = self.swap_chain.Present(sync, Default::default());
+                    .Present1(sync, Default::default(), &params);
+                if hr1.is_err() {
+                    if is_lost_hr(hr1.0) {
+                        self.device_lost = true;
+                        return;
+                    }
+                    let hr2 = self.swap_chain.Present(sync, Default::default());
+                    if is_lost_hr(hr2.0) {
+                        self.device_lost = true;
+                    }
                 }
             } else {
-                let _ = self.swap_chain.Present(sync, Default::default());
+                let hr = self.swap_chain.Present(sync, Default::default());
+                if is_lost_hr(hr.0) {
+                    self.device_lost = true;
+                }
             }
         }
     }
@@ -705,6 +778,35 @@ impl NativeRenderer {
                 stroke,
                 self.round_stroke.as_ref(),
             );
+        }
+    }
+
+    pub fn draw_polyline(&self, pts: &[(f32, f32)], stroke_w: f32, color: Rgba) {
+        if pts.len() < 2 || color.a <= 0.001 {
+            return;
+        }
+        unsafe {
+            let Ok(geo) = self.d2d_factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geo.Open() else {
+                return;
+            };
+            sink.BeginFigure(
+                D2D_POINT_2F {
+                    x: pts[0].0,
+                    y: pts[0].1,
+                },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            for &(x, y) in &pts[1..] {
+                sink.AddLine(D2D_POINT_2F { x, y });
+            }
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            let _ = sink.Close();
+            self.set_brush(color);
+            self.dc
+                .DrawGeometry(&geo, &self.brush, stroke_w, self.round_stroke.as_ref());
         }
     }
 
@@ -1364,50 +1466,68 @@ impl NativeRenderer {
                 interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
             };
 
-            {
-                let stride = w * 4;
-                let mut pixels = vec![0u8; (stride * h) as usize];
-                if converter.CopyPixels(std::ptr::null(), stride, &mut pixels).is_ok() {
-                    is_placeholder_icon = is_transparent_corner_square_icon(&pixels, w, h);
-                    let (l, t, r, b) = detect_content_bounds(&pixels, w, h);
-                    content_rect = D2D_RECT_F {
-                        left: l as f32,
-                        top: t as f32,
-                        right: r as f32,
-                        bottom: b as f32,
-                    };
-                    tint = sample_average_tint(&pixels, w, h, l, t, r, b);
+            let art_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let stride = w * 4;
+            let mut pixels = vec![0u8; (stride * h) as usize];
+            let copied_ok = converter
+                .CopyPixels(std::ptr::null(), stride, &mut pixels)
+                .is_ok();
+            if copied_ok {
+                is_placeholder_icon = is_transparent_corner_square_icon(&pixels, w, h);
+                let (l, t, r, b) = detect_content_bounds(&pixels, w, h);
+                content_rect = D2D_RECT_F {
+                    left: l as f32,
+                    top: t as f32,
+                    right: r as f32,
+                    bottom: b as f32,
+                };
+                tint = sample_average_tint(&pixels, w, h, l, t, r, b);
 
-                    let blurred = build_blurred_backdrop(&pixels, w, h, l, t, r, b, BW, BH);
-                    let props = D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: 96.0,
-                        dpiY: 96.0,
-                        ..Default::default()
-                    };
-                    if let Ok(bg_bmp) = self.dc.CreateBitmap(
-                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
-                            width: BW,
-                            height: BH,
-                        },
-                        Some(blurred.as_ptr() as *const _),
-                        BW * 4,
-                        &props,
+                let blurred = build_blurred_backdrop(&pixels, w, h, l, t, r, b, BW, BH);
+                if let Ok(bg_bmp) = self.dc.CreateBitmap(
+                    windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                        width: BW,
+                        height: BH,
+                    },
+                    Some(blurred.as_ptr() as *const _),
+                    BW * 4,
+                    &art_props,
+                ) {
+                    let bg_base: ID2D1Bitmap = bg_bmp.into();
+                    if let Ok(bb) = ID2D1RenderTarget::CreateBitmapBrush(
+                        &self.dc,
+                        &bg_base,
+                        Some(&brush_props),
+                        None,
                     ) {
-                        let bg_base: ID2D1Bitmap = bg_bmp.into();
-                        if let Ok(bb) =
-                            ID2D1RenderTarget::CreateBitmapBrush(&self.dc, &bg_base, Some(&brush_props), None)
-                        {
-                            backdrop_brush = Some(bb);
-                        }
+                        backdrop_brush = Some(bb);
                     }
                 }
             }
 
-            let bmp1 = self.dc.CreateBitmapFromWicBitmap(&converter, None).ok()?;
+            let bmp1 = if copied_ok {
+                self.dc
+                    .CreateBitmap(
+                        windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                            width: w,
+                            height: h,
+                        },
+                        Some(pixels.as_ptr() as *const _),
+                        stride,
+                        &art_props,
+                    )
+                    .ok()?
+            } else {
+                self.dc.CreateBitmapFromWicBitmap(&converter, None).ok()?
+            };
             let bmp: ID2D1Bitmap = bmp1.into();
             let art_brush =
                 ID2D1RenderTarget::CreateBitmapBrush(&self.dc, &bmp, Some(&brush_props), None)
@@ -1508,10 +1628,21 @@ impl NativeRenderer {
     }
 
     pub fn measure_text_width(&mut self, text: &str, family: &str, size: f32, weight: u16) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        0xffu8.hash(&mut h);
+        family.hash(&mut h);
+        (size * 10.0).round().to_bits().hash(&mut h);
+        weight.hash(&mut h);
+        let cache_key = h.finish();
+        if let Some(&w) = self.width_cache.get(&cache_key) {
+            return w;
+        }
         let Some(fmt) = self.get_text_format(family, size, weight, TextAlign::Left, false) else {
             return text.len() as f32 * size * 0.55;
         };
-        with_utf16(text, |wide| unsafe {
+        let measured = with_utf16(text, |wide| unsafe {
             let Ok(layout): Result<IDWriteTextLayout, _> =
                 self.dwrite.CreateTextLayout(wide, &fmt, 2000.0, 100.0)
             else {
@@ -1522,7 +1653,12 @@ impl NativeRenderer {
                 return metrics.widthIncludingTrailingWhitespace;
             }
             text.len() as f32 * size * 0.55
-        })
+        });
+        if self.width_cache.len() >= 256 {
+            self.width_cache.clear();
+        }
+        self.width_cache.insert(cache_key, measured);
+        measured
     }
 
     /// Draws an authentic Apple Liquid Glass circular button using cached GPU gradient brushes (0 COM allocs/frame!).
@@ -1929,21 +2065,26 @@ impl NativeRenderer {
         let sy = y.round();
         with_utf16(text, |wide| unsafe {
             if crisp_shadow {
-                self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.54 * color.a));
-                let shadow_rect = D2D_RECT_F {
-                    left: sx,
-                    top: sy + 0.85,
-                    right: sx + w,
-                    bottom: sy + h + 0.85,
-                };
-                self.dc.DrawText(
-                    wide,
-                    &fmt,
-                    &shadow_rect,
-                    &self.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-                );
+                if let Ok(layout) = self.dwrite.CreateTextLayout(wide, &fmt, w, h) {
+                    self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.54 * color.a));
+                    self.dc.DrawTextLayout(
+                        D2D_POINT_2F {
+                            x: sx,
+                            y: sy + 0.85,
+                        },
+                        &layout,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    self.set_brush(color);
+                    self.dc.DrawTextLayout(
+                        D2D_POINT_2F { x: sx, y: sy },
+                        &layout,
+                        &self.brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    );
+                    return;
+                }
             }
             self.set_brush(color);
             let rect = D2D_RECT_F {
