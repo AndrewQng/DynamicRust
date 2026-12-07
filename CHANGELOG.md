@@ -2,6 +2,21 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.4.0] - 2026-12-07
+
+### Added
+- **100% Pure Rust Native macOS Port (Universal Apple Silicon + Intel `.dmg`)**:
+  - Added full native macOS backend (`src/macos/`) powered by `objc2` (`AppKit` floating borderless `NSPanel`, `CALayer` / `CoreGraphics` + `tiny-skia` / `cosmic-text` rendering, `NSStatusBar` menu bar tray), CoreAudio hardware volume & 1-click output device switching, Apple Events + browser tab Now Playing controls (Spotify, Apple Music, Safari, Chrome, Edge, Brave, Arc), `pmset` / `sysctl` system telemetry, Ghost Mode (`NSWindowSharingNone`), and `flock` single-instance enforcement.
+  - Added automated `macos-15` CI verification and ad-hoc signed Universal `.dmg` (`arm64` + `x86_64`) release packaging (`Rustamic-vX.Y.Z-macos-universal.dmg`).
+
+### Fixed
+- **YouTube MV Non-Music Intro Auto-Alignment & Zero-Lag Lyric Sync**:
+  - Added privacy-preserving SponsorBlock `music_offtopic` lookup using a zero-dependency pure-Rust SHA-256 `4`-hex k-anonymity prefix to automatically shift studio LRC timestamps past YouTube Official MV non-music intros and mid-song skits (with double-shift guards so already MV-timed LRC tracks remain untouched).
+  - Added `<1ms` active browser YouTube video ID extraction via Windows UI Automation address bar inspection (strictly skipping web DOM) plus a cross-platform YouTube Music search video-ID fallback for background tabs, Linux, and macOS.
+  - Removed the legacy `350ms` base lyric delay (`BASE_LYRIC_DELAY_SECS = 0.0`) for exact media-clock alignment, isolated MV vs. Studio Audio lyric cache keys (`DISK_CACHE_VERSION = 4`), and widened `Lyric Sync Offset` to `-5.0s..+5.0s` on the slider (`-60.0s..+60.0s` via direct input).
+
+---
+
 ## [v1.3.0] - 2026-12-07
 
 ### Added

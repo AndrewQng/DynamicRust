@@ -4,12 +4,12 @@
 
 # Rustamic (Dynamic Rust)
 
-**A ~1.2 MB, 100% Pure Native Rust Liquid Glass Dynamic Island for Windows 10/11 & Linux**  
-*Live Synced Lyrics · Real-time GPU Gaussian Blur · Direct2D · DirectWrite · Windows.UI.Composition · Wayland/X11 · Adaptive 60Hz–360Hz+ · EN / VI / 中文*
+**A ~1.2 MB, 100% Pure Native Rust Liquid Glass Dynamic Island for Windows 10/11, macOS & Linux**  
+*Live Synced Lyrics · Real-time GPU Gaussian Blur · Direct2D · DirectWrite · AppKit/CoreAudio · Wayland/X11 · Adaptive 60Hz–360Hz+ · EN / VI / 中文*
 
 <p>
   <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.3.0-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.3.0" />
+    <img src="https://img.shields.io/badge/Release-v1.4.0-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.4.0" />
   </a>
   <a href="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/AndrewQng/DynamicRust/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status" />
@@ -17,7 +17,7 @@
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-GPL--3.0-ef4444?style=for-the-badge&logo=gnu&logoColor=white" alt="License GPL-3.0" />
   </a>
-  <img src="https://img.shields.io/badge/Pure%20Rust-Win32%20%2F%20Direct2D-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Pure Rust" />
+  <img src="https://img.shields.io/badge/Pure%20Rust-Win%20%7C%20macOS%20%7C%20Linux-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Pure Rust Cross-Platform" />
   <img src="https://img.shields.io/badge/Binary-~1.2%20MB-34d399?style=for-the-badge" alt="1.2 MB Binary" />
   <img src="https://img.shields.io/badge/RAM-~11%20MB-a78bfa?style=for-the-badge" alt="11 MB RAM" />
   <img src="https://img.shields.io/badge/Idle%20CPU-0.0%25-22c55e?style=for-the-badge" alt="0% Idle CPU" />
@@ -54,7 +54,7 @@
 
 Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly burning **60–250 MB of RAM** and **10–25% CPU** in the background while stuttering on high-refresh-rate monitors.
 
-**Rustamic (Dynamic Rust) v1.3.0** is engineered in **100% native Rust** directly on top of **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, WinHTTP, and Win32/WinRT** on Windows — plus a **100% Pure Rust Wayland/X11 + MPRIS2 + tiny-skia backend** for Linux — shipping on Windows as a single **~1.2 MB portable `.exe`** (with native Live Synced Lyrics, subsetted embedded Inter & Plus Jakarta Sans fonts, and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
+**Rustamic (Dynamic Rust) v1.4.0** is engineered in **100% native Rust** across all three desktop operating systems — **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, WinHTTP, and Win32/WinRT** on **Windows**, a **100% Pure Rust `objc2` AppKit + CoreAudio + Apple Events backend** on **macOS (Universal Apple Silicon & Intel)**, and a **100% Pure Rust Wayland/X11 + MPRIS2 + PipeWire/PulseAudio backend** on **Linux** — shipping on Windows as a single **~1.2 MB portable `.exe`** (with native Live Synced Lyrics, subsetted embedded Inter & Plus Jakarta Sans fonts, and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
 
 ---
 
@@ -62,7 +62,7 @@ Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly bur
 
 Measured live on Windows 11 (x64, 240Hz display):
 
-| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.3.0` (Native GPU)** | Improvement |
+| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.4.0` (Native GPU)** | Improvement |
 | :--- | :---: | :---: | :---: |
 | **Standalone `.exe` Size** | `3.64 MB` *(+ Edge WebView2)* | **`~1.2 MB`** *(incl. 2 fonts + lyrics engine)* | **~3× smaller** |
 | **Total Real RAM (Working Set)** | `~58.3 MB` *(Host + WebView2)* | **`~11 – 14 MB`** *(1 process)* | **~76% less RAM** |
@@ -89,12 +89,13 @@ Measured live on Windows 11 (x64, 240Hz display):
 - **Full Font Customization**: Pick built-in subsetted variable fonts (`Inter`, `Plus Jakarta Sans`), `Segoe UI Variable Text`, or type **any installed Windows font**, plus adjustable **Font Scale (`85%–135%`)**, **Font Weight (`400–700`)**, and **Rendering Mode (`Crisp` / `Smooth` / `Native`)**.
 
 ### 🎶 Native Live Synced Lyrics (Zero Extra Crates)
-- **Tight Beat-Accurate Sync**: Smoothed monotonic lyric playback clock (`playback_rate`-aware with pause-safe SMTC anchoring) and kernel deadline scheduling wake right on each lyric line — eliminating lag and post-pause drift while keeping 0% CPU between lines.
-- **High-Precision Matching & Multi-Source Fallback**: Powered by a pooled Win32 **WinHTTP keep-alive** client (`429 Retry-After` & `502..=504` retries) querying **LRCLIB** + **NetEase Cloud Music** fallback (including bilingual CJK & YRC word-level timestamps):
+- **Exact `0ms` Beat-Accurate Sync**: Smoothed monotonic lyric playback clock (`playback_rate`-aware with pause-safe SMTC/MPRIS/macOS anchoring and zero artificial base lag) plus kernel deadline scheduling wake right on each lyric line — eliminating lag and post-pause drift while keeping 0% CPU between lines.
+- **Automatic YouTube MV Intro & Skit Alignment**: Uses a zero-dependency pure-Rust SHA-256 `4`-hex k-anonymity SponsorBlock (`music_offtopic`) lookup paired with `<1ms` active browser video-ID extraction (and cross-platform YouTube Music search fallback for background tabs, Linux, and macOS) to automatically shift studio LRC timestamps past non-music Official MV intros and mid-song skits — with double-shift guards and isolated MV vs. Studio cache keys.
+- **High-Precision Matching & Multi-Source Fallback**: Powered by a pooled native HTTP client (Win32 **WinHTTP keep-alive** on Windows, system `curl` on macOS/Linux, with `429 Retry-After` & `502..=504` retries) querying **LRCLIB** + **NetEase Cloud Music** fallback (including bilingual CJK & YRC word-level timestamps):
   - Smart YouTube MV & pipe-segment parsing (e.g. `Artist | Title | Official Performance`, leading `Artist - `, remaster/radio-edit cleanup) with strict title-only word overlap (`>= 60%`) and duration checks (`<= 25s`) plus instrumental filtering so unavailable tracks cleanly revert to the compact pill instead of showing wrong lyrics.
-  - Automatic speed-edit consensus retiming for `Slowed`, `Slowed + Reverb`, `Sped Up`, `Nightcore`, and `Daycore` tracks, enhanced LRC tag cleanup, and `> 5s` instrumental break clearing.
-  - Persistent atomic disk cache (`%APPDATA%\DynamicRust\lyrics_cache\`, 14-day found / 3-day negative TTL, 5 MB LRU cap, stale-while-outage fallback) for instant repeat-play lyrics.
-- **Flexible Lyric Pill & Expanded Stage**: Collapsed Lyric Pill supports **1 / 2 / 3 visible lines**, **Auto-Fit / Fixed** width, **Left / Center / Right** alignment, optional album-art **Icon**, **Fade / Slide / Wipe / Instant** transitions, **Transition Speed (`0.30x–2.50x`)**, and **Sync Offset (`-2.0s..+2.0s`)**, plus an expanded **3-line Liquid Glass Live Lyrics stage** inside Now Playing with DP balanced line wrapping and smooth ping-pong marquee.
+  - Automatic speed-edit consensus retiming for `Slowed`, `Slowed + Reverb`, `Sped Up`, `Nightcore`, and `Daycore` tracks, inline missing-newline LRC splitting, enhanced LRC tag cleanup, and `> 5s` instrumental break clearing.
+  - Persistent atomic disk cache (`%APPDATA%\DynamicRust\lyrics_cache\` on Windows, `~/.config/DynamicRust/lyrics_cache/` on Linux, `~/Library/Application Support/DynamicRust/lyrics_cache/` on macOS — 14-day found / 3-day negative TTL, 5 MB LRU cap, stale-while-outage fallback) for instant repeat-play lyrics.
+- **Flexible Lyric Pill & Expanded Stage**: Collapsed Lyric Pill supports **1 / 2 / 3 visible lines**, **Auto-Fit / Fixed** width, **Left / Center / Right** alignment, optional album-art **Icon**, **Fade / Slide / Wipe / Instant** transitions, **Transition Speed (`0.30x–2.50x`)**, and **Sync Offset (`-5.0s..+5.0s` slider, `-60.0s..+60.0s` direct input)**, plus an expanded **3-line Liquid Glass Live Lyrics stage** inside Now Playing with DP balanced line wrapping and smooth ping-pong marquee.
 
 ### 🎵 Liquid Glass Dynamic Island & Media Controls
 - **Album-Art Adaptive Liquid Glass & Race-Free Artwork Sync**: Extracts the vibrant dominant color tone from each track's artwork (12-hue saturation-weighted analysis) to dynamically tint the entire Liquid Glass capsule. A dedicated `ThumbnailTracker` eliminates Chromium's two-stage stale cover flashes and supports full-resolution `1280×720` YouTube PNG covers up to `8 MB`.
@@ -153,33 +154,37 @@ flowchart LR
 
 ## 📥 Download
 
-No installation, no Node.js, and no WebView2 runtime required:
+No Node.js, Electron, or WebView2 runtime required — grab the native build for your OS from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**:
 
-1. **Windows 10 / 11 (x64)**: Download **`DynamicRust-v1.3.0-windows-x64.exe`** (portable) or **`Rustamic-1.3.0.0-x64.msix`** (MSIX / Microsoft Store package) from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**.
-2. **Linux (x86_64 — Wayland & X11)**: Download **`Rustamic-v1.3.0-linux-x86_64.tar.gz`**, extract, and run `./rustamic`.
-3. Hover the pill to expand Media Controls, double-click to jump straight to the playing app/tab, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
+1. **Windows 10 / 11 (x64)**: Download **`DynamicRust-v1.4.0-windows-x64.exe`** (portable) or **`Rustamic-1.4.0.0-x64.msix`** (MSIX / Microsoft Store package).
+2. **macOS 13+ (Universal — Apple Silicon & Intel)**: Download **`Rustamic-v1.4.0-macos-universal.dmg`**, open it, and drag **Rustamic.app** into **Applications**.
+   - *Free ad-hoc signed build note*: On first launch, if macOS Gatekeeper warns about an unidentified developer, **Right-click → Open** (or run `xattr -dr com.apple.quarantine /Applications/Rustamic.app`).
+3. **Linux (x86_64 — Wayland & X11)**: Download **`Rustamic-v1.4.0-linux-x86_64.tar.gz`**, extract, and run `./rustamic`.
+4. Hover the pill to expand Media Controls, double-click to jump straight to the playing app/tab, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
 
-> **Tip:** Right-click the **Rustamic** icon in your Windows System Tray to quickly **Show/Hide Island**, open **Rustamic Studio**, or **Quit**.  
-> Settings are saved automatically at `%APPDATA%\DynamicRust\config.json` and cached lyrics at `%APPDATA%\DynamicRust\lyrics_cache\`.
+> **Tip:** Click/right-click the **Rustamic** tray / menu bar icon to quickly **Show/Hide Island**, open **Rustamic Studio**, or **Quit**.  
+> Settings & cached lyrics are stored locally in `%APPDATA%\DynamicRust\` (Windows), `~/Library/Application Support/DynamicRust/` (macOS), or `~/.config/DynamicRust/` (Linux).
 
 ---
 
 ## 🛠️ Build From Source
 
 ### Prerequisites
-- Windows 10 / 11 (x64)
-- [Rust toolchain](https://rustup.rs/) (stable MSVC)
+- **Windows 10 / 11 (x64)**, **macOS 13+ (Apple Silicon / Intel)**, or **Linux (x86_64 — Wayland / X11)**
+- [Rust toolchain](https://rustup.rs/) (stable)
 
-### Test, Lint & Compile Standalone Release `.exe`
+### Test, Lint & Compile Release Binary
 ```powershell
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 ```
 
-Output binary:
+Output binaries:
 ```text
-target/release/dynamic-rust.exe  (~1.2 MB, includes subsetted embedded Inter & Plus Jakarta Sans fonts)
+Windows: target/release/dynamic-rust.exe  (~1.2 MB portable executable)
+macOS:   ./packaging/build-macos-dmg.sh v1.4.0  (Universal arm64 + x86_64 .dmg)
+Linux:   target/release/dynamic-rust      (Native Wayland & X11 binary)
 ```
 
 ---
@@ -213,6 +218,6 @@ If you fork, clone, modify, extend, or redistribute this project (in source or b
 
 <div align="center">
 
-Made with **Rust** & native **Win32 / Direct2D** by **AndrewNg (AndrewQng)** — built for 240Hz+ speed and minimal RAM.
+Made with **Pure Rust** for **Windows**, **macOS**, and **Linux** by **AndrewNg (AndrewQng)** — built for 240Hz+ speed and minimal RAM.
 
 </div>
