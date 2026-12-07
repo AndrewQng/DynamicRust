@@ -1040,14 +1040,19 @@ fn sync_lyrics_request(ctx: &mut AppContext) {
         && ctx.ui.media.has_session
         && !ctx.ui.media.title.trim().is_empty()
     {
-        let source_hint = ctx
+        let tab_title = ctx
             .ui
             .media
             .browser_tab_hint
             .as_ref()
             .map(|h| h.tab_title.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&ctx.ui.media.app_name);
+            .filter(|s| !s.is_empty());
+        let source_hint_owned: std::borrow::Cow<'_, str> = match tab_title {
+            Some(t) if t.to_ascii_lowercase().contains("youtube") => std::borrow::Cow::Borrowed(t),
+            Some(t) => std::borrow::Cow::Owned(format!("{t} | {}", ctx.ui.media.app_name)),
+            None => std::borrow::Cow::Borrowed(&ctx.ui.media.app_name),
+        };
+        let source_hint = source_hint_owned.as_ref();
         let video_id = ctx
             .ui
             .media
@@ -1394,21 +1399,23 @@ unsafe extern "system" fn wnd_proc(
                                 ny = mon.top
                                     + (snap.top * m_scale - cap.y * scale).round() as i32;
                             }
-                            let _ = SetWindowPos(
-                                ctx.hwnd,
-                                HWND_TOPMOST,
-                                nx,
-                                ny,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE,
-                            );
-                            ctx.win_rect = RECT {
-                                left: nx,
-                                top: ny,
-                                right: nx + w,
-                                bottom: ny + h,
-                            };
+                            if nx != ctx.win_rect.left || ny != ctx.win_rect.top {
+                                let _ = SetWindowPos(
+                                    ctx.hwnd,
+                                    HWND_TOPMOST,
+                                    nx,
+                                    ny,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                                ctx.win_rect = RECT {
+                                    left: nx,
+                                    top: ny,
+                                    right: nx + w,
+                                    bottom: ny + h,
+                                };
+                            }
                             return;
                         }
                     }

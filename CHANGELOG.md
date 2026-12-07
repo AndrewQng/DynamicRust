@@ -2,6 +2,16 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Top-Edge Auto-Hide Hover Oscillation**: Extended `hover_hit_rect()` up to `y = 0` while revealed (bridging the top bezel gap) and smoothly faded compact pill text while tucking into the top-edge handle so holding the cursor at the top screen edge never oscillates open/closed.
+- **Sequential Multi-Line Karaoke Sweep**: Fixed 1-line compact Karaoke mode sweeping wrapped 2-line sentences simultaneously — now sweeps sub-line 1 left-to-right from 0%→100% first, then seamlessly sweeps sub-line 2 (and any subsequent sub-lines).
+- **SponsorBlock MV / Lyric Video Alignment & YouTube Web Lookup**: Fixed YouTube Music videos (including `[Official Lyric Video]` and long cinematic MV intros like 54s+ intros) staying unshifted when LRCLIB holds an unshifted record tagged with the MV's duration or when playing from a background browser tab — now queries `www.youtube.com/youtubei/v1/search` with clean `{title} {artist}` (penalizing unofficial karaoke/beat/cover uploads and falling back to YouTube Music search), preserves browser `source_hint`s for background tabs, removes the `<= 18s` intro cap on unshifted MV-duration records while keeping the double-shift guard (`last_ts + skip <= music_end - 4s`), and bumps `DISK_CACHE_VERSION` to `9` to auto-refresh stale cached tracks.
+- **Cleaner Studio Lyric Transition Row**: Trimmed the crowded 5-pill row down to 4 concise pills (`Fade · Slide · Karaoke · Off` / `Mờ dần · Trượt · Karaoke · Tắt`) so the label and subtitle never clip.
+
+---
+
 ## [v1.6.0] - 2026-12-08
 
 ### Added
