@@ -1,0 +1,62 @@
+name: Bug Report
+description: Report a crash, visual glitch, lyric sync issue, or unexpected behavior in Rustamic
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **Rustamic (DynamicRust)**! Please fill in the details below so we can reproduce and fix the issue quickly.
+
+  - type: input
+    id: version
+    attributes:
+      label: Rustamic Version
+      description: Which release version are you running? (See Settings Studio or GitHub Releases)
+      placeholder: "e.g., v1.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Windows Version
+      options:
+        - Windows 11 (24H2 / 25H2)
+        - Windows 11 (23H2 or earlier)
+        - Windows 10
+    validations:
+      required: true
+
+  - type: input
+    id: setup
+    attributes:
+      label: Display & Media Player Setup
+      description: Monitor count / DPI scaling / refresh rate, and music player (if media or lyrics related)
+      placeholder: "e.g., Dual monitor 144Hz + 60Hz (125% DPI), Spotify Desktop / YouTube Music in Chrome"
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to trigger the issue.
+      placeholder: |
+        1. Open ...
+        2. Click / play ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or Screen Recording (Optional)
+      description: Drag and drop screenshots or clips here if helpful.

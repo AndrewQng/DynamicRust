@@ -751,54 +751,185 @@ fn expected_browser_exes(raw_app_id: &str, app_name: &str) -> &'static [&'static
     }
 }
 
+/// Identifies the exact browser tab that owns a media track so clicking `CHROME` / album art /
+/// `1/4` reliably jumps back even after sites like Spotify Web rewrite their tab title on pause!
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserTabHint {
+    pub hwnd: isize,
+    pub tab_index: Option<usize>,
+    pub tab_title: String,
+}
+
+/// Lists all UIA `TabItem` elements for a browser window, handling BOTH classic horizontal tabs
+/// AND Chrome/Edge/Brave/Zen Vertical Tabs (where a collapsed top `Tab` strip may contain 0 items!).
+unsafe fn find_browser_tab_items(
+    scanner: &UiaTabScanner,
+    root_el: &IUIAutomationElement,
+) -> Option<(windows::Win32::UI::Accessibility::IUIAutomationElementArray, bool)> {
+    let query = |container: &IUIAutomationElement| {
+        if let Some(ref req) = scanner.name_cache_req {
+            container
+                .FindAllBuildCache(TreeScope_Descendants, &scanner.tab_item_cond, req)
+                .ok()
+                .map(|arr| (arr, true))
+        } else {
+            container
+                .FindAll(TreeScope_Descendants, &scanner.tab_item_cond)
+                .ok()
+                .map(|arr| (arr, false))
+        }
+    };
+
+    if let Some(tab_strip) = scanner.find_tab_strip_element(root_el) {
+        if let Some((arr, cached)) = query(&tab_strip) {
+            if arr.Length().unwrap_or(0) > 0 {
+                return Some((arr, cached));
+            }
+        }
+    }
+    // Fallback for Vertical Tabs (collapsed top TabControl has 0 items, real TabItems live in sidebar!)
+    if let Some((arr, cached)) = query(root_el) {
+        if arr.Length().unwrap_or(0) > 0 {
+            return Some((arr, cached));
+        }
+    }
+    None
+}
+
+fn tab_item_name(tab_el: &IUIAutomationElement, use_cached: bool) -> Option<String> {
+    unsafe {
+        let res = if use_cached {
+            tab_el.CachedName()
+        } else {
+            tab_el.CurrentName()
+        };
+        res.ok().map(|b| b.to_string())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn score_media_tab_name(
     tab_lower: &str,
     title_lower: &str,
     clean_title_lower: &str,
     artist_lower: &str,
+    full_artist_lower: &str,
+    album_lower: &str,
+    target_is_playing: bool,
+    hint_title_lower: &str,
+    same_window_and_index: bool,
 ) -> i32 {
     let mut score = 0i32;
+    let mut matched_identity = false;
+    let tab_stripped = strip_browser_suffix(tab_lower);
+    let tab_clean = tab_stripped.as_str();
+
     if title_lower.chars().count() >= 2 && tab_lower.contains(title_lower) {
-        score += 120;
+        score += 140;
+        matched_identity = true;
+        if tab_clean.starts_with(title_lower) {
+            score += 50;
+        }
+        // Spotify Web & Apple Music Web format playing tab titles as "<Title> • <Artist>" / "<Title> · <Artist>"
+        if tab_clean.starts_with(&format!("{title_lower} \u{2022}"))
+            || tab_clean.starts_with(&format!("{title_lower} \u{00b7}"))
+        {
+            score += 70;
+        }
     } else if clean_title_lower.chars().count() >= 2 && tab_lower.contains(clean_title_lower) {
-        score += 95;
+        score += 110;
+        matched_identity = true;
+        if tab_clean.starts_with(clean_title_lower) {
+            score += 35;
+        }
     }
-    if artist_lower.chars().count() >= 2 && tab_lower.contains(artist_lower) {
-        score += 40;
-    }
-    if tab_lower.contains("audio playing")
-        || tab_lower.contains("đang phát âm thanh")
-        || tab_lower.contains("playing audio")
-        || tab_lower.contains("正在播放")
+    if full_artist_lower.chars().count() >= 2
+        && full_artist_lower != artist_lower
+        && tab_lower.contains(full_artist_lower)
     {
         score += 60;
+        matched_identity = true;
     }
-    if tab_lower.contains("spotify")
-        || tab_lower.contains("youtube")
-        || tab_lower.contains("apple music")
-        || tab_lower.contains("soundcloud")
-        || tab_lower.contains("zing mp3")
-        || tab_lower.contains("nhaccuatui")
-        || tab_lower.contains("tidal")
-        || tab_lower.contains("deezer")
+    if artist_lower.chars().count() >= 2 && tab_lower.contains(artist_lower) {
+        score += 55;
+        matched_identity = true;
+    }
+    if album_lower.chars().count() >= 2
+        && album_lower != title_lower
+        && tab_lower.contains(album_lower)
+    {
+        score += 65;
+        matched_identity = true;
+    }
+    if hint_title_lower.chars().count() >= 3
+        && (tab_clean == hint_title_lower
+            || tab_lower.contains(hint_title_lower)
+            || hint_title_lower.contains(tab_clean))
+    {
+        score += 130;
+        matched_identity = true;
+    }
+    if same_window_and_index {
+        score += 105;
+        matched_identity = true;
+    }
+
+    // Tightness preference: if two tabs both contain the song name (e.g. Spotify Web
+    // "Về Đi Em • Trúc Nhân, Rhymastic" vs YouTube "TRÚC NHÂN ft. RHYMASTIC | VỀ ĐI EM | OFFICIAL PERFORMANCE - YouTube"),
+    // slightly penalize tabs carrying lots of extra unmatched text/suffixes!
+    if matched_identity
+        && !title_lower.is_empty()
+        && tab_clean.chars().count() > title_lower.chars().count() + full_artist_lower.chars().count() + 18
+    {
+        score -= 20;
+    }
+
+    let tab_is_audio_playing = tab_lower.contains("audio playing")
+        || tab_lower.contains("đang phát âm thanh")
+        || tab_lower.contains("playing audio")
+        || tab_lower.contains("正在播放");
+    if tab_is_audio_playing {
+        if target_is_playing {
+            score += 60;
+        } else if !matched_identity {
+            // Target track is PAUSED: strongly penalize an unrelated tab that is currently playing
+            // (prevents clicking a paused Spotify Web tab from jumping to a playing YouTube Music tab!)
+            score -= 65;
+        }
+    }
+
+    // Brand fallback bonus ONLY when title/artist didn't match (e.g. Spotify Web paused tab title
+    // reverted to "Spotify – Web Player"), so "- YouTube" never steals a match from Spotify Web!
+    if !matched_identity
+        && (tab_lower.contains("spotify")
+            || tab_lower.contains("youtube")
+            || tab_lower.contains("apple music")
+            || tab_lower.contains("soundcloud")
+            || tab_lower.contains("zing mp3")
+            || tab_lower.contains("nhaccuatui")
+            || tab_lower.contains("tidal")
+            || tab_lower.contains("deezer"))
     {
         score += 20;
     }
     score
 }
 
-/// Detects whether the active browser SMTC session is playing from Apple Music Web
-/// (`music.apple.com` in active tab, background tab, or browser PWA window) while avoiding false
-/// positives when an idle Apple Music tab is open alongside Spotify Web or YouTube.
-pub fn is_browser_playing_apple_music(
+/// Inspects open browser tabs in a single UIA pass to detect BOTH:
+/// 1. Whether the active track is playing from Apple Music Web (`music.apple.com`), AND
+/// 2. The exact `(hwnd, tab_index, tab_title)` owning this track so later tab switches work
+///    even when sites like Spotify Web rewrite their tab title to `"Spotify – Web Player"` on pause!
+pub fn inspect_browser_media_tab(
     raw_app_id: &str,
     app_name: &str,
     title: &str,
     artist: &str,
-) -> bool {
+    album: &str,
+    is_playing: bool,
+) -> (bool, Option<BrowserTabHint>) {
     let browser_exes = expected_browser_exes(raw_app_id, app_name);
     if browser_exes.is_empty() {
-        return false;
+        return (false, None);
     }
 
     let full_title = title.trim();
@@ -815,6 +946,7 @@ pub fn is_browser_playing_apple_music(
         .unwrap_or(full_title)
         .trim()
         .to_lowercase();
+    let full_artist_lower = artist.trim().to_lowercase();
     let artist_lower = artist
         .trim()
         .split(',')
@@ -822,12 +954,13 @@ pub fn is_browser_playing_apple_music(
         .unwrap_or(artist)
         .trim()
         .to_lowercase();
+    let album_lower = album.trim().to_lowercase();
 
     let mut wins = Vec::with_capacity(6);
     let mut tmp_cache = HashMap::new();
     collect_browser_windows(&mut wins, &mut tmp_cache);
     if wins.is_empty() {
-        return false;
+        return (false, None);
     }
 
     let matching_wins: Vec<HWND> = wins
@@ -845,69 +978,70 @@ pub fn is_browser_playing_apple_music(
         &matching_wins
     };
 
-    let mut best_tab: Option<(bool, i32)> = None;
+    let mut best_tab: Option<(bool, i32, BrowserTabHint)> = None;
+    let mut active_am_hint: Option<BrowserTabHint> = None;
     if let Some(scanner) = UiaTabScanner::new() {
         unsafe {
             for &hwnd in target_wins {
                 let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) else {
                     continue;
                 };
-                // Strictly scan TabStrip container only (never walk web page DOM!)
-                let Some(tab_strip) = scanner.find_tab_strip_element(&root_el) else {
+                let Some((tabs, use_cached)) = find_browser_tab_items(&scanner, &root_el) else {
                     continue;
                 };
-                let tabs_res = if let Some(ref req) = scanner.name_cache_req {
-                    tab_strip.FindAllBuildCache(TreeScope_Descendants, &scanner.tab_item_cond, req)
-                } else {
-                    tab_strip.FindAll(TreeScope_Descendants, &scanner.tab_item_cond)
-                };
-                let Ok(tabs) = tabs_res else {
-                    continue;
-                };
-                let use_cached = scanner.name_cache_req.is_some();
                 let len = tabs.Length().unwrap_or(0);
                 for i in 0..len {
                     let Ok(tab_el) = tabs.GetElement(i) else {
                         continue;
                     };
-                    let name_res = if use_cached {
-                        tab_el.CachedName()
-                    } else {
-                        tab_el.CurrentName()
-                    };
-                    let Ok(name) = name_res else {
+                    let Some(name_str) = tab_item_name(&tab_el, use_cached) else {
                         continue;
                     };
-                    let tab_lower = name.to_string().to_lowercase();
+                    let tab_lower = name_str.to_lowercase();
                     let is_am = tab_lower.contains("apple music")
                         || tab_lower.contains("music.apple.com");
                     let is_audio_playing = tab_lower.contains("audio playing")
                         || tab_lower.contains("đang phát âm thanh")
                         || tab_lower.contains("playing audio")
                         || tab_lower.contains("正在播放");
-                    if is_am && is_audio_playing {
-                        return true;
-                    }
                     let sc = score_media_tab_name(
                         &tab_lower,
                         &title_lower,
                         &clean_title_lower,
                         &artist_lower,
+                        &full_artist_lower,
+                        &album_lower,
+                        is_playing,
+                        "",
+                        false,
                     );
-                    if sc >= 20 && best_tab.map(|b| sc > b.1).unwrap_or(true) {
-                        best_tab = Some((is_am, sc));
+                    let hint = BrowserTabHint {
+                        hwnd: hwnd.0 as isize,
+                        tab_index: Some(i as usize),
+                        tab_title: strip_browser_suffix(&name_str),
+                    };
+                    if is_am && is_audio_playing && is_playing {
+                        active_am_hint = Some(hint.clone());
+                    }
+                    if sc >= 20 && best_tab.as_ref().map(|b| sc > b.1).unwrap_or(true) {
+                        best_tab = Some((is_am, sc, hint));
                     }
                 }
             }
         }
     }
 
-    if let Some((tab_is_am, tab_sc)) = best_tab {
+    if let Some(am_hint) = active_am_hint {
+        return (true, Some(am_hint));
+    }
+
+    if let Some((tab_is_am, tab_sc, hint)) = best_tab {
+        let matched_hint = if tab_sc >= 45 { Some(hint) } else { None };
         if tab_sc >= 45 {
-            return tab_is_am;
+            return (tab_is_am, matched_hint);
         }
         if tab_is_am {
-            return true;
+            return (true, matched_hint);
         }
     }
 
@@ -926,21 +1060,36 @@ pub fn is_browser_playing_apple_music(
             &title_lower,
             &clean_title_lower,
             &artist_lower,
+            &full_artist_lower,
+            &album_lower,
+            is_playing,
+            "",
+            false,
         );
         if sc >= 20 && best_win.map(|b| sc > b.1).unwrap_or(true) {
             best_win = Some((is_am, sc));
         }
     }
-    best_win.map(|(is_am, _)| is_am).unwrap_or(false)
+    (best_win.map(|(is_am, _)| is_am).unwrap_or(false), None)
 }
 
-/// Double-click helper: focuses the currently playing desktop/UWP music app OR switches
-/// directly to the exact browser tab playing the active track (non-blocking worker thread).
-pub fn activate_media_target(raw_app_id: &str, app_name: &str, title: &str, artist: &str) {
+/// Double-click / tab-switch helper: focuses the desktop/UWP music app OR switches a browser
+/// directly to the exact tab owning the target track (supports both horizontal & vertical tabs!).
+#[allow(clippy::too_many_arguments)]
+pub fn activate_media_target(
+    raw_app_id: &str,
+    app_name: &str,
+    title: &str,
+    artist: &str,
+    album: &str,
+    is_playing: bool,
+    tab_hint: Option<BrowserTabHint>,
+) {
     let raw_id = raw_app_id.to_string();
     let app = app_name.to_string();
     let full_title = title.trim().to_string();
     let raw_artist = artist.trim().to_string();
+    let raw_album = album.trim().to_string();
 
     let _ = std::thread::Builder::new()
         .name("media-activate".to_string())
@@ -960,28 +1109,42 @@ pub fn activate_media_target(raw_app_id: &str, app_name: &str, title: &str, arti
                 .unwrap_or(&full_title)
                 .trim()
                 .to_lowercase();
+            let full_artist_lower = raw_artist.to_lowercase();
             let artist_lower = raw_artist
                 .split(',')
                 .next()
                 .unwrap_or(&raw_artist)
                 .trim()
                 .to_lowercase();
+            let album_lower = raw_album.to_lowercase();
+            let hint_title_lower = tab_hint
+                .as_ref()
+                .map(|h| h.tab_title.trim().to_lowercase())
+                .unwrap_or_default();
+            let hint_hwnd = tab_hint.as_ref().map(|h| h.hwnd).unwrap_or(0);
+            let hint_index = tab_hint.as_ref().and_then(|h| h.tab_index);
             let app_lower = app.to_lowercase();
             let raw_id_lower = raw_id.to_ascii_lowercase();
             let browser_exes = expected_browser_exes(&raw_id, &app);
 
-            // 1. Browser source: switch straight to the exact playing tab via cached UIA TabStrip!
+            // 1. Browser source: switch straight to the exact tab via UIA (horizontal OR vertical tabs!)
             if !browser_exes.is_empty() {
                 let mut wins = Vec::with_capacity(6);
                 let mut tmp_cache = HashMap::new();
                 collect_browser_windows(&mut wins, &mut tmp_cache);
 
-                // Prioritize browser windows belonging to the exact SMTC browser process first
+                // Prioritize exact hinted window first, then matching browser exe
                 wins.sort_by_key(|&h| {
-                    let matches_exe = window_exe_name(h)
+                    if hint_hwnd != 0 && h.0 as isize == hint_hwnd {
+                        0u8
+                    } else if window_exe_name(h)
                         .map(|e| browser_exes.contains(&e.as_str()))
-                        .unwrap_or(false);
-                    if matches_exe { 0u8 } else { 1u8 }
+                        .unwrap_or(false)
+                    {
+                        1u8
+                    } else {
+                        2u8
+                    }
                 });
 
                 if let Some(scanner) = UiaTabScanner::new() {
@@ -998,36 +1161,32 @@ pub fn activate_media_target(raw_app_id: &str, app_name: &str, title: &str, arti
                         let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) else {
                             continue;
                         };
-                        let search_root =
-                            scanner.find_tab_strip_element(&root_el).unwrap_or(root_el);
-                        let tabs_res = if let Some(ref req) = scanner.name_cache_req {
-                            search_root.FindAllBuildCache(
-                                TreeScope_Descendants,
-                                &scanner.tab_item_cond,
-                                req,
-                            )
-                        } else {
-                            search_root.FindAll(TreeScope_Descendants, &scanner.tab_item_cond)
+                        let Some((tabs, use_cached)) = find_browser_tab_items(&scanner, &root_el)
+                        else {
+                            continue;
                         };
-                        let Ok(tabs) = tabs_res else { continue };
-                        let use_cached = scanner.name_cache_req.is_some();
                         let len = tabs.Length().unwrap_or(0);
                         for i in 0..len {
                             let Ok(tab_el) = tabs.GetElement(i) else {
                                 continue;
                             };
-                            let name_res = if use_cached {
-                                tab_el.CachedName()
-                            } else {
-                                tab_el.CurrentName()
+                            let Some(name_str) = tab_item_name(&tab_el, use_cached) else {
+                                continue;
                             };
-                            let Ok(name) = name_res else { continue };
-                            let tab_lower = name.to_string().to_lowercase();
+                            let tab_lower = name_str.to_lowercase();
+                            let same_win_idx = hint_hwnd != 0
+                                && hwnd.0 as isize == hint_hwnd
+                                && hint_index == Some(i as usize);
                             let score = score_media_tab_name(
                                 &tab_lower,
                                 &title_lower,
                                 &clean_title_lower,
                                 &artist_lower,
+                                &full_artist_lower,
+                                &album_lower,
+                                is_playing,
+                                &hint_title_lower,
+                                same_win_idx,
                             ) + exe_bonus;
                             if score >= 45
                                 && best.as_ref().map(|b| score > b.2).unwrap_or(true)
@@ -1052,7 +1211,7 @@ pub fn activate_media_target(raw_app_id: &str, app_name: &str, title: &str, arti
                 }
 
                 // Fallback for browser PWA windows (e.g. Spotify/YouTube Music installed as Chrome App)
-                // or browser without accessible tab strip
+                // or minimized browser whose tab strip populates after restore
                 let mut best_win: Option<(HWND, i32)> = None;
                 for &hwnd in &wins {
                     let mut buf = [0u16; 256];
@@ -1062,7 +1221,9 @@ pub fn activate_media_target(raw_app_id: &str, app_name: &str, title: &str, arti
                     } else {
                         String::new()
                     };
-                    let mut sc = if window_exe_name(hwnd)
+                    let mut sc = if hint_hwnd != 0 && hwnd.0 as isize == hint_hwnd {
+                        80
+                    } else if window_exe_name(hwnd)
                         .map(|e| browser_exes.contains(&e.as_str()))
                         .unwrap_or(false)
                     {
@@ -1075,6 +1236,11 @@ pub fn activate_media_target(raw_app_id: &str, app_name: &str, title: &str, arti
                         &title_lower,
                         &clean_title_lower,
                         &artist_lower,
+                        &full_artist_lower,
+                        &album_lower,
+                        is_playing,
+                        &hint_title_lower,
+                        false,
                     );
                     if sc > 0 && best_win.as_ref().map(|b| sc > b.1).unwrap_or(true) {
                         best_win = Some((hwnd, sc));
@@ -1087,36 +1253,32 @@ pub fn activate_media_target(raw_app_id: &str, app_name: &str, title: &str, arti
                         std::thread::sleep(Duration::from_millis(90));
                         if let Some(scanner) = UiaTabScanner::new() {
                             if let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) {
-                                let search_root = scanner
-                                    .find_tab_strip_element(&root_el)
-                                    .unwrap_or(root_el);
-                                let tabs_res = if let Some(ref req) = scanner.name_cache_req {
-                                    search_root.FindAllBuildCache(
-                                        TreeScope_Descendants,
-                                        &scanner.tab_item_cond,
-                                        req,
-                                    )
-                                } else {
-                                    search_root
-                                        .FindAll(TreeScope_Descendants, &scanner.tab_item_cond)
-                                };
-                                if let Ok(tabs) = tabs_res {
-                                    let use_cached = scanner.name_cache_req.is_some();
+                                if let Some((tabs, use_cached)) =
+                                    find_browser_tab_items(&scanner, &root_el)
+                                {
                                     let len = tabs.Length().unwrap_or(0);
                                     let mut best_tab: Option<(IUIAutomationElement, i32)> = None;
                                     for i in 0..len {
-                                        let Ok(tab_el) = tabs.GetElement(i) else { continue };
-                                        let name_res = if use_cached {
-                                            tab_el.CachedName()
-                                        } else {
-                                            tab_el.CurrentName()
+                                        let Ok(tab_el) = tabs.GetElement(i) else {
+                                            continue;
                                         };
-                                        let Ok(name) = name_res else { continue };
+                                        let Some(name_str) = tab_item_name(&tab_el, use_cached)
+                                        else {
+                                            continue;
+                                        };
+                                        let same_win_idx = hint_hwnd != 0
+                                            && hwnd.0 as isize == hint_hwnd
+                                            && hint_index == Some(i as usize);
                                         let sc = score_media_tab_name(
-                                            &name.to_string().to_lowercase(),
+                                            &name_str.to_lowercase(),
                                             &title_lower,
                                             &clean_title_lower,
                                             &artist_lower,
+                                            &full_artist_lower,
+                                            &album_lower,
+                                            is_playing,
+                                            &hint_title_lower,
+                                            same_win_idx,
                                         );
                                         if sc >= 20
                                             && best_tab.as_ref().map(|b| sc > b.1).unwrap_or(true)
@@ -1547,5 +1709,85 @@ pub fn start_notification_service(
         latest,
         enabled_flag,
         wake_tx,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_spotify_web_tab_beats_playing_youtube_music_tab() {
+        // Exact screenshot scenario 1: Suit & Tie is paused on Spotify Web (tab title reset to
+        // "Spotify – Web Player"), while YouTube Music is actively playing another song.
+        let spotify_score = score_media_tab_name(
+            "spotify – web player: music for everyone",
+            "suit & tie",
+            "suit & tie",
+            "rpt mck",
+            "rpt mck, hoàng tôn",
+            "99%",
+            false,
+            "suit & tie • rpt mck",
+            true,
+        );
+        let yt_playing_score = score_media_tab_name(
+            "tệ thật, anh nhớ em - youtube music - audio playing",
+            "suit & tie",
+            "suit & tie",
+            "rpt mck",
+            "rpt mck, hoàng tôn",
+            "99%",
+            false,
+            "suit & tie • rpt mck",
+            false,
+        );
+        assert!(
+            spotify_score > yt_playing_score,
+            "expected spotify ({spotify_score}) > yt playing ({yt_playing_score})"
+        );
+        let spotify_no_hint = score_media_tab_name(
+            "spotify – web player: music for everyone",
+            "suit & tie",
+            "suit & tie",
+            "rpt mck",
+            "rpt mck, hoàng tôn",
+            "",
+            false,
+            "",
+            false,
+        );
+        assert!(spotify_no_hint > yt_playing_score);
+    }
+
+    #[test]
+    fn spotify_web_same_song_beats_youtube_tab() {
+        // Exact screenshot scenario 2: BOTH Spotify Web and YouTube have "Về Đi Em" open in Chrome!
+        let spotify_sc = score_media_tab_name(
+            "về đi em • trúc nhân, rhymastic",
+            "về đi em",
+            "về đi em",
+            "trúc nhân",
+            "trúc nhân, rhymastic",
+            "về đi em",
+            true,
+            "",
+            false,
+        );
+        let yt_sc = score_media_tab_name(
+            "trúc nhân ft. rhymastic | về đi em | official performance - youtube",
+            "về đi em",
+            "về đi em",
+            "trúc nhân",
+            "trúc nhân, rhymastic",
+            "về đi em",
+            true,
+            "",
+            false,
+        );
+        assert!(
+            spotify_sc > yt_sc,
+            "expected spotify ({spotify_sc}) > youtube ({yt_sc})"
+        );
     }
 }

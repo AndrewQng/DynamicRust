@@ -9,6 +9,9 @@ dist/
 *.pfx
 *.cer
 
+# Local AI agent rules (internal use only)
+AGENTS.md
+
 # OS & editor files
 .DS_Store
 Thumbs.db

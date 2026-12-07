@@ -99,6 +99,7 @@ pub enum WidgetAction {
     ToggleInstantCollapse,
     ToggleLyrics,
     ToggleLyricsIcon,
+    ToggleWebBrowsingMode,
     SetLyricsIdleLines(u8),
     ToggleLyricsDynamicWidth,
     SetLyricsAlign(&'static str),
@@ -206,9 +207,10 @@ pub struct UiState {
     idle_width_sig: u64,
     idle_metrics: IdleTextMetrics,
 
-    // Playback position smooth ticker
+    // Playback position smooth monotonic clock
     pub display_pos_secs: f64,
     pub last_pos_tick: Instant,
+    smtc_anchor: Option<(f64, Instant)>,
     pub seek_hold_until: Option<Instant>,
 
     // Live synced lyric pill animation & marquee state
@@ -302,6 +304,7 @@ impl UiState {
             idle_metrics: IdleTextMetrics::default(),
             display_pos_secs: 0.0,
             last_pos_tick: Instant::now(),
+            smtc_anchor: None,
             seek_hold_until: None,
             lyric_line_idx: None,
             lyric_cur_text: String::new(),
@@ -712,15 +715,16 @@ impl UiState {
             let expected_key = format!("{}|{}", self.media.title.trim(), self.media.artist.trim());
             if self.lyrics.status == LyricStatus::Ready && self.lyrics.track_key == expected_key {
                 let offset = self.config.lyrics_offset_secs as f64;
+                let rate = self.media.effective_rate();
                 let elapsed = now.duration_since(self.last_pos_tick).as_secs_f64();
-                let est_pos = self.display_pos_secs + elapsed;
+                let est_pos = self.estimate_pos_at(now, elapsed, rate);
                 let (cur_at_est, next_t) = self.lyrics.line_at(est_pos, offset);
                 let est_idx = cur_at_est.map(|(i, _)| i);
                 if est_idx != self.lyric_line_idx {
                     // Line boundary already crossed -> trigger immediate deadline_due wakeup!
                     consider(Some(now));
                 } else if let Some(nt) = next_t {
-                    let delta = nt - est_pos;
+                    let delta = (nt - est_pos) / rate;
                     if delta <= 0.002 {
                         consider(Some(now));
                     } else {
@@ -796,6 +800,34 @@ impl UiState {
     }
 
     /// Advances frame-rate-independent damped springs & timers. Returns any side effects.
+    /// Predicts the monotonic smoothed lyric playback position at `now`: advances at
+    /// `playback_rate`, smoothly eases toward the SMTC anchor without ever stepping backwards
+    /// across a lyric boundary, and snaps cleanly on large seeks (>350ms).
+    fn estimate_pos_at(&self, now: Instant, elapsed: f64, rate: f64) -> f64 {
+        if !self.media.is_playing {
+            return self.display_pos_secs;
+        }
+        let predicted = self.display_pos_secs + elapsed.max(0.0) * rate;
+        let next = if let Some((anchor_pos, anchor_at)) = self.smtc_anchor {
+            let target = anchor_pos + now.saturating_duration_since(anchor_at).as_secs_f64() * rate;
+            let err = target - predicted;
+            if err.abs() > 0.35 {
+                target
+            } else {
+                // Frame-rate-independent exponential convergence toward audio anchor, never backwards!
+                let gain = (1.0 - (-6.0 * elapsed.max(0.0)).exp()).clamp(0.0, 1.0);
+                (predicted + err * gain).max(self.display_pos_secs)
+            }
+        } else {
+            predicted
+        };
+        if self.media.duration_secs > 0.0 {
+            next.min(self.media.duration_secs).max(0.0)
+        } else {
+            next.max(0.0)
+        }
+    }
+
     pub fn tick(&mut self, dt: f32) -> Vec<UiEffect> {
         let mut effects = Vec::new();
         let now = Instant::now();
@@ -871,23 +903,21 @@ impl UiState {
             }
         }
 
-        // Smooth sub-10ms playback timeline ticker (drives exact Spotify/YouTube lyric sync!)
+        // Smooth sub-10ms monotonic playback clock (rate-aware + anchor-convergent, zero backward snap!)
         if self.media.is_playing
             && self.active_slider.map(|s| s.0) != Some(SliderId::Seek)
             && self.seek_hold_until.map(|t| now > t).unwrap_or(true)
         {
             let elapsed = now.duration_since(self.last_pos_tick).as_secs_f64();
             if elapsed > 0.0 {
+                let rate = self.media.effective_rate();
+                self.display_pos_secs = self.estimate_pos_at(now, elapsed, rate);
                 self.last_pos_tick = now;
-                if self.media.duration_secs > 0.0 {
-                    self.display_pos_secs =
-                        (self.display_pos_secs + elapsed).min(self.media.duration_secs);
-                } else {
-                    self.display_pos_secs += elapsed;
-                }
             }
         } else {
             self.last_pos_tick = now;
+            // Clear stale anchor while paused or seeking so resuming NEVER adds paused wall time!
+            self.smtc_anchor = None;
         }
 
         self.sync_active_lyric(now, dt);
@@ -1019,14 +1049,17 @@ impl UiState {
         {
             if track_changed && !media.has_valid_position {
                 self.display_pos_secs = 0.0;
+                self.smtc_anchor = None;
                 self.last_pos_tick = now;
             } else {
+                let rate = media.effective_rate();
                 let hop = if media.is_playing {
                     media
                         .position_updated_at
                         .map(|t| now.saturating_duration_since(t).as_secs_f64())
                         .unwrap_or(0.0)
                         .min(1.0)
+                        * rate
                 } else {
                     0.0
                 };
@@ -1035,20 +1068,30 @@ impl UiState {
                 } else {
                     media.position_secs + hop
                 };
-                // Keep timeline strictly monotonic during normal playback so minor SMTC timestamp jitter
-                // (-0.85s..0.0s) NEVER snaps backwards across a lyric boundary and double-triggers a line!
+                // Only keep a live convergence anchor when actively playing with a valid SMTC timeline!
+                self.smtc_anchor = if media.is_playing && media.has_valid_position {
+                    Some((pos, now))
+                } else {
+                    None
+                };
+                // Snap immediately on track change, pause/resume, or real seek (>350ms drift).
+                // Smaller SMTC jitter converges smoothly via `estimate_pos_at` without ever stepping backwards!
                 let diff = pos - self.display_pos_secs;
-                let accept_pos = track_changed
+                let snap = track_changed
                     || !media.is_playing
                     || !self.media.is_playing
-                    || !(-0.85..0.0).contains(&diff);
-                if accept_pos {
+                    || diff.abs() > 0.35;
+                if snap {
                     self.display_pos_secs = pos;
                     self.last_pos_tick = now;
                 }
             }
+        } else if !media.is_playing {
+            self.smtc_anchor = None;
         }
         if track_changed {
+            self.art = None;
+            self.art_id = 0;
             self.lyric_line_idx = None;
             self.lyric_cur_text.clear();
             self.lyric_prev_text.clear();
@@ -1234,6 +1277,10 @@ impl UiState {
                     self.config.lyrics_show_icon = !self.config.lyrics_show_icon;
                     self.lyric_cur_w = 0.0;
                     self.lyric_scroll_px = 0.0;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleWebBrowsingMode => {
+                    self.config.web_browsing_mode = !self.config.web_browsing_mode;
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SetLyricsIdleLines(n) => {
@@ -1448,6 +1495,8 @@ impl UiState {
                 if eff_dur > 0.0 {
                     let target = (ratio as f64 * eff_dur).round();
                     self.display_pos_secs = target;
+                    self.smtc_anchor = None;
+                    self.last_pos_tick = Instant::now();
                     if is_release {
                         self.seek_hold_until =
                             Some(Instant::now() + std::time::Duration::from_millis(1200));
@@ -4788,6 +4837,33 @@ impl UiState {
                             WidgetAction::ToggleLyrics,
                         ),
                     ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // Web Browsing Mode: auto-ignore short social/feed videos (TikTok, Facebook, Threads, Shorts)
+                let web_browse = self.config.web_browsing_mode;
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.web_browse_title,
+                    tr.web_browse_sub,
+                    &[(
+                        if web_browse {
+                            tr.web_browse_on
+                        } else {
+                            tr.web_browse_off
+                        },
+                        web_browse,
+                        WidgetAction::ToggleWebBrowsingMode,
+                    )],
                     accent,
                     family,
                     fscale,
