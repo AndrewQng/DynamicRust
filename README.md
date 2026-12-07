@@ -12,7 +12,7 @@
     <img src="https://img.shields.io/badge/Release-v1.6.1-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.6.1" />
   </a>
   <a href="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/AndrewQng/DynamicRust/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status" />
+    <img src="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI Status" height="28" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-GPL--3.0-ef4444?style=for-the-badge&logo=gnu&logoColor=white" alt="License GPL-3.0" />
