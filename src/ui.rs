@@ -248,6 +248,8 @@ pub struct UiState {
     pub wavy_phase: f32,
     pub spectrum_bands: [f32; 5],
     pub spectrum_beat: f32,
+    viz_smooth: [f32; 4],
+    viz_live_seen: f32,
     pub ctrl_passthrough: bool,
     pub system_hud: Option<(SystemHudKind, Instant)>,
     pub expanded_panel: ExpandedPanel,
@@ -354,6 +356,8 @@ impl UiState {
             wavy_phase: 0.0,
             spectrum_bands: [0.0; 5],
             spectrum_beat: 0.0,
+            viz_smooth: [0.28; 4],
+            viz_live_seen: 0.0,
             ctrl_passthrough: false,
             system_hud: None,
             expanded_panel: ExpandedPanel::Media,
@@ -1226,10 +1230,40 @@ impl UiState {
             self.title_marquee_secs = 0.0;
         }
 
-        // Equalizer & wavy progress bar phases
+        // Equalizer, smoothed visualizer & wavy progress bar phases
         if self.media.has_session && self.media.is_playing {
             self.eq_phase = (self.eq_phase + dt * 6.5) % (std::f32::consts::TAU * 100.0);
             self.wavy_phase = (self.wavy_phase + dt * 5.2) % (std::f32::consts::TAU * 100.0);
+        }
+        // Frame-rate-independent 4-bar visualizer smoothing (zero 4<->5 bar geometry flicker!)
+        let has_signal = self.spectrum_bands.iter().any(|&v| v > 0.01);
+        if has_signal && self.media.is_playing && self.config.visualizer_style != "classic" {
+            self.viz_live_seen = (self.viz_live_seen + dt * 4.0).min(1.0);
+        } else {
+            self.viz_live_seen = (self.viz_live_seen - dt * 0.8).max(0.0);
+        }
+        let freqs = [1.0f32, 1.35, 0.85, 1.18];
+        let offsets = [0.0f32, 1.2, 2.4, 0.6];
+        let live_targets = [
+            self.spectrum_bands[0],
+            (self.spectrum_bands[1] * 0.65 + self.spectrum_bands[2] * 0.35),
+            (self.spectrum_bands[2] * 0.45 + self.spectrum_bands[3] * 0.55),
+            (self.spectrum_bands[3] * 0.35 + self.spectrum_bands[4] * 0.65),
+        ];
+        let alpha = (1.0 - (-14.0 * dt.clamp(0.001, 0.05)).exp()).clamp(0.05, 1.0);
+        for i in 0..4 {
+            let target = if !self.media.is_playing {
+                0.28
+            } else if self.config.visualizer_style == "classic" || self.viz_live_seen <= 0.01 {
+                0.28 + 0.72 * ((self.eq_phase * freqs[i] + offsets[i]).sin() * 0.5 + 0.5)
+            } else {
+                // Blend smoothly between live FFT energy and classic sine during transitions
+                let sine_lvl =
+                    0.28 + 0.72 * ((self.eq_phase * freqs[i] + offsets[i]).sin() * 0.5 + 0.5);
+                let live_lvl = (0.24 + live_targets[i].clamp(0.0, 1.0) * 0.76).clamp(0.24, 1.0);
+                sine_lvl + (live_lvl - sine_lvl) * self.viz_live_seen
+            };
+            self.viz_smooth[i] += (target - self.viz_smooth[i]) * alpha;
         }
 
         // Critically-damped exponential spring interpolation (identically silky at 60Hz..360Hz!)
@@ -3288,7 +3322,7 @@ impl UiState {
         }
 
         let viz_style = self.config.visualizer_style.clone();
-        let spec_bands = self.spectrum_bands;
+        let viz_bars = self.viz_smooth;
         let spec_beat = self.spectrum_beat;
         let draw_media_group = |r: &mut NativeRenderer,
                                 start_x: f32,
@@ -3317,7 +3351,7 @@ impl UiState {
                 is_playing,
                 eq_phase,
                 &viz_style,
-                &spec_bands,
+                &viz_bars,
                 spec_beat,
                 accent,
             );
@@ -5195,7 +5229,7 @@ impl UiState {
             self.media.is_playing,
             self.eq_phase,
             &self.config.visualizer_style,
-            &self.spectrum_bands,
+            &self.viz_smooth,
             self.spectrum_beat,
             accent,
         );
@@ -7633,15 +7667,14 @@ fn draw_visualizer_scaled(
     playing: bool,
     phase: f32,
     style: &str,
-    spectrum: &[f32; 5],
+    bars: &[f32; 4],
     beat: f32,
     accent: Rgba,
 ) {
-    let has_live = spectrum.iter().any(|&v| v > 0.015);
     if style == "pulse" {
         let cx = x + 8.5 * scale;
         let energy = if playing {
-            if has_live {
+            if beat > 0.015 {
                 beat.clamp(0.0, 1.0)
             } else {
                 (phase * 1.1).sin() * 0.35 + 0.5
@@ -7655,29 +7688,26 @@ fn draw_visualizer_scaled(
         r.fill_circle(cx, mid_y, core, accent.with_alpha(if playing { 0.98 } else { 0.60 }));
         return;
     }
-    if style == "bars" && has_live {
-        let max_h = 14.0 * scale;
-        let bar_w = 2.2 * scale;
-        let step = 3.6 * scale;
-        for (i, &band) in spectrum.iter().enumerate() {
-            let level = if playing {
-                (0.20 + band.clamp(0.0, 1.0) * 0.80).clamp(0.20, 1.0)
-            } else {
-                0.22
-            };
-            let bh = max_h * level;
-            r.fill_rounded_rect(
-                x + i as f32 * step,
-                mid_y + max_h * 0.5 - bh,
-                bar_w,
-                bh,
-                bar_w * 0.5,
-                accent.with_alpha(if playing { 0.96 } else { 0.62 }),
-            );
-        }
-        return;
+    // Consistent 4-bar geometry across Live WASAPI FFT and Classic modes (zero 4<->5 bar jitter!)
+    let max_h = 13.0 * scale;
+    let bar_w = 2.4 * scale;
+    let step = 4.5 * scale;
+    for (i, &lvl) in bars.iter().enumerate() {
+        let level = if playing {
+            lvl.clamp(0.24, 1.0)
+        } else {
+            0.28
+        };
+        let bh = max_h * level;
+        r.fill_rounded_rect(
+            x + i as f32 * step,
+            mid_y + max_h * 0.5 - bh,
+            bar_w,
+            bh,
+            bar_w * 0.5,
+            accent.with_alpha(if playing { 0.95 } else { 0.65 }),
+        );
     }
-    draw_eq_bars_scaled(r, x, mid_y, scale, playing, phase, accent);
 }
 
 fn draw_lock_icon(r: &NativeRenderer, cx: f32, cy: f32, locked: bool, color: Rgba) {
@@ -7702,38 +7732,6 @@ fn draw_drag_handle_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     for dy in [-3.2f32, 0.0, 3.2] {
         r.fill_circle(cx - 1.8, cy + dy, 1.0, color);
         r.fill_circle(cx + 1.8, cy + dy, 1.0, color);
-    }
-}
-
-fn draw_eq_bars_scaled(
-    r: &NativeRenderer,
-    x: f32,
-    mid_y: f32,
-    scale: f32,
-    playing: bool,
-    phase: f32,
-    accent: Rgba,
-) {
-    let freqs = [1.0f32, 1.35, 0.85, 1.18];
-    let offsets = [0.0f32, 1.2, 2.4, 0.6];
-    let max_h = 13.0 * scale;
-    let bar_w = 2.4 * scale;
-    let step = 4.5 * scale;
-    for i in 0..4 {
-        let level = if playing {
-            0.28 + 0.72 * ((phase * freqs[i] + offsets[i]).sin() * 0.5 + 0.5)
-        } else {
-            0.28
-        };
-        let bh = max_h * level;
-        r.fill_rounded_rect(
-            x + i as f32 * step,
-            mid_y + max_h * 0.5 - bh,
-            bar_w,
-            bh,
-            bar_w * 0.5,
-            accent.with_alpha(if playing { 0.95 } else { 0.65 }),
-        );
     }
 }
 

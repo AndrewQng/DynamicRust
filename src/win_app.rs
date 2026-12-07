@@ -2112,6 +2112,17 @@ pub fn run() {
                     };
                     last_frame = now;
 
+                    let want_spec = ctx.ui.wants_live_spectrum();
+                    ctx.spectrum.set_active(want_spec);
+                    if want_spec {
+                        let (bands, beat) = ctx.spectrum.read();
+                        ctx.ui.spectrum_bands = bands;
+                        ctx.ui.spectrum_beat = beat;
+                    } else {
+                        ctx.ui.spectrum_bands = [0.0; 5];
+                        ctx.ui.spectrum_beat = 0.0;
+                    }
+
                     let prev_cap = ctx.ui.capsule_rect;
                     let effects = ctx.ui.tick(dt);
                     apply_effects(ctx, effects);
@@ -2131,17 +2142,6 @@ pub fn run() {
                         || (cur_cap.h - prev_cap.h).abs() > 0.5;
                     if cap_moved && ctx.cursor_in_halo {
                         evaluate_hover_from_cursor(ctx, true);
-                    }
-
-                    let want_spec = ctx.ui.wants_live_spectrum();
-                    ctx.spectrum.set_active(want_spec);
-                    if want_spec {
-                        let (bands, beat) = ctx.spectrum.read();
-                        ctx.ui.spectrum_bands = bands;
-                        ctx.ui.spectrum_beat = beat;
-                    } else {
-                        ctx.ui.spectrum_bands = [0.0; 5];
-                        ctx.ui.spectrum_beat = 0.0;
                     }
 
                     if animating || ctx.ui.dirty {
