@@ -206,10 +206,11 @@ fn parse_pmset_battery(output: &str) -> (bool, u8, bool) {
             continue;
         }
         let low = line.to_lowercase();
-        let charging = low.contains("charging;")
-            || low.contains("charged;")
-            || low.contains("finishing charge")
-            || (!low.contains("discharging") && low.contains("ac attached"));
+        let charging = !low.contains("discharging")
+            && (low.contains("charging;")
+                || low.contains("charged;")
+                || low.contains("finishing charge")
+                || low.contains("ac attached"));
         for tok in line.split_whitespace() {
             let clean = tok.trim_end_matches(';');
             if let Some(num) = clean.strip_suffix('%') {
