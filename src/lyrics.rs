@@ -1359,7 +1359,14 @@ impl LyricsDiskCache {
                 .unwrap_or_else(|_| PathBuf::from("."));
             base.join("DynamicRust").join("lyrics_cache")
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            let base = std::env::var("HOME")
+                .map(|h| PathBuf::from(h).join("Library").join("Caches"))
+                .unwrap_or_else(|_| PathBuf::from("/tmp"));
+            base.join("Rustamic").join("lyrics_cache")
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             let base = std::env::var("XDG_CACHE_HOME")
                 .ok()

@@ -79,6 +79,71 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 zbus = { version = "4", default-features = false, features = ["async-io"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+tiny-skia = "0.11"
+cosmic-text = { version = "0.12", default-features = false, features = ["std", "swash"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSGeometry",
+    "NSProcessInfo",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "block2",
+    "objc2-core-foundation",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSColor",
+    "NSEvent",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+] }
+objc2-core-foundation = { version = "0.3", features = [
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
+    "CFString",
+] }
+objc2-core-graphics = { version = "0.3", features = [
+    "CGColorSpace",
+    "CGDataProvider",
+    "CGDirectDisplay",
+    "CGGeometry",
+    "CGImage",
+    "CGWindowLevel",
+    "bitflags",
+] }
+objc2-quartz-core = { version = "0.3", features = [
+    "CALayer",
+    "CATransaction",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+
 [profile.release]
 panic = "abort"
 codegen-units = 1
