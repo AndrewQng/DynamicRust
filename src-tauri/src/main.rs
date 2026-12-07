@@ -32,7 +32,10 @@ use system::SystemController;
 use tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
 use ui::{UiEffect, UiState, CANVAS_H, CANVAS_W};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    RECT, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH,
 };
@@ -43,7 +46,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -55,19 +58,19 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer, LoadCursorW, LoadIconW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
-    HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE,
-    QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+    GetCursorPos, GetSystemMetrics, GetWindowLongW, GetWindowRect, KillTimer, LoadCursorW,
+    LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
+    GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE,
+    PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_MEDIA: u32 = WM_APP + 1;
@@ -77,6 +80,105 @@ const WM_APP_TRAY: u32 = WM_APP + 5;
 const WM_APP_AUDIO_DEVICES: u32 = WM_APP + 6;
 const WM_APP_NOTIFICATION: u32 = WM_APP + 7;
 const WM_APP_LYRICS: u32 = WM_APP + 8;
+const WM_APP_REVEAL: u32 = WM_APP + 9;
+
+const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
+
+/// Process-wide named mutex guard ensuring strictly ONE Rustamic Island instance runs at a time.
+struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    fn acquire_named(mutex_name: PCWSTR) -> Option<Self> {
+        unsafe {
+            let handle = CreateMutexW(None, false, mutex_name).ok()?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self(handle))
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = HANDLE::default();
+        }
+    }
+}
+
+/// Closes any leftover pre-mutex Rustamic windows from older versions (which share the same
+/// window class and exit cleanly on `WM_COMMAND(CMD_QUIT)`), preventing duplicate Islands on upgrade.
+fn close_legacy_duplicate_windows(class_name: PCWSTR) {
+    let mut found_any = false;
+    let mut prev = HWND::default();
+    for _ in 0..16 {
+        let next = unsafe {
+            FindWindowExW(
+                HWND::default(),
+                prev,
+                class_name,
+                PCWSTR::null(),
+            )
+        };
+        let Ok(h) = next else {
+            break;
+        };
+        if h.is_invalid() || h == prev {
+            break;
+        }
+        found_any = true;
+        unsafe {
+            let _ = PostMessageW(h, WM_COMMAND, WPARAM(CMD_QUIT as usize), LPARAM(0));
+        }
+        prev = h;
+    }
+    if found_any {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+    }
+}
+
+/// Clamps the DirectComposition canvas `HWND` strictly within its single target monitor's physical
+/// bounds (whenever the monitor is at least as large as the canvas) so `WS_EX_NOREDIRECTIONBITMAP`
+/// never straddles bezels across 2- or 3-monitor layouts.
+fn clamp_window_to_monitor(x: i32, y: i32, w: i32, h: i32, mon: RECT) -> (i32, i32) {
+    let mon_w = mon.right - mon.left;
+    let mon_h = mon.bottom - mon.top;
+    let cx = if mon_w >= w {
+        x.clamp(mon.left, mon.right - w)
+    } else {
+        mon.left + (mon_w - w) / 2
+    };
+    let cy = if mon_h >= h {
+        y.clamp(mon.top, mon.bottom - h)
+    } else {
+        mon.top + (mon_h - h) / 2
+    };
+    (cx, cy)
+}
+
+fn extend_dwm_glass_frame(hwnd: HWND) {
+    unsafe {
+        let use_host_backdrop = BOOL(1);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_HOSTBACKDROPBRUSH,
+            &use_host_backdrop as *const _ as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+    }
+}
 
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_STUDIO_HW_ID: usize = 2;
@@ -366,6 +468,8 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32,
         ),
     };
 
+    let (final_x, final_y) = clamp_window_to_monitor(final_x, final_y, phys_w, phys_h, mon);
+
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -457,6 +561,8 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
     let new_win_y = mon.top + ((c_top - new_cap.y) * new_scale).round() as i32;
     let new_phys_w = (CANVAS_W * new_scale).round() as i32;
     let new_phys_h = (CANVAS_H * new_scale).round() as i32;
+    let (new_win_x, new_win_y) =
+        clamp_window_to_monitor(new_win_x, new_win_y, new_phys_w, new_phys_h, mon);
     unsafe {
         let _ = SetWindowPos(
             ctx.hwnd,
@@ -1214,6 +1320,30 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_REVEAL => {
+            with_ctx(|ctx| {
+                if !ctx.visible || ctx.hidden_by_fullscreen {
+                    let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                    ctx.visible = true;
+                    ctx.hidden_by_fullscreen = false;
+                }
+                let _ = SetWindowPos(
+                    ctx.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                ctx.ui.expanded = true;
+                ctx.ui.settings_open = false;
+                ctx.ui.audio_picker_open = false;
+                ctx.ui.dirty = true;
+                sync_timers(ctx);
+            });
+            LRESULT(0)
+        }
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP {
@@ -1296,6 +1426,7 @@ unsafe extern "system" fn wnd_proc(
         WM_DISPLAYCHANGE => {
             with_ctx(|ctx| {
                 if !ctx.drag.active {
+                    extend_dwm_glass_frame(ctx.hwnd);
                     let (_, _, expand_up, align, rect, actual_dpi) =
                         position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
                     ctx.dpi = actual_dpi;
@@ -1316,6 +1447,7 @@ unsafe extern "system" fn wnd_proc(
                         // Never teleport or ping-pong DPI mid-drag; finalize_drag_drop applies target DPI on drop
                         return;
                     }
+                    extend_dwm_glass_frame(ctx.hwnd);
                     ctx.dpi = new_dpi;
                     let (_, _, expand_up, align, rect, actual_dpi) =
                         position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
@@ -1338,6 +1470,23 @@ unsafe extern "system" fn wnd_proc(
 }
 
 fn main() {
+    let class_name = w!("DynamicRustNativeIsland");
+
+    // Enforce a strict single instance across all monitors & launch paths (portable, MSIX, Startup).
+    // If another instance is already running, reveal/expand the existing Island and exit immediately.
+    let Some(_single_instance) = SingleInstanceGuard::acquire_named(SINGLE_INSTANCE_MUTEX_NAME)
+    else {
+        unsafe {
+            if let Ok(existing) = FindWindowW(class_name, PCWSTR::null()) {
+                if !existing.is_invalid() {
+                    let _ = PostMessageW(existing, WM_APP_REVEAL, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        return;
+    };
+    close_legacy_duplicate_windows(class_name);
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -1348,7 +1497,6 @@ fn main() {
     let mut perf_state = PerfState::new(&initial_cfg);
 
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-    let class_name = w!("DynamicRustNativeIsland");
 
     unsafe {
         // MAKEINTRESOURCEW(1) intentionally passes integer resource ID 1 as a PCWSTR pointer
@@ -1394,22 +1542,7 @@ fn main() {
     };
 
     apply_ghost_mode(hwnd, initial_cfg.ghost_mode);
-    unsafe {
-        let use_host_backdrop = BOOL(1);
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_HOSTBACKDROPBRUSH,
-            &use_host_backdrop as *const _ as *const _,
-            std::mem::size_of::<BOOL>() as u32,
-        );
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-    }
+    extend_dwm_glass_frame(hwnd);
 
     let (phys_w, phys_h, init_expand_up, init_align, init_rect, actual_dpi) =
         position_window(hwnd, &initial_cfg, dpi);
@@ -1668,4 +1801,82 @@ fn main() {
     APP_CTX.with(|cell| {
         *cell.borrow_mut() = None;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_window_keeps_canvas_strictly_inside_target_monitor_in_triple_display() {
+        // 3-monitor horizontal layout: Left [-1920..0], Primary [0..1920], Right [1920..3840]
+        let left_mon = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let primary_mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let upper_primary = RECT {
+            left: 0,
+            top: -1080,
+            right: 1920,
+            bottom: 0,
+        };
+
+        // Top-edge 2px bleed above primary_mon MUST clamp strictly to mon.top (0) so it never touches upper_primary
+        assert_eq!(
+            clamp_window_to_monitor(640, -2, 640, 460, primary_mon),
+            (640, 0)
+        );
+        // Dragging near bezel on left monitor must not spill onto primary monitor
+        assert_eq!(
+            clamp_window_to_monitor(-300, 10, 640, 460, left_mon),
+            (-640, 10)
+        );
+        // Dragging past left edge of left monitor clamps to -1920
+        assert_eq!(
+            clamp_window_to_monitor(-1950, 700, 640, 460, left_mon),
+            (-1920, 620)
+        );
+        // Negative-Y upper monitor stays inside [-1080..0]
+        assert_eq!(
+            clamp_window_to_monitor(640, -1090, 640, 460, upper_primary),
+            (640, -1080)
+        );
+        // Narrow portrait monitor (e.g. 600px < 640px canvas) centers safely without panicking
+        let narrow = RECT {
+            left: 1920,
+            top: 0,
+            right: 2520,
+            bottom: 1080,
+        };
+        assert_eq!(
+            clamp_window_to_monitor(2000, -10, 640, 460, narrow),
+            (1900, 0)
+        );
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_second_acquire_until_dropped() {
+        let name = w!("Local\\Rustamic_Test_SingleInstance_Mutex_Unit");
+        let first = SingleInstanceGuard::acquire_named(name);
+        assert!(first.is_some(), "first instance must acquire mutex");
+        let second = SingleInstanceGuard::acquire_named(name);
+        assert!(
+            second.is_none(),
+            "second concurrent instance must be rejected"
+        );
+        drop(first);
+        let after_drop = SingleInstanceGuard::acquire_named(name);
+        assert!(
+            after_drop.is_some(),
+            "mutex must be re-acquirable after first instance exits"
+        );
+    }
 }
