@@ -2,6 +2,30 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.5.0] - 2026-12-07
+
+### Added
+- **Multi-Page Expanded Island with Vertical Page Rail & Mouse-Wheel Cycling**:
+  - Added a 4-page vertical dot indicator rail on the right edge of the expanded Island with mouse-wheel cycling across **Media**, **Focus Timer** (Pomodoro presets + live countdown), **File Drop Shelf** (pin file references & drag-out via native OLE `DoDragDrop`), and **System Monitor** (live CPU %, RAM %, App RAM MB, and 1-click `Trim RAM` — strictly event-driven so it consumes 0% CPU when closed).
+  - Replaced top-right panel switches with a dedicated **Lock Position** padlock toggle (`lockPosition`) across Windows, Linux, and macOS to prevent accidental drag-move.
+  - Neutralized glass button & card fills to frosted neutral Liquid Glass while preserving the adaptive accent color on typography, icons, progress fills, and active indicators.
+- **Native Real-Time WASAPI Loopback Spectrum & Smooth 4-Bar Apple-Style Visualizer**:
+  - Pure Win32 WASAPI loopback capture + 64-point radix-2 FFT with 4-sample anti-aliased decimation, global AGC, per-band auto-leveling, and pink-noise tilt compensation powering **Spectrum Bars**, **Beat Orb Pulse**, and **Classic** visualizer styles (zero extra Cargo crates, auto-pauses when media is idle).
+- **Wavy Progress Bar, Karaoke Wipe, Notch Shape, System HUDs & Ctrl+Hover Click-Through**:
+  - Added animated **Wavy** seekable progress bar, **Karaoke** 1-line wipe lyric transition, **Notch** flush-top bezel shape, **Ctrl+Hover** temporary click-through, and event-driven **System HUDs** (CapsLock/NumLock, laptop brightness, Bluetooth & USB connect/disconnect).
+- **Video-ID Synced Lyrics, Apple Music Live Lyrics, Auto Wired/Bluetooth Offset & Per-Song Saved Offset**:
+  - Added native **Apple Music** Windows desktop live synced lyrics via hybrid UI Automation + SMTC timeline anchoring.
+  - Added **Unison** YouTube `videoId`-keyed community synced lyrics lookup (pure-Rust LRC & TTML parser with exact `<p begin/end>` instrumental breaks, `DISK_CACHE_VERSION = 6`) prioritized before LRCLIB + SponsorBlock.
+  - Added automatic **Wired vs. Bluetooth** output detection (`autoBtLyricsOffset`) with separate default offsets, plus **Per-Song Saved Lyric Offset** (`songLyricsOffsets` keyed by `yt:<videoId>` or `title|artist`) with a hover-only `[ - | offset | + ]` quick nudge pill (`±0.5s`, center click to reset) directly on the expanded Lyrics stage.
+
+### Fixed
+- **SponsorBlock Live Session Clamping & Album-Art Panel Overlap**:
+  - Clamped SponsorBlock non-music intro offsets against actual extra video duration so live sessions / acoustic cuts never overshoot into mid-song lyrics, and fixed album artwork clipping behind Focus/Shelf panels.
+- **Release CI Single-Job Fan-In**:
+  - Published GitHub Releases in a single fan-in job so cross-platform assets never generate duplicate release notes.
+
+---
+
 ## [v1.4.0] - 2026-12-07
 
 ### Added
