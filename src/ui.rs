@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const CANVAS_W: f32 = 640.0;
 pub const CANVAS_H: f32 = 460.0;
+pub const BOTTOM_PAD: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RectF {
@@ -362,9 +363,21 @@ impl UiState {
 
     pub fn capsule_y(&self, h: f32) -> f32 {
         if self.expand_up {
-            (CANVAS_H - 14.0 - h).max(12.0)
+            (CANVAS_H - BOTTOM_PAD - h).max(12.0)
         } else {
             12.0
+        }
+    }
+
+    fn is_taskbar_docked(&self) -> bool {
+        self.config.dock_position == "taskbar-left"
+    }
+
+    fn compact_pill_h(&self, scale: f32) -> f32 {
+        if self.is_taskbar_docked() {
+            36.0 * scale
+        } else {
+            38.0 * scale
         }
     }
 
@@ -610,14 +623,21 @@ impl UiState {
                             (active_h + sentence_gap + next_h + 26.0 * scale).round(),
                             16.0 * scale,
                         ),
-                        _ => (
-                            (active_h + 26.0 * scale).max(40.0 * scale).round(),
-                            20.0 * scale,
-                        ),
+                        _ => {
+                            let min_h = self.compact_pill_h(scale);
+                            let pad_v = if self.is_taskbar_docked() {
+                                16.0 * scale
+                            } else {
+                                18.0 * scale
+                            };
+                            let h = (active_h + pad_v).max(min_h).round();
+                            (h, (h * 0.5).min(20.0 * scale))
+                        }
                     }
                 }
             } else {
-                ((40.0 * scale).round(), 20.0 * scale)
+                let h = self.compact_pill_h(scale).round();
+                (h, h * 0.5)
             };
             let cap_w = (if self.config.lyrics_show_icon {
                 480.0 * scale
@@ -633,11 +653,8 @@ impl UiState {
             )
         } else {
             // idle_measured_w already includes exact `scale`!
-            (
-                self.idle_measured_w.clamp(92.0, 420.0),
-                (38.0 * scale).round(),
-                19.0 * scale,
-            )
+            let h = self.compact_pill_h(scale).round();
+            (self.idle_measured_w.clamp(92.0, 420.0), h, h * 0.5)
         }
     }
 
@@ -680,13 +697,10 @@ impl UiState {
         let title_marquee_active = (self.show_now_playing() && self.title_has_overflow)
             || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5);
 
-        let fps_live = self.config.show_fps_overlay;
-
         self.is_spring_moving()
             || eq_active
             || lyric_animating
             || title_marquee_active
-            || fps_live
             || self.focused_field.is_some()
     }
 
@@ -742,6 +756,15 @@ impl UiState {
             }
         }
 
+        // If the FPS counter is visible and still displays a non-zero value from a recently
+        // completed animation, schedule a single one-shot wake at +900ms to drop it cleanly to 0Hz
+        // and then sleep at 0% CPU.
+        if (self.config.show_fps_overlay || self.show_studio()) && self.live_fps > 0 {
+            consider(Some(
+                self.fps_last_sample + std::time::Duration::from_millis(900),
+            ));
+        }
+
         soonest.map(|t| {
             if t <= now {
                 500
@@ -752,12 +775,11 @@ impl UiState {
     }
 
     /// Returns desired frame interval in microseconds for continuous animations only:
-    /// - Caps collapsed lyric transitions to 60Hz (4x less GPU vs 240Hz!) and Auto springs to 120Hz
-    ///   unless the user explicitly selects higher `target_fps`, `uncap_fps`, or `show_fps_overlay`
+    /// - Caps collapsed lyric transitions and Auto springs to 120Hz unless the user explicitly
+    ///   selects higher `target_fps` or `uncap_fps` (never forces spin just for `show_fps_overlay`!)
     /// - 20Hz/30Hz when ONLY tiny EQ bars are moving, 4Hz for blinking caret (near-0% GPU/CPU!)
     pub fn desired_frame_us(&self, effective_hz: u32) -> u64 {
-        let explicit_high_hz =
-            self.config.target_fps > 0 || self.config.uncap_fps || self.config.show_fps_overlay;
+        let explicit_high_hz = self.config.target_fps > 0 || self.config.uncap_fps;
         let full_us = (1_000_000 / effective_hz.clamp(30, 500) as u64).max(1800);
         let auto_spring_us = if explicit_high_hz {
             full_us
@@ -770,7 +792,7 @@ impl UiState {
             full_us.max(8_333) // 120Hz exact 1/2 VSync lock on 240Hz monitors -> zero beat judder, half GPU!
         };
 
-        if self.active_slider.is_some() || self.config.show_fps_overlay {
+        if self.active_slider.is_some() {
             full_us
         } else if !self.expanded
             && self.is_lyric_pill_active()
@@ -836,16 +858,25 @@ impl UiState {
         // Count live FPS ONLY during continuous animation bursts (demand-driven idle sleep = 0% GPU, not "1 FPS"!)
         let fps_elapsed = now.duration_since(self.fps_last_sample).as_secs_f32();
         if fps_elapsed > 0.85 {
-            self.live_fps = 0;
+            if self.live_fps != 0 {
+                self.live_fps = 0;
+                self.dirty = true;
+            }
             self.fps_frames = 1;
             self.fps_last_sample = now;
         } else {
             self.fps_frames += 1;
             if fps_elapsed >= 0.45 {
-                if self.fps_frames >= 4 {
-                    self.live_fps = ((self.fps_frames as f32) / fps_elapsed).round() as u32;
+                let next_fps = if self.fps_frames >= 4 {
+                    ((self.fps_frames as f32) / fps_elapsed).round() as u32
                 } else {
-                    self.live_fps = 0;
+                    0
+                };
+                if self.live_fps != next_fps {
+                    self.live_fps = next_fps;
+                    if self.config.show_fps_overlay || self.show_studio() {
+                        self.dirty = true;
+                    }
                 }
                 self.fps_frames = 0;
                 self.fps_last_sample = now;
@@ -1786,6 +1817,7 @@ impl UiState {
                     .to_bits()
                     .hash(&mut h);
                 self.config.font_family.hash(&mut h);
+                self.config.dock_position.hash(&mut h);
                 let lyr_sig = h.finish();
                 if lyr_sig != self.lyric_pill_w_sig {
                     self.lyric_pill_w_sig = lyr_sig;
@@ -1954,8 +1986,13 @@ impl UiState {
         // AND fixed box height ONCE per song so the card stays rock-solid!
         let col_w = if !self.config.lyrics_dynamic_width && has_ready {
             let song_sig = format!(
-                "{}|{}|{}|{:.2}|{:.2}",
-                self.lyrics.track_key, family, cfg_lines, eff_fscale, base_col_w
+                "{}|{}|{}|{:.2}|{:.2}|{}",
+                self.lyrics.track_key,
+                family,
+                cfg_lines,
+                eff_fscale,
+                base_col_w,
+                self.is_taskbar_docked() as u8
             );
             if self.lyric_fixed_song_key != song_sig || self.lyric_fixed_col_w < 10.0 {
                 let non_empty: Vec<&str> = self
@@ -2035,12 +2072,25 @@ impl UiState {
                             };
                             ah + sentence_gap + nh + 24.0 * s
                         }
-                        _ => (ah + 26.0 * s).max(40.0 * s),
+                        _ => {
+                            let min_h = self.compact_pill_h(s);
+                            let pad_v = if self.is_taskbar_docked() {
+                                16.0 * s
+                            } else {
+                                18.0 * s
+                            };
+                            (ah + pad_v).max(min_h)
+                        }
                     };
                     win_heights.push(wh);
                 }
-                let fixed_h = if win_heights.is_empty() {
+                let min_fixed_h = if cfg_lines == 1 {
+                    self.compact_pill_h(s)
+                } else {
                     40.0 * s
+                };
+                let fixed_h = if win_heights.is_empty() {
+                    min_fixed_h
                 } else {
                     win_heights
                         .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -2056,7 +2106,7 @@ impl UiState {
                         2 => 96.0 * eff_fscale,
                         _ => 86.0 * eff_fscale,
                     };
-                    win_heights[idx].clamp(40.0 * s, max_cap)
+                    win_heights[idx].clamp(min_fixed_h, max_cap)
                 };
                 self.lyric_fixed_col_w = compact_w;
                 self.lyric_fixed_h = fixed_h.min(CANVAS_H - 20.0).ceil();
@@ -2223,12 +2273,7 @@ impl UiState {
             .unwrap_or(0.0);
 
         let fps_str = if self.config.show_fps_overlay {
-            let fps_val = if self.live_fps > 0 {
-                self.live_fps
-            } else {
-                self.hardware.effective_fps_target
-            };
-            Some(format!("{fps_val}Hz"))
+            Some(format!("{}Hz", self.live_fps))
         } else {
             None
         };
@@ -6741,5 +6786,50 @@ fn draw_lyric_wrapped(
         for (i, part) in parts.iter().take(count).enumerate() {
             draw_untrimmed(r, part, top + line_h * i as f32, line_h, fit_sz);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn show_fps_overlay_does_not_force_continuous_idle_animation() {
+        let cfg = AppConfig {
+            show_fps_overlay: true,
+            dock_position: "taskbar-left".to_string(),
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 144,
+            effective_fps_target: 144,
+            effective_hit_test_hz: 60,
+            cpu_cores: 8,
+            total_ram_gb: 16.0,
+            app_ram_mb: 12.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.set_anchor(true, 0);
+        // Settle springs onto target dimensions
+        let (tw, th, tr) = ui.target_size();
+        ui.cur_w = tw;
+        ui.cur_h = th;
+        ui.cur_r = tr;
+        ui.cur_x = ui.target_x(tw);
+        assert!(
+            !ui.is_animating(),
+            "show_fps_overlay must observe real FPS without spinning the render loop while idle"
+        );
+        // When live_fps is still non-zero after an animation finishes, schedule a one-shot reset wake
+        ui.live_fps = 120;
+        assert!(
+            ui.next_deadline_us().is_some(),
+            "non-zero live_fps should schedule a single one-shot reset deadline"
+        );
+        ui.live_fps = 0;
+        assert!(
+            ui.next_deadline_us().is_none(),
+            "once live_fps resets to 0 while idle, main loop must sleep infinitely at 0% CPU"
+        );
     }
 }

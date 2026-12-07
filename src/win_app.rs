@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use crate::system::SystemController;
 use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
-use crate::ui::{UiEffect, UiState, CANVAS_H, CANVAS_W};
+use crate::ui::{UiEffect, UiState, BOTTOM_PAD, CANVAS_H, CANVAS_W};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
@@ -42,19 +42,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
     GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
-    SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, GWL_EXSTYLE,
-    GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE,
-    PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOSENDCHANGING, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW,
+    MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
+    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
     WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
+#[cfg(target_pointer_width = "64")]
+use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
 
 const WM_APP_MEDIA: u32 = WM_APP + 1;
 const WM_APP_VOLUME: u32 = WM_APP + 2;
@@ -177,10 +180,88 @@ fn is_taskbar_class(class_name: &str) -> bool {
     matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
 
-/// Checks whether a visible Windows Taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) currently
-/// sits above `hwnd` in the Z-order. Walks up to 96 sibling handles (`<10 µs`, zero allocations).
+/// Finds the Windows Taskbar (`Shell_TrayWnd` or `Shell_SecondaryTrayWnd`) residing on the same
+/// monitor as `hwnd`.
+fn find_taskbar_for_window(hwnd: HWND) -> Option<HWND> {
+    unsafe {
+        let target_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if let Ok(primary) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) {
+            if !primary.is_invalid()
+                && MonitorFromWindow(primary, MONITOR_DEFAULTTONEAREST) == target_mon
+            {
+                return Some(primary);
+            }
+        }
+        let mut prev = HWND::default();
+        for _ in 0..16 {
+            let Ok(sec) = FindWindowExW(
+                HWND::default(),
+                prev,
+                w!("Shell_SecondaryTrayWnd"),
+                PCWSTR::null(),
+            ) else {
+                break;
+            };
+            if sec.is_invalid() || sec == prev {
+                break;
+            }
+            if MonitorFromWindow(sec, MONITOR_DEFAULTTONEAREST) == target_mon {
+                return Some(sec);
+            }
+            prev = sec;
+        }
+    }
+    None
+}
+
+/// Sets or clears the Win32 owner (`GWLP_HWNDPARENT`) of a top-level `WS_POPUP` window.
+/// Because the window remains a top-level popup (not `WS_CHILD`), Windows does NOT clip it to the
+/// Taskbar's 48px rect, while automatically keeping it strictly above its Taskbar owner even when
+/// Windows 11 promotes `Shell_TrayWnd` to `ZBID_IMMERSIVE_MOGO` (Start Menu / Task View).
+fn set_window_owner(hwnd: HWND, owner: HWND) {
+    unsafe {
+        #[cfg(target_pointer_width = "64")]
+        let _ = SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner.0 as isize);
+        #[cfg(target_pointer_width = "32")]
+        let _ = SetWindowLongW(hwnd, GWLP_HWNDPARENT, owner.0 as i32);
+    }
+}
+
+/// Attaches the current monitor's Taskbar as owner while bottom-docked and visible (and detaches
+/// whenever top-docked, dragging, hidden by fullscreen, or closing).
+fn sync_taskbar_owner(ctx: &mut AppContext) {
+    let want_owner = if ctx.ui.expand_up
+        && ctx.visible
+        && !ctx.hidden_by_fullscreen
+        && !ctx.drag.active
+    {
+        find_taskbar_for_window(ctx.hwnd).unwrap_or_default()
+    } else {
+        HWND::default()
+    };
+
+    let current_valid =
+        !ctx.taskbar_owner.is_invalid() && unsafe { IsWindow(ctx.taskbar_owner).as_bool() };
+    let effective_current = if current_valid {
+        ctx.taskbar_owner
+    } else {
+        HWND::default()
+    };
+
+    if effective_current != want_owner {
+        set_window_owner(ctx.hwnd, want_owner);
+        ctx.taskbar_owner = want_owner;
+        if !want_owner.is_invalid() {
+            ensure_above_taskbar(ctx.hwnd, true);
+        }
+    }
+}
+
+/// Checks whether a visible Windows Taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) on the
+/// SAME monitor currently sits above `hwnd` in the Z-order. Walks up to 96 sibling handles (`<10 µs`).
 fn is_taskbar_above(hwnd: HWND) -> bool {
     unsafe {
+        let target_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut cur = hwnd;
         let mut buf = [0u16; 64];
         for _ in 0..96 {
@@ -199,7 +280,9 @@ fn is_taskbar_above(hwnd: HWND) -> bool {
                 continue;
             }
             if let Ok(name) = String::from_utf16(&buf[..len]) {
-                if is_taskbar_class(&name) {
+                if is_taskbar_class(&name)
+                    && MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST) == target_mon
+                {
                     return true;
                 }
             }
@@ -208,7 +291,8 @@ fn is_taskbar_above(hwnd: HWND) -> bool {
     false
 }
 
-/// Re-asserts `HWND_TOPMOST` above the Windows Taskbar without activating the window.
+/// Re-asserts `HWND_TOPMOST` above the Windows Taskbar without activating the window or moving
+/// the owner Taskbar's own Z-order (`SWP_NOOWNERZORDER`).
 /// When `force` is `false`, performs a zero-DWM-cost Z-order check first and skips `SetWindowPos`
 /// if no Taskbar sits above `hwnd`.
 fn ensure_above_taskbar(hwnd: HWND, force: bool) {
@@ -223,7 +307,7 @@ fn ensure_above_taskbar(hwnd: HWND, force: bool) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOOWNERZORDER,
         );
     }
 }
@@ -275,6 +359,8 @@ struct AppContext {
     topmost_timer_on: bool,
     topmost_burst_left: u8,
     last_topmost_bump: Instant,
+    taskbar_owner: HWND,
+    wm_taskbar_created: u32,
     fullscreen_timer_on: bool,
     clock_timer_on: bool,
     pending_gpu_trim: bool,
@@ -373,6 +459,7 @@ fn ms_until_next_minute() -> u32 {
 }
 
 fn sync_timers(ctx: &mut AppContext) {
+    sync_taskbar_owner(ctx);
     unsafe {
         // 1. Minute-aligned clock timer (only active when show_clock is enabled!)
         if ctx.ui.config.show_clock {
@@ -399,7 +486,7 @@ fn sync_timers(ctx: &mut AppContext) {
         // first so zero DWM/SetWindowPos work happens unless Shell_TrayWnd actually slipped above us)
         let want_topmost = ctx.ui.expand_up && ctx.visible && !ctx.hidden_by_fullscreen;
         if want_topmost && !ctx.topmost_timer_on {
-            let _ = SetTimer(ctx.hwnd, TIMER_TOPMOST_ID, 500, None);
+            let _ = SetTimer(ctx.hwnd, TIMER_TOPMOST_ID, 1_500, None);
             ctx.topmost_timer_on = true;
         } else if !want_topmost {
             if ctx.topmost_timer_on {
@@ -466,9 +553,9 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32,
     let mon_h_dip = (mon_h as f32 / scale).max(320.0);
 
     let taskbar_h = (mon.bottom - work.bottom).max((48.0 * scale).round() as i32);
-    let pill_h_px = (38.0 * cfg.scale.clamp(0.85, 1.25) * scale).round() as i32;
+    let pill_h_px = (36.0 * cfg.scale.clamp(0.85, 1.25) * scale).round() as i32;
     let pad_top_px = (12.0 * scale).round() as i32;
-    let bottom_anchor_px = ((CANVAS_H - 14.0) * scale).round() as i32;
+    let bottom_anchor_px = ((CANVAS_H - BOTTOM_PAD) * scale).round() as i32;
 
     let (final_x, final_y, expand_up, anchor_align) = match cfg.dock_position.as_str() {
         "taskbar-left" => {
@@ -517,7 +604,7 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32,
                 _ => mon.left + ((cx_dip - CANVAS_W * 0.5) * scale).round() as i32,
             };
             let wy = if expand_up {
-                mon.top + ((cy_dip - (CANVAS_H - 14.0)) * scale).round() as i32
+                mon.top + ((cy_dip - (CANVAS_H - BOTTOM_PAD)) * scale).round() as i32
             } else {
                 mon.top + ((cy_dip - 12.0) * scale).round() as i32
             };
@@ -541,7 +628,7 @@ fn position_window(hwnd: HWND, cfg: &AppConfig, fallback_dpi: f32) -> (u32, u32,
             final_y,
             phys_w,
             phys_h,
-            SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
         );
     }
     let rect = RECT {
@@ -634,7 +721,7 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
             new_win_y,
             new_phys_w,
             new_phys_h,
-            SWP_NOACTIVATE,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
     }
     ctx.win_rect = RECT {
@@ -766,18 +853,10 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         set_click_through(ctx.hwnd, should_ignore);
         ctx.click_through = should_ignore;
         if inside {
-            // Reinforce TOPMOST when entering Island so borderless games never steal hover/clicks
-            unsafe {
-                let _ = SetWindowPos(
-                    ctx.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+            // Reinforce TOPMOST when entering Island so borderless games never steal hover/clicks,
+            // while avoiding unnecessary Z-order nudges when already above our Taskbar owner.
+            let has_owner = !ctx.taskbar_owner.is_invalid();
+            ensure_above_taskbar(ctx.hwnd, !has_owner);
             ctx.ui.on_hover_enter();
         } else {
             ctx.ui.on_hover_leave();
@@ -843,7 +922,10 @@ unsafe extern "system" fn win_event_proc(
             check_fullscreen_state(ctx);
         }
         if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active {
-            ensure_above_taskbar(ctx.hwnd, true);
+            // When owned by Shell_TrayWnd, avoid blindly calling SetWindowPos while Start Menu
+            // lifts the owner into ZBID_IMMERSIVE_MOGO; only re-seat if Shell_TrayWnd is above us.
+            let has_owner = !ctx.taskbar_owner.is_invalid();
+            ensure_above_taskbar(ctx.hwnd, !has_owner);
             arm_topmost_burst(ctx);
         }
     });
@@ -1088,6 +1170,8 @@ unsafe extern "system" fn wnd_proc(
                         if !ctx.drag.active && (dx.abs() + dy.abs() > 5) {
                             ctx.drag.active = true;
                             ctx.ui.hover_open_at = None;
+                            // Detach Taskbar owner during free-drag across monitors
+                            sync_taskbar_owner(ctx);
                         }
                         if ctx.drag.active {
                             let nx = ctx.drag.start_win_x + dx;
@@ -1409,10 +1493,18 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP {
-                // CRITICAL: Drop APP_CTX borrow BEFORE TrackPopupMenu enters its blocking modal loop!
-                let lang = with_ctx(|ctx| i18n::Lang::from_code(&ctx.ui.config.language));
+                // CRITICAL: Drop APP_CTX borrow AND detach cross-process Taskbar owner BEFORE
+                // TrackPopupMenu enters its blocking modal loop (prevents explorer input-queue stalls).
+                let lang = with_ctx(|ctx| {
+                    if !ctx.taskbar_owner.is_invalid() {
+                        set_window_owner(ctx.hwnd, HWND::default());
+                        ctx.taskbar_owner = HWND::default();
+                    }
+                    i18n::Lang::from_code(&ctx.ui.config.language)
+                });
                 if let Some(lang) = lang {
                     tray::show_context_menu(hwnd, lang);
+                    with_ctx(sync_taskbar_owner);
                 }
             } else if event == WM_LBUTTONUP {
                 with_ctx(|ctx| {
@@ -1472,6 +1564,12 @@ unsafe extern "system" fn wnd_proc(
                     });
                 }
                 CMD_QUIT => {
+                    with_ctx(|ctx| {
+                        if !ctx.taskbar_owner.is_invalid() {
+                            set_window_owner(ctx.hwnd, HWND::default());
+                            ctx.taskbar_owner = HWND::default();
+                        }
+                    });
                     let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
@@ -1534,21 +1632,40 @@ unsafe extern "system" fn wnd_proc(
                     && !ctx.hidden_by_fullscreen
                     && ctx.ui.expand_up
                     && !ctx.drag.active
-                    && ctx.last_topmost_bump.elapsed().as_millis() >= 25
+                    && ctx.last_topmost_bump.elapsed().as_millis() >= 100
                     && is_taskbar_above(ctx.hwnd)
                 {
                     ctx.last_topmost_bump = Instant::now();
                     ensure_above_taskbar(ctx.hwnd, true);
-                    arm_topmost_burst(ctx);
+                    if ctx.topmost_burst_left == 0 {
+                        arm_topmost_burst(ctx);
+                    }
                 }
             });
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
+            set_window_owner(hwnd, HWND::default());
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            let is_taskbar_created = with_ctx(|ctx| {
+                if ctx.wm_taskbar_created != 0 && msg == ctx.wm_taskbar_created {
+                    ctx.taskbar_owner = HWND::default();
+                    sync_timers(ctx);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if is_taskbar_created {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
     }
 }
 
@@ -1702,6 +1819,7 @@ pub fn run() {
 
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
     ui_state.set_anchor(init_expand_up, init_align);
+    let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
 
     unsafe {
@@ -1735,6 +1853,8 @@ pub fn run() {
             topmost_timer_on: false,
             topmost_burst_left: 0,
             last_topmost_bump: Instant::now() - std::time::Duration::from_secs(1),
+            taskbar_owner: HWND::default(),
+            wm_taskbar_created,
             fullscreen_timer_on: false,
             clock_timer_on: false,
             pending_gpu_trim: false,
@@ -1756,6 +1876,7 @@ pub fn run() {
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
+    ensure_above_taskbar(hwnd, true);
 
     // Demand-driven 0%-idle-CPU / 240Hz-native GPU event loop!
     let frame_timer = HighResTimer::new();
@@ -1988,5 +2109,73 @@ mod tests {
         assert!(!is_taskbar_class("Windows.UI.Core.CoreWindow"));
         assert!(!is_taskbar_class("DynamicRustNativeIsland"));
         assert!(!is_taskbar_class(""));
+    }
+
+    #[test]
+    fn popup_window_can_attach_and_detach_taskbar_owner() {
+        use windows::Win32::UI::WindowsAndMessaging::GW_OWNER;
+
+        unsafe {
+            let Ok(taskbar) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) else {
+                return;
+            };
+            if taskbar.is_invalid() {
+                return;
+            }
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let Ok(popup) = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                None,
+                None,
+                hinst,
+                None,
+            ) else {
+                return;
+            };
+            set_window_owner(popup, taskbar);
+            let actual_owner = GetWindow(popup, GW_OWNER).unwrap_or_default();
+            assert_eq!(
+                actual_owner, taskbar,
+                "WS_POPUP must accept Shell_TrayWnd as GWLP_HWNDPARENT owner"
+            );
+            set_window_owner(popup, HWND::default());
+            let detached_owner = GetWindow(popup, GW_OWNER).unwrap_or_default();
+            assert!(
+                detached_owner.is_invalid(),
+                "detaching owner must clear GW_OWNER cleanly"
+            );
+            let _ = DestroyWindow(popup);
+        }
+    }
+
+    #[test]
+    fn taskbar_left_pill_sits_centered_inside_48px_taskbar_without_overhang() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let taskbar_h = 48;
+        let pill_h = 36;
+        let phys_w = CANVAS_W as i32;
+        let phys_h = CANVAS_H as i32;
+        let bottom_anchor = (CANVAS_H - BOTTOM_PAD) as i32;
+        let taskbar_top = mon.bottom - taskbar_h;
+        let pill_bottom = taskbar_top + (taskbar_h + pill_h) / 2;
+        let raw_y = pill_bottom - bottom_anchor;
+        let (_fx, fy) = clamp_window_to_monitor(mon.left, raw_y, phys_w, phys_h, mon);
+
+        let actual_bottom = fy + bottom_anchor;
+        let actual_top = actual_bottom - pill_h;
+        assert_eq!(actual_top - taskbar_top, 6, "6px top margin inside taskbar");
+        assert_eq!(mon.bottom - actual_bottom, 6, "6px bottom margin inside taskbar");
     }
 }
