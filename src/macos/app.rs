@@ -201,7 +201,10 @@ define_class!(
                 if app.drag.armed {
                     let dx = screen_pt.x - app.drag.start_mouse.0;
                     let dy = screen_pt.y - app.drag.start_mouse.1;
-                    if !app.drag.active && (dx.abs() + dy.abs() > 5.0) {
+                    if !app.drag.active
+                        && !app.ui.config.lock_position
+                        && (dx.abs() + dy.abs() > 5.0)
+                    {
                         app.drag.active = true;
                         app.ui.hover_open_at = None;
                     }

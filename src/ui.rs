@@ -131,8 +131,8 @@ pub enum WidgetAction {
     SetIslandShape(&'static str),
     ToggleCtrlClickThrough,
     ToggleSystemHuds,
-    ToggleFocusPanel,
-    ToggleShelfPanel,
+    ToggleLockPosition,
+    SelectExpandedPanel(ExpandedPanel),
     FocusToggleRun,
     FocusReset,
     FocusSetMinutes(u32),
@@ -1625,21 +1625,13 @@ impl UiState {
                     self.config.show_system_huds = !self.config.show_system_huds;
                     effects.push(UiEffect::SaveConfig);
                 }
-                WidgetAction::ToggleFocusPanel => {
-                    self.audio_picker_open = false;
-                    self.expanded_panel = if self.expanded_panel == ExpandedPanel::Focus {
-                        ExpandedPanel::Media
-                    } else {
-                        ExpandedPanel::Focus
-                    };
+                WidgetAction::ToggleLockPosition => {
+                    self.config.lock_position = !self.config.lock_position;
+                    effects.push(UiEffect::SaveConfig);
                 }
-                WidgetAction::ToggleShelfPanel => {
+                WidgetAction::SelectExpandedPanel(panel) => {
                     self.audio_picker_open = false;
-                    self.expanded_panel = if self.expanded_panel == ExpandedPanel::Shelf {
-                        ExpandedPanel::Media
-                    } else {
-                        ExpandedPanel::Shelf
-                    };
+                    self.expanded_panel = panel;
                 }
                 WidgetAction::FocusToggleRun => {
                     self.focus_running = !self.focus_running;
@@ -1798,6 +1790,33 @@ impl UiState {
             self.picker_scroll_y =
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
+        } else if self.show_now_playing() && !self.audio_picker_open {
+            let over_volume = self.expanded_panel == ExpandedPanel::Media
+                && self.widgets.iter().any(|w| {
+                    matches!(
+                        w.action,
+                        WidgetAction::ToggleMute
+                            | WidgetAction::DragSlider {
+                                id: SliderId::Volume,
+                                ..
+                            }
+                    ) && w.rect.contains(self.mouse_x, self.mouse_y)
+                });
+            if over_volume {
+                let step = if delta > 0 { 4 } else { -4 };
+                effects.push(UiEffect::AdjustVolume(step));
+            } else if delta != 0 {
+                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf!
+                self.expanded_panel = match (self.expanded_panel, delta < 0) {
+                    (ExpandedPanel::Media, true) => ExpandedPanel::Focus,
+                    (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
+                    (ExpandedPanel::Shelf, true) => ExpandedPanel::Media,
+                    (ExpandedPanel::Media, false) => ExpandedPanel::Shelf,
+                    (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
+                    (ExpandedPanel::Focus, false) => ExpandedPanel::Media,
+                };
+                self.dirty = true;
+            }
         } else {
             let step = if delta > 0 { 4 } else { -4 };
             effects.push(UiEffect::AdjustVolume(step));
@@ -3908,136 +3927,9 @@ impl UiState {
         let art_x = cx + pad_x;
         let art_y = cy + pad_y;
         let art_r = 14.0 * s;
-
-        let art_rect = RectF {
-            x: art_x,
-            y: art_y,
-            w: art_sz,
-            h: art_sz,
-        };
-        let art_hov = self.media.has_session && art_rect.contains(self.mouse_x, self.mouse_y);
-        if let Some(ref art) = self.art {
-            r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, art_r);
-            r.draw_rounded_rect(
-                art_x,
-                art_y,
-                art_sz,
-                art_sz,
-                art_r,
-                if art_hov { 1.5 } else { 1.0 },
-                if art_hov {
-                    accent.with_alpha(0.75)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.28)
-                },
-            );
-        } else {
-            r.draw_glass_pill_btn(art_x, art_y, art_sz, art_sz, art_r, art_hov, false, accent);
-            draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 13.0 * s, accent);
-        }
-        if self.media.has_session {
-            self.widgets.push(HitItem {
-                rect: art_rect,
-                action: WidgetAction::ActivateMediaSource,
-            });
-        }
-
-        // Metadata column
-        let meta_x = art_x + art_sz + 13.0;
-        let meta_w = (cw - pad_x * 2.0 - art_sz - 13.0).max(120.0);
-
         let tr = i18n::tr(Lang::from_code(&self.config.language));
-        // Centered Liquid Glass source badge (no more off-center left-aligned text!)
-        let source_txt = if self.media.has_session {
-            if self.media.app_name.is_empty() {
-                tr.source_media.to_string()
-            } else {
-                self.media.app_name.to_uppercase()
-            }
-        } else {
-            tr.source_fallback.to_string()
-        };
-        let badge_txt_w = r
-            .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
-            .ceil();
-        let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
-        let badge_h = 19.0;
-        let badge_rect = RectF {
-            x: meta_x,
-            y: art_y,
-            w: badge_w,
-            h: badge_h,
-        };
-        let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_pill_btn(
-            meta_x,
-            art_y,
-            badge_w,
-            badge_h,
-            badge_h * 0.5,
-            badge_hov,
-            false,
-            accent,
-        );
-        r.draw_text(
-            &source_txt,
-            meta_x,
-            art_y,
-            badge_w,
-            badge_h,
-            family,
-            10.0 * fscale,
-            700,
-            accent,
-            TextAlign::Center,
-            crisp,
-        );
-        if self.media.has_session {
-            self.widgets.push(HitItem {
-                rect: badge_rect,
-                action: WidgetAction::ActivateMediaSource,
-            });
-        }
 
-        if self.media.session_count > 1 {
-            let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
-            let sw_rect = RectF {
-                x: meta_x + badge_w + 6.0,
-                y: art_y,
-                w: 34.0,
-                h: badge_h,
-            };
-            let hov = sw_rect.contains(self.mouse_x, self.mouse_y);
-            r.draw_glass_pill_btn(
-                sw_rect.x,
-                sw_rect.y,
-                sw_rect.w,
-                sw_rect.h,
-                badge_h * 0.5,
-                hov,
-                false,
-                accent,
-            );
-            r.draw_text(
-                &sw_txt,
-                sw_rect.x,
-                sw_rect.y,
-                sw_rect.w,
-                sw_rect.h,
-                family,
-                10.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.94),
-                TextAlign::Center,
-                crisp,
-            );
-            self.widgets.push(HitItem {
-                rect: sw_rect,
-                action: WidgetAction::MediaSwitch,
-            });
-        }
-
-        // Liquid Glass Focus, File Shelf, Audio Output Switcher & Settings Gear buttons (top-right)
+        // Top-right Liquid Glass utility buttons: Lock Position | Audio Output | Studio Gear
         let gear_rect = RectF {
             x: cx + cw - pad_x - 27.0,
             y: art_y - 2.0,
@@ -4050,69 +3942,38 @@ impl UiState {
             w: 27.0,
             h: 27.0,
         };
-        let shelf_rect = RectF {
+        let lock_rect = RectF {
             x: out_rect.x - 32.0,
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
         };
-        let focus_rect = RectF {
-            x: shelf_rect.x - 32.0,
-            y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
-        };
 
-        let focus_active = self.expanded_panel == ExpandedPanel::Focus || self.focus_running;
-        let focus_hov = focus_rect.contains(self.mouse_x, self.mouse_y);
+        let lock_active = self.config.lock_position;
+        let lock_hov = lock_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            focus_rect.x + 13.5,
-            focus_rect.y + 13.5,
+            lock_rect.x + 13.5,
+            lock_rect.y + 13.5,
             13.5,
-            focus_hov,
-            focus_active,
+            lock_hov,
+            lock_active,
             false,
             accent,
         );
-        draw_timer_icon(
+        draw_lock_icon(
             r,
-            focus_rect.x + 13.5,
-            focus_rect.y + 13.5,
-            if focus_active {
+            lock_rect.x + 13.5,
+            lock_rect.y + 13.5,
+            lock_active,
+            if lock_active {
                 accent
             } else {
                 Rgba::new(1.0, 1.0, 1.0, 0.94)
             },
         );
         self.widgets.push(HitItem {
-            rect: focus_rect,
-            action: WidgetAction::ToggleFocusPanel,
-        });
-
-        let shelf_active = self.expanded_panel == ExpandedPanel::Shelf;
-        let shelf_hov = shelf_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            shelf_rect.x + 13.5,
-            shelf_rect.y + 13.5,
-            13.5,
-            shelf_hov,
-            shelf_active,
-            false,
-            accent,
-        );
-        draw_folder_icon(
-            r,
-            shelf_rect.x + 13.5,
-            shelf_rect.y + 13.5,
-            if shelf_active {
-                accent
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.94)
-            },
-        );
-        self.widgets.push(HitItem {
-            rect: shelf_rect,
-            action: WidgetAction::ToggleShelfPanel,
+            rect: lock_rect,
+            action: WidgetAction::ToggleLockPosition,
         });
 
         let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
@@ -4167,33 +4028,63 @@ impl UiState {
             action: WidgetAction::OpenStudio,
         });
 
-        let title = if self.media.has_session {
-            if self.media.title.is_empty() {
-                tr.now_playing
-            } else {
-                &self.media.title
+        // Subtle 3-dot page switcher at bottom center (scroll wheel or click to flip Media / Focus / Shelf!)
+        let draw_page_dots = |r: &mut NativeRenderer,
+                              widgets: &mut Vec<HitItem>,
+                              active_panel: ExpandedPanel| {
+            let dot_y = cy + ch - 8.5 * s;
+            let panels = [
+                ExpandedPanel::Media,
+                ExpandedPanel::Focus,
+                ExpandedPanel::Shelf,
+            ];
+            let spacing = 14.0;
+            let start_x = cx + cw * 0.5 - spacing;
+            for (i, panel) in panels.iter().enumerate() {
+                let dx = start_x + i as f32 * spacing;
+                let is_cur = *panel == active_panel;
+                if is_cur {
+                    r.fill_rounded_rect(dx - 5.0, dot_y - 2.0, 10.0, 4.0, 2.0, accent);
+                } else {
+                    r.fill_circle(dx, dot_y, 2.2, Rgba::new(1.0, 1.0, 1.0, 0.34));
+                }
+                widgets.push(HitItem {
+                    rect: RectF {
+                        x: dx - 6.5,
+                        y: dot_y - 6.0,
+                        w: 13.0,
+                        h: 12.0,
+                    },
+                    action: WidgetAction::SelectExpandedPanel(*panel),
+                });
             }
-        } else {
-            tr.ready_title
-        };
-        let artist = if self.media.has_session {
-            if !self.media.artist.is_empty() {
-                self.media.artist.as_str()
-            } else if !self.media.album.is_empty() {
-                self.media.album.as_str()
-            } else {
-                tr.playing_windows
-            }
-        } else {
-            tr.ready_sub
         };
 
-        // Alternate expanded modes: Focus Pomodoro Timer or File Drop Shelf!
+        // Alternate expanded pages (scrolled via mouse wheel): Focus Pomodoro Timer or File Drop Shelf!
+        // Drawn cleanly WITHOUT album art underneath so there is ZERO overlap!
         if self.expanded_panel == ExpandedPanel::Focus {
+            let hdr_txt = tr.focus_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(68.0, 180.0);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, true, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+
             let panel_x = cx + pad_x;
-            let panel_y = cy + 50.0 * s;
+            let panel_y = cy + 48.0 * s;
             let panel_w = (cw - pad_x * 2.0).max(120.0);
-            let panel_h = (ch - 64.0 * s).max(96.0);
+            let panel_h = (ch - 66.0 * s).max(96.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -4208,7 +4099,7 @@ impl UiState {
             let pw = 52.0;
             let ph = 24.0;
             let mut px = panel_x + 14.0;
-            let py = panel_y + 14.0;
+            let py = panel_y + 12.0;
             for (mins, lbl) in presets {
                 let pr = RectF {
                     x: px,
@@ -4243,21 +4134,6 @@ impl UiState {
                 px += pw + 8.0;
             }
 
-            // Header label on top-right of Focus panel
-            r.draw_text(
-                &tr.focus_title.to_uppercase(),
-                panel_x + panel_w - 134.0,
-                py,
-                120.0,
-                ph,
-                family,
-                10.5 * fscale,
-                700,
-                Rgba::new(1.0, 1.0, 1.0, 0.56),
-                TextAlign::Right,
-                crisp,
-            );
-
             // Large crisp countdown clock
             let clock_txt = format!(
                 "{:02}:{:02}",
@@ -4267,7 +4143,7 @@ impl UiState {
             r.draw_text(
                 &clock_txt,
                 panel_x + 14.0,
-                panel_y + 44.0,
+                panel_y + 42.0,
                 170.0,
                 52.0,
                 family,
@@ -4287,7 +4163,7 @@ impl UiState {
             let btn_h = 30.0;
             let run_rect = RectF {
                 x: panel_x + panel_w - btn_w * 2.0 - 22.0,
-                y: panel_y + panel_h - btn_h - 16.0,
+                y: panel_y + panel_h - btn_h - 14.0,
                 w: btn_w,
                 h: btn_h,
             };
@@ -4326,7 +4202,7 @@ impl UiState {
 
             let reset_rect = RectF {
                 x: panel_x + panel_w - btn_w - 14.0,
-                y: panel_y + panel_h - btn_h - 16.0,
+                y: panel_y + panel_h - btn_h - 14.0,
                 w: btn_w,
                 h: btn_h,
             };
@@ -4358,40 +4234,32 @@ impl UiState {
                 rect: reset_rect,
                 action: WidgetAction::FocusReset,
             });
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Focus);
             return;
         }
 
         if self.expanded_panel == ExpandedPanel::Shelf {
-            let panel_x = cx + pad_x;
-            let panel_y = cy + 50.0 * s;
-            let panel_w = (cw - pad_x * 2.0).max(120.0);
-            let panel_h = (ch - 64.0 * s).max(96.0);
-            r.draw_liquid_glass_panel(
-                panel_x,
-                panel_y,
-                panel_w,
-                panel_h,
-                16.0 * s,
-                accent,
-                self.config.specular_intensity,
-            );
+            let hdr_txt = tr.shelf_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(68.0, 180.0);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, true, accent);
             r.draw_text(
-                &tr.shelf_title.to_uppercase(),
-                panel_x + 14.0,
-                panel_y + 10.0,
-                180.0,
-                18.0,
+                &hdr_txt,
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
                 family,
-                10.5 * fscale,
+                10.0 * fscale,
                 700,
-                Rgba::new(1.0, 1.0, 1.0, 0.65),
-                TextAlign::Left,
+                accent,
+                TextAlign::Center,
                 crisp,
             );
             if !self.config.pinned_files.is_empty() {
                 let clr_rect = RectF {
-                    x: panel_x + panel_w - 64.0,
-                    y: panel_y + 8.0,
+                    x: art_x + hdr_w + 8.0,
+                    y: art_y + 2.0,
                     w: 52.0,
                     h: 20.0,
                 };
@@ -4425,22 +4293,36 @@ impl UiState {
                 });
             }
 
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 48.0 * s;
+            let panel_w = (cw - pad_x * 2.0).max(120.0);
+            let panel_h = (ch - 66.0 * s).max(96.0);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                accent,
+                self.config.specular_intensity,
+            );
+
             if self.config.pinned_files.is_empty() {
                 r.draw_text(
                     tr.shelf_empty,
                     panel_x + 16.0,
-                    panel_y + 34.0,
+                    panel_y + 8.0,
                     panel_w - 32.0,
-                    panel_h - 46.0,
+                    panel_h - 16.0,
                     family,
                     12.0 * fscale,
                     base_w,
-                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    Rgba::new(1.0, 1.0, 1.0, 0.66),
                     TextAlign::Center,
                     crisp,
                 );
             } else {
-                let mut ry = panel_y + 34.0;
+                let mut ry = panel_y + 10.0;
                 let row_h = 28.0;
                 for (idx, path) in self.config.pinned_files.iter().take(5).enumerate() {
                     let row_rect = RectF {
@@ -4543,11 +4425,160 @@ impl UiState {
                     ry += row_h + 6.0;
                 }
             }
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Shelf);
             return;
         }
 
+        // Media page: Album artwork + source badge + metadata + controls
+        let art_rect = RectF {
+            x: art_x,
+            y: art_y,
+            w: art_sz,
+            h: art_sz,
+        };
+        let art_hov = self.media.has_session && art_rect.contains(self.mouse_x, self.mouse_y);
+        if let Some(ref art) = self.art {
+            r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, art_r);
+            r.draw_rounded_rect(
+                art_x,
+                art_y,
+                art_sz,
+                art_sz,
+                art_r,
+                if art_hov { 1.5 } else { 1.0 },
+                if art_hov {
+                    accent.with_alpha(0.75)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.28)
+                },
+            );
+        } else {
+            r.draw_glass_pill_btn(art_x, art_y, art_sz, art_sz, art_r, art_hov, false, accent);
+            draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 13.0 * s, accent);
+        }
+        if self.media.has_session {
+            self.widgets.push(HitItem {
+                rect: art_rect,
+                action: WidgetAction::ActivateMediaSource,
+            });
+        }
+
+        // Metadata column
+        let meta_x = art_x + art_sz + 13.0;
+        let meta_w = (cw - pad_x * 2.0 - art_sz - 13.0).max(120.0);
+
+        let source_txt = if self.media.has_session {
+            if self.media.app_name.is_empty() {
+                tr.source_media.to_string()
+            } else {
+                self.media.app_name.to_uppercase()
+            }
+        } else {
+            tr.source_fallback.to_string()
+        };
+        let badge_txt_w = r
+            .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
+            .ceil();
+        let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
+        let badge_h = 19.0;
+        let badge_rect = RectF {
+            x: meta_x,
+            y: art_y,
+            w: badge_w,
+            h: badge_h,
+        };
+        let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_pill_btn(
+            meta_x,
+            art_y,
+            badge_w,
+            badge_h,
+            badge_h * 0.5,
+            badge_hov,
+            false,
+            accent,
+        );
+        r.draw_text(
+            &source_txt,
+            meta_x,
+            art_y,
+            badge_w,
+            badge_h,
+            family,
+            10.0 * fscale,
+            700,
+            accent,
+            TextAlign::Center,
+            crisp,
+        );
+        if self.media.has_session {
+            self.widgets.push(HitItem {
+                rect: badge_rect,
+                action: WidgetAction::ActivateMediaSource,
+            });
+        }
+
+        if self.media.session_count > 1 {
+            let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
+            let sw_rect = RectF {
+                x: meta_x + badge_w + 6.0,
+                y: art_y,
+                w: 34.0,
+                h: badge_h,
+            };
+            let hov = sw_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                sw_rect.x,
+                sw_rect.y,
+                sw_rect.w,
+                sw_rect.h,
+                badge_h * 0.5,
+                hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                &sw_txt,
+                sw_rect.x,
+                sw_rect.y,
+                sw_rect.w,
+                sw_rect.h,
+                family,
+                10.0 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.94),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: sw_rect,
+                action: WidgetAction::MediaSwitch,
+            });
+        }
+
+        let title = if self.media.has_session {
+            if self.media.title.is_empty() {
+                tr.now_playing
+            } else {
+                &self.media.title
+            }
+        } else {
+            tr.ready_title
+        };
+        let artist = if self.media.has_session {
+            if !self.media.artist.is_empty() {
+                self.media.artist.as_str()
+            } else if !self.media.album.is_empty() {
+                self.media.album.as_str()
+            } else {
+                tr.playing_windows
+            }
+        } else {
+            tr.ready_sub
+        };
+
         // Ping-pong horizontal marquee for long song titles & artists so NOTHING EVER gets truncated with "..."!
-        let title_avail_w = (meta_w - 128.0).max(60.0);
+        let title_avail_w = (meta_w - 96.0).max(70.0);
         let title_sz = 14.2 * fscale;
         let title_w = r.measure_text_width(title, family, title_sz, 700).ceil();
         let title_overflow = (title_w - title_avail_w + 8.0).max(0.0);
@@ -5119,6 +5150,8 @@ impl UiState {
                 }
             }
             r.pop_rect_clip();
+        } else {
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Media);
         }
     }
 
@@ -7402,11 +7435,16 @@ fn draw_visualizer_scaled(
     draw_eq_bars_scaled(r, x, mid_y, scale, playing, phase, accent);
 }
 
-fn draw_timer_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
-    r.draw_circle(cx, cy + 0.8, 5.4, 1.4, color);
-    r.draw_line(cx - 2.0, cy - 6.0, cx + 2.0, cy - 6.0, 1.4, color);
-    r.draw_line(cx, cy + 0.8, cx, cy - 2.2, 1.4, color);
-    r.draw_line(cx, cy + 0.8, cx + 2.6, cy + 2.2, 1.4, color);
+fn draw_lock_icon(r: &NativeRenderer, cx: f32, cy: f32, locked: bool, color: Rgba) {
+    // Crisp padlock body
+    r.fill_rounded_rect(cx - 4.6, cy - 0.6, 9.2, 6.6, 1.8, color);
+    // Shackle arch (closed when locked, lifted slightly right when unlocked)
+    let sh_y = if locked { cy - 0.6 } else { cy - 2.2 };
+    r.draw_line(cx - 2.6, cy - 0.6, cx - 2.6, cy - 3.6, 1.45, color);
+    r.draw_line(cx - 2.6, cy - 3.6, cx - 1.2, cy - 5.2, 1.45, color);
+    r.draw_line(cx - 1.2, cy - 5.2, cx + 1.2, cy - 5.2, 1.45, color);
+    r.draw_line(cx + 1.2, cy - 5.2, cx + 2.6, cy - 3.6, 1.45, color);
+    r.draw_line(cx + 2.6, cy - 3.6, cx + 2.6, sh_y, 1.45, color);
 }
 
 fn draw_folder_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
@@ -8370,5 +8408,37 @@ mod tests {
         );
         let dl = ui.next_deadline_us().expect("1s focus timer deadline");
         assert!(dl <= 1_050_000);
+    }
+
+    #[test]
+    fn wheel_cycles_expanded_pages_and_controls_volume_when_collapsed() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        // Collapsed pill -> wheel adjusts volume
+        let eff_collapsed = ui.on_wheel(120);
+        assert!(matches!(
+            eff_collapsed.first(),
+            Some(UiEffect::AdjustVolume(4))
+        ));
+
+        // Expanded Island -> wheel down cycles Media -> Focus -> Shelf -> Media
+        ui.expanded = true;
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+        assert!(ui.on_wheel(-120).is_empty());
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Focus);
+        assert!(ui.on_wheel(-120).is_empty());
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
+        assert!(ui.on_wheel(-120).is_empty());
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+        // Wheel up cycles backwards
+        assert!(ui.on_wheel(120).is_empty());
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
     }
 }

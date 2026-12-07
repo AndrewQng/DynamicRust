@@ -55,6 +55,7 @@ pub struct AppConfig {
     pub island_shape: String,         // "pill" | "notch" (flush top bezel)
     pub ctrl_click_through: bool,     // hold Ctrl while hovering to pass clicks through Island
     pub show_system_huds: bool,       // CapsLock/NumLock, laptop brightness, USB/Bluetooth device HUDs
+    pub lock_position: bool,          // lock Island position in place (prevent accidental drag-move)
     pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
     pub show_volume_hud: bool,
     pub ambient_glow: bool,
@@ -132,6 +133,7 @@ impl Default for AppConfig {
             island_shape: "pill".to_string(),
             ctrl_click_through: true,
             show_system_huds: true,
+            lock_position: false,
             pinned_files: Vec::new(),
             show_volume_hud: true,
             ambient_glow: true,
