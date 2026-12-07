@@ -6199,7 +6199,7 @@ fn format_clock_now(is24h: bool) -> String {
         let st: SYSTEMTIME = GetLocalTime();
         (st.wHour, st.wMinute)
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "windows"))]
     let (h, m) = unsafe {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -186,7 +186,18 @@ fn config_file_path() -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."));
         base.join("DynamicRust").join("config.json")
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let base = std::env::var("HOME")
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+            })
+            .unwrap_or_else(|_| PathBuf::from("."));
+        base.join("Rustamic").join("config.json")
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         let base = std::env::var("XDG_CONFIG_HOME")
             .ok()
