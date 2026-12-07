@@ -1,5 +1,6 @@
 use std::ffi::c_void;
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::core::{implement, IUnknown, Interface, GUID, PCWSTR, PWSTR};
@@ -9,15 +10,24 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
-    IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
-    MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
+    IAudioClient, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA,
+    DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+/// `DEVPKEY_Device_EnumeratorName` (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid 24) — equals
+/// `"BTHENUM"`, `"BTHHFENUM"`, or `"BTHLE"` for Bluetooth audio endpoints on Windows.
+const PKEY_DEVICE_ENUMERATOR_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0xA45C_254E_DF1C_4EFD_8020_67D1_46A8_50E0),
+    pid: 24,
+};
 
 /// Context GUID passed on our own SetMasterVolumeLevelScalar/SetMute calls so OnNotify
 /// can skip redundant self-triggered UI refreshes (per Microsoft Learn Core Audio guidance).
@@ -48,6 +58,7 @@ pub struct AudioDevice {
     pub name: String,
     pub is_default: bool,
     pub is_headphone: bool,
+    pub is_bluetooth: bool,
 }
 
 #[repr(C)]
@@ -119,6 +130,35 @@ fn read_friendly_name(device: &IMMDevice) -> String {
     prop.to_string()
 }
 
+fn read_is_bluetooth(device: &IMMDevice, name: &str) -> bool {
+    if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) } {
+        if let Ok(prop) = unsafe { store.GetValue(&PKEY_DEVICE_ENUMERATOR_NAME) } {
+            let enumerator = prop.to_string().to_uppercase();
+            if enumerator.starts_with("BTH") {
+                return true;
+            }
+        }
+    }
+    looks_like_bluetooth_name(name)
+}
+
+pub fn looks_like_bluetooth_name(name: &str) -> bool {
+    let l = name.to_lowercase();
+    l.contains("bluetooth")
+        || l.contains("airpods")
+        || l.contains("galaxy buds")
+        || l.contains("hands-free")
+        || l.contains("a2dp")
+        || l.contains("stereo)")
+        || l.contains("wh-1000")
+        || l.contains("wf-1000")
+        || l.contains("qc35")
+        || l.contains("qc45")
+        || l.contains("quietcomfort")
+        || l.contains("beats ")
+        || l.contains("soundcore")
+}
+
 fn looks_like_headphone(name: &str) -> bool {
     let l = name.to_lowercase();
     l.contains("headphone")
@@ -174,12 +214,14 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
                 continue;
             }
             let is_default = !default_id.is_empty() && id == default_id;
-            let is_headphone = looks_like_headphone(&name);
+            let is_bluetooth = read_is_bluetooth(&dev, &name);
+            let is_headphone = is_bluetooth || looks_like_headphone(&name);
             devices.push(AudioDevice {
                 id,
                 name,
                 is_default,
                 is_headphone,
+                is_bluetooth,
             });
         }
         // Keep active device easy to spot while preserving stable alphabetical order
@@ -478,4 +520,325 @@ pub fn start_volume_monitor(
             let _ = enumerator.UnregisterEndpointNotificationCallback(&dev_client);
         }
     });
+}
+
+/// Lock-free real-time 5-band WASAPI Loopback audio spectrum + beat detector.
+/// Completely parks its worker thread (`0.00%` CPU, `IAudioClient` stopped & dropped) whenever
+/// `set_active(false)` is called (paused, classic visualizer, or hidden).
+pub struct AudioSpectrum {
+    bands: Arc<[AtomicU32; 6]>, // [b0..b4, beat_energy] as f32::to_bits()
+    active: Arc<AtomicBool>,
+    wake_tx: Sender<()>,
+}
+
+impl AudioSpectrum {
+    pub fn start() -> Self {
+        let bands = Arc::new([
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+            AtomicU32::new(0),
+        ]);
+        let active = Arc::new(AtomicBool::new(false));
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+
+        let bands_bg = bands.clone();
+        let active_bg = active.clone();
+        let _ = std::thread::Builder::new()
+            .name("audio-fft".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || run_wasapi_loopback_fft(bands_bg, active_bg, wake_rx));
+
+        Self {
+            bands,
+            active,
+            wake_tx,
+        }
+    }
+
+    pub fn set_active(&self, want: bool) {
+        let prev = self.active.swap(want, Ordering::Relaxed);
+        if prev != want {
+            if !want {
+                for slot in self.bands.iter() {
+                    slot.store(0.0f32.to_bits(), Ordering::Relaxed);
+                }
+            }
+            let _ = self.wake_tx.send(());
+        }
+    }
+
+    /// Reads `(5 frequency bands in 0..=1, beat_energy in 0..=1)` with zero locks/allocations.
+    pub fn read(&self) -> ([f32; 5], f32) {
+        let mut out = [0.0f32; 5];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = f32::from_bits(self.bands[i].load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        }
+        let beat = f32::from_bits(self.bands[5].load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        (out, beat)
+    }
+}
+
+/// Zero-allocation 64-point Radix-2 Cooley-Tukey FFT producing 5 perceptual frequency bands + beat energy.
+fn compute_5band_spectrum(samples: &[f32; 64]) -> ([f32; 5], f32) {
+    let mut re = [0.0f32; 64];
+    let mut im = [0.0f32; 64];
+
+    for (i, &s) in samples.iter().enumerate() {
+        let w = 0.5 * (1.0 - ((2.0 * std::f32::consts::PI * i as f32) / 63.0).cos());
+        let rev = (i as u8).reverse_bits() >> 2;
+        re[rev as usize] = s * w;
+    }
+
+    let mut len = 2usize;
+    while len <= 64 {
+        let half = len / 2;
+        let angle = -2.0 * std::f32::consts::PI / len as f32;
+        for start in (0..64).step_by(len) {
+            for k in 0..half {
+                let theta = angle * k as f32;
+                let (sin_t, cos_t) = theta.sin_cos();
+                let u_re = re[start + k];
+                let u_im = im[start + k];
+                let v_re = re[start + k + half] * cos_t - im[start + k + half] * sin_t;
+                let v_im = re[start + k + half] * sin_t + im[start + k + half] * cos_t;
+                re[start + k] = u_re + v_re;
+                im[start + k] = u_im + v_im;
+                re[start + k + half] = u_re - v_re;
+                im[start + k + half] = u_im - v_im;
+            }
+        }
+        len <<= 1;
+    }
+
+    let mag = |bin: usize| -> f32 { (re[bin] * re[bin] + im[bin] * im[bin]).sqrt() / 12.0 };
+    let raw = [
+        (mag(1) * 1.15 + mag(2) * 0.95) * 0.5,
+        (mag(3) + mag(4) + mag(5)) / 3.0 * 1.15,
+        (mag(6) + mag(7) + mag(8) + mag(9) + mag(10)) / 5.0 * 1.35,
+        (mag(11) + mag(12) + mag(14) + mag(16) + mag(18)) / 5.0 * 1.6,
+        (mag(20) + mag(22) + mag(25) + mag(28) + mag(30)) / 5.0 * 1.9,
+    ];
+    let mut bands = [0.0f32; 5];
+    for (i, &v) in raw.iter().enumerate() {
+        bands[i] = ((v * 2.4).ln_1p() / 1.45).clamp(0.0, 1.0);
+    }
+    let beat = (bands[0] * 0.62 + bands[1] * 0.38).clamp(0.0, 1.0);
+    (bands, beat)
+}
+
+fn run_wasapi_loopback_fft(
+    bands_out: Arc<[AtomicU32; 6]>,
+    active: Arc<AtomicBool>,
+    wake_rx: mpsc::Receiver<()>,
+) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+
+    let mut smooth = [0.0f32; 5];
+    let mut smooth_beat = 0.0f32;
+    let mut ring = [0.0f32; 64];
+    let mut ring_idx: usize = 0;
+
+    loop {
+        if !active.load(Ordering::Relaxed) {
+            smooth = [0.0; 5];
+            smooth_beat = 0.0;
+            for slot in bands_out.iter() {
+                slot.store(0.0f32.to_bits(), Ordering::Relaxed);
+            }
+            if wake_rx.recv().is_err() {
+                break;
+            }
+            while wake_rx.try_recv().is_ok() {}
+            continue;
+        }
+
+        let stream = unsafe { open_loopback_capture() };
+        let Some((client, capture, channels, bits_per_sample, is_float, active_dev_id)) = stream
+        else {
+            let _ = wake_rx.recv_timeout(Duration::from_millis(1200));
+            continue;
+        };
+
+        let mut dev_check_ticks: u32 = 0;
+        while active.load(Ordering::Relaxed) {
+            dev_check_ticks = dev_check_ticks.wrapping_add(1);
+            if dev_check_ticks.is_multiple_of(80) {
+                let cur_id = default_render_device_id();
+                if cur_id != active_dev_id {
+                    break;
+                }
+            }
+
+            let mut got_audio = false;
+            unsafe {
+                while let Ok(pkt_frames) = capture.GetNextPacketSize() {
+                    if pkt_frames == 0 {
+                        break;
+                    }
+                    let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                    let mut num_frames: u32 = 0;
+                    let mut flags: u32 = 0;
+                    if capture
+                        .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                        || data_ptr.is_null();
+                    let ch = channels.max(1) as usize;
+                    let stride = (num_frames as usize / 64).max(1);
+                    if !silent && num_frames > 0 {
+                        got_audio = true;
+                        for f in (0..num_frames as usize).step_by(stride) {
+                            let sample = if is_float && bits_per_sample == 32 {
+                                let p = data_ptr.add(f * ch * 4) as *const f32;
+                                let mut acc = 0.0f32;
+                                for c in 0..ch.min(2) {
+                                    acc += *p.add(c);
+                                }
+                                acc / (ch.min(2) as f32)
+                            } else if bits_per_sample == 16 {
+                                let p = data_ptr.add(f * ch * 2) as *const i16;
+                                let mut acc = 0.0f32;
+                                for c in 0..ch.min(2) {
+                                    acc += (*p.add(c) as f32) / 32768.0;
+                                }
+                                acc / (ch.min(2) as f32)
+                            } else {
+                                0.0
+                            };
+                            ring[ring_idx] = sample;
+                            ring_idx = (ring_idx + 1) & 63;
+                        }
+                    }
+                    let _ = capture.ReleaseBuffer(num_frames);
+                }
+            }
+
+            if got_audio {
+                let (raw_bands, raw_beat) = compute_5band_spectrum(&ring);
+                for i in 0..5 {
+                    let target = raw_bands[i];
+                    smooth[i] = if target > smooth[i] {
+                        smooth[i] + (target - smooth[i]) * 0.68
+                    } else {
+                        smooth[i] * 0.80
+                    };
+                    bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
+                }
+                smooth_beat = if raw_beat > smooth_beat {
+                    smooth_beat + (raw_beat - smooth_beat) * 0.65
+                } else {
+                    smooth_beat * 0.82
+                };
+                bands_out[5].store(smooth_beat.to_bits(), Ordering::Relaxed);
+            } else {
+                for i in 0..5 {
+                    smooth[i] *= 0.78;
+                    bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
+                }
+                smooth_beat *= 0.78;
+                bands_out[5].store(smooth_beat.to_bits(), Ordering::Relaxed);
+            }
+
+            match wake_rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    unsafe {
+                        let _ = client.Stop();
+                    }
+                    return;
+                }
+            }
+        }
+
+        unsafe {
+            let _ = client.Stop();
+        }
+    }
+}
+
+fn default_render_device_id() -> String {
+    unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return String::new();
+        };
+        enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()
+            .map(|d| read_device_id(&d))
+            .unwrap_or_default()
+    }
+}
+
+unsafe fn open_loopback_capture(
+) -> Option<(IAudioClient, IAudioCaptureClient, u16, u16, bool, String)> {
+    let enumerator: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let device = enumerator
+        .GetDefaultAudioEndpoint(eRender, eMultimedia)
+        .ok()?;
+    let dev_id = read_device_id(&device);
+    let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+    let mix_ptr: *mut WAVEFORMATEX = client.GetMixFormat().ok()?;
+    if mix_ptr.is_null() {
+        return None;
+    }
+    let fmt = *mix_ptr;
+    let channels = fmt.nChannels;
+    let bits = fmt.wBitsPerSample;
+    let is_float = fmt.wFormatTag == 3 || (fmt.wFormatTag == 0xFFFE && bits == 32);
+
+    let init_res = client.Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_LOOPBACK,
+        300_000,
+        0,
+        mix_ptr,
+        None,
+    );
+    CoTaskMemFree(Some(mix_ptr.cast()));
+    init_res.ok()?;
+
+    let capture: IAudioCaptureClient = client.GetService().ok()?;
+    client.Start().ok()?;
+    Some((client, capture, channels, bits, is_float, dev_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fft_5band_detects_sine_wave_and_silence() {
+        let silence = [0.0f32; 64];
+        let (sb, sbeat) = compute_5band_spectrum(&silence);
+        assert!(sb.iter().all(|&v| v == 0.0));
+        assert_eq!(sbeat, 0.0);
+
+        let mut bass = [0.0f32; 64];
+        for (i, s) in bass.iter_mut().enumerate() {
+            *s = (2.0 * std::f32::consts::PI * 2.0 * i as f32 / 64.0).sin();
+        }
+        let (bb, bbeat) = compute_5band_spectrum(&bass);
+        assert!(bb[0] > 0.35, "bass band should light up: {bb:?}");
+        assert!(bbeat > 0.25, "beat energy should react to bass: {bbeat}");
+        assert!(bb[0] > bb[4], "bass should dominate treble: {bb:?}");
+    }
+
+    #[test]
+    fn bluetooth_name_heuristic_detects_wireless_headsets() {
+        assert!(looks_like_bluetooth_name("AirPods Pro (Stereo)"));
+        assert!(looks_like_bluetooth_name("Sony WH-1000XM5 Bluetooth"));
+        assert!(!looks_like_bluetooth_name("Speakers (Realtek(R) Audio)"));
+    }
 }

@@ -722,6 +722,12 @@ impl MacApp {
                         self.ui.media.browser_tab_hint.clone(),
                     );
                 }
+                UiEffect::OpenFilePath(path) => {
+                    system::open_file_path(&path);
+                }
+                UiEffect::StartFileDragOut(path) => {
+                    let _ = system::start_file_drag_out(&path);
+                }
                 UiEffect::TrimRam => {
                     self.renderer.trim_gpu_memory();
                     perf::trim_process_working_set();

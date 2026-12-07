@@ -1,9 +1,10 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::{w, PCWSTR};
+use windows::core::{implement, w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, FILETIME, HANDLE, HWND, LPARAM, RECT, WPARAM,
+    CloseHandle, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, FILETIME,
+    GENERIC_READ, HANDLE, HWND, LPARAM, RECT, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -15,8 +16,16 @@ use windows::Win32::Media::Audio::{
     eCapture, eMultimedia, AudioSessionStateActive, IAudioSessionManager2, IMMDeviceEnumerator,
     MMDeviceEnumerator,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IDataObject, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::Ole::{
+    DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::EnumProcesses;
@@ -27,13 +36,16 @@ use windows::Win32::System::Registry::{
     REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{
     CreateEventW, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, SetEvent,
     WaitForMultipleObjects, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Shell::{SHCreateDataObject, SHParseDisplayName, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, IsIconic, IsWindowVisible, PostMessageW, GWL_STYLE, WS_CAPTION, WS_THICKFRAME,
+    GetWindowTextW, IsIconic, IsWindowVisible, PostMessageW, GWL_STYLE, SW_SHOWNORMAL, WS_CAPTION,
+    WS_THICKFRAME,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -653,6 +665,126 @@ pub fn set_start_with_windows(enable: bool) -> bool {
         };
         let _ = RegCloseKey(hkey);
         ok
+    }
+}
+
+/// Queries the internal laptop LCD panel brightness (`0..=100%`) directly via `\\.\LCD`
+/// `IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS` (`<0.05 ms`, zero WMI/COM overhead).
+/// Returns `None` on desktop PCs without an internal laptop panel.
+pub fn read_laptop_brightness() -> Option<u8> {
+    const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+    #[repr(C)]
+    #[derive(Default)]
+    struct DisplayBrightness {
+        display_policy: u8,
+        ac_brightness: u8,
+        dc_brightness: u8,
+    }
+    unsafe {
+        let handle = CreateFileW(
+            w!("\\\\.\\LCD"),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?;
+        let mut db = DisplayBrightness::default();
+        let mut bytes_ret: u32 = 0;
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+            None,
+            0,
+            Some((&mut db as *mut DisplayBrightness).cast()),
+            std::mem::size_of::<DisplayBrightness>() as u32,
+            Some(&mut bytes_ret),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || bytes_ret < 3 {
+            return None;
+        }
+        // display_policy bit 1 = AC, bit 2 = DC
+        let val = if (db.display_policy & 0x02) != 0 && (db.display_policy & 0x01) == 0 {
+            db.dc_brightness
+        } else {
+            db.ac_brightness
+        };
+        Some(val.min(100))
+    }
+}
+
+/// Opens a file or folder path using the default Windows Shell handler.
+pub fn open_file_path(path: &str) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[implement(IDropSource)]
+struct ShelfDropSource;
+
+impl IDropSource_Impl for ShelfDropSource_Impl {
+    fn QueryContinueDrag(
+        &self,
+        fescape_pressed: BOOL,
+        grf_key_state: MODIFIERKEYS_FLAGS,
+    ) -> windows::core::HRESULT {
+        if fescape_pressed.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if (grf_key_state.0 & MK_LBUTTON.0) == 0 {
+            return DRAGDROP_S_DROP;
+        }
+        S_OK
+    }
+
+    fn GiveFeedback(&self, _dw_effect: DROPEFFECT) -> windows::core::HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+/// Initiates a native Windows Shell OLE drag-and-drop operation for a pinned file so users can
+/// drag files out of the Island File Shelf straight into Discord, Zalo, Chrome, or Explorer.
+pub fn start_file_drag_out(path: &str) -> bool {
+    if path.trim().is_empty() || !std::path::Path::new(path).exists() {
+        return false;
+    }
+    let mut wide: Vec<u16> = path.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        let mut pidl = std::ptr::null_mut();
+        if SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut pidl, 0, None).is_err()
+            || pidl.is_null()
+        {
+            return false;
+        }
+        let pidl_const = pidl as *const _;
+        let data_obj: Result<IDataObject, _> = SHCreateDataObject(None, Some(&[pidl_const]), None);
+        CoTaskMemFree(Some(pidl.cast()));
+        let Ok(obj) = data_obj else {
+            return false;
+        };
+        let src: IDropSource = ShelfDropSource.into();
+        let mut effect = DROPEFFECT(0);
+        let hr = DoDragDrop(&obj, &src, DROPEFFECT_COPY | DROPEFFECT_LINK, &mut effect);
+        hr == DRAGDROP_S_DROP || hr == S_OK
     }
 }
 

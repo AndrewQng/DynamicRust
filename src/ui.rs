@@ -34,12 +34,31 @@ pub enum StudioTab {
     Island,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub enum SystemHudKind {
+    CapsLock(bool),
+    NumLock(bool),
+    Brightness(u8),
+    DeviceConnected(String),
+    DeviceDisconnected(String),
+    FocusComplete,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExpandedPanel {
+    Media,
+    Focus,
+    Shelf,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FieldId {
     TargetFps,
     AnimSpeed,
     LyricsTransSpeed,
     LyricsOffset,
+    LyricsBtOffset,
     FontScale,
     FontWeight,
     GlassOpacity,
@@ -58,6 +77,7 @@ pub enum SliderId {
     AnimSpeed,
     LyricsTransSpeed,
     LyricsOffset,
+    LyricsBtOffset,
     FontScale,
     FontWeight,
     GlassOpacity,
@@ -105,6 +125,21 @@ pub enum WidgetAction {
     ToggleLyricsDynamicWidth,
     SetLyricsAlign(&'static str),
     SetLyricsTransition(&'static str),
+    ToggleAutoBtLyricsOffset,
+    SetVisualizerStyle(&'static str),
+    SetProgressStyle(&'static str),
+    SetIslandShape(&'static str),
+    ToggleCtrlClickThrough,
+    ToggleSystemHuds,
+    ToggleFocusPanel,
+    ToggleShelfPanel,
+    FocusToggleRun,
+    FocusReset,
+    FocusSetMinutes(u32),
+    ShelfOpenFile(usize),
+    ShelfDragFile(usize),
+    ShelfRemoveFile(usize),
+    ShelfClearAll,
     ToggleClock,
     ToggleClock24h,
     ToggleSysStats,
@@ -148,12 +183,16 @@ pub enum UiEffect {
         app_match_hint: String,
     },
     ActivateMediaSource,
+    OpenFilePath(String),
+    StartFileDragOut(String),
     TrimRam,
     ResetConfig,
 }
 
 #[derive(Default)]
 struct IdleTextMetrics {
+    focus_str: Option<String>,
+    focus_w: f32,
     clk_str: Option<String>,
     clk_w: f32,
     bat_str: Option<String>,
@@ -205,6 +244,16 @@ pub struct UiState {
     pub expand_up: bool,
     pub anchor_align: u8, // 0 = left, 1 = center, 2 = right
     pub eq_phase: f32,
+    pub wavy_phase: f32,
+    pub spectrum_bands: [f32; 5],
+    pub spectrum_beat: f32,
+    pub ctrl_passthrough: bool,
+    pub system_hud: Option<(SystemHudKind, Instant)>,
+    pub expanded_panel: ExpandedPanel,
+    pub focus_total_secs: u32,
+    pub focus_rem_secs: u32,
+    pub focus_running: bool,
+    pub focus_last_tick: Instant,
     pub idle_measured_w: f32,
     idle_width_sig: u64,
     idle_metrics: IdleTextMetrics,
@@ -301,6 +350,16 @@ impl UiState {
             expand_up: false,
             anchor_align: 1,
             eq_phase: 0.0,
+            wavy_phase: 0.0,
+            spectrum_bands: [0.0; 5],
+            spectrum_beat: 0.0,
+            ctrl_passthrough: false,
+            system_hud: None,
+            expanded_panel: ExpandedPanel::Media,
+            focus_total_secs: 25 * 60,
+            focus_rem_secs: 25 * 60,
+            focus_running: false,
+            focus_last_tick: Instant::now(),
             idle_measured_w: 170.0,
             idle_width_sig: 0,
             idle_metrics: IdleTextMetrics::default(),
@@ -361,12 +420,127 @@ impl UiState {
         s
     }
 
+    pub fn is_notch_mode(&self) -> bool {
+        self.config.island_shape == "notch" && !self.expand_up
+    }
+
     pub fn capsule_y(&self, h: f32) -> f32 {
         if self.expand_up {
             (CANVAS_H - BOTTOM_PAD - h).max(12.0)
+        } else if self.is_notch_mode() {
+            0.0
         } else {
             12.0
         }
+    }
+
+    pub fn is_bluetooth_output_active(&self) -> bool {
+        self.audio_devices
+            .iter()
+            .any(|d| d.is_default && d.is_bluetooth)
+    }
+
+    pub fn effective_lyrics_offset(&self) -> f64 {
+        if self.config.auto_bt_lyrics_offset && self.is_bluetooth_output_active() {
+            self.config.lyrics_bt_offset_secs as f64
+        } else {
+            self.config.lyrics_offset_secs as f64
+        }
+    }
+
+    pub fn show_system_hud(&self) -> bool {
+        !self.expanded
+            && !self.show_vol_hud()
+            && self
+                .system_hud
+                .as_ref()
+                .map(|(_, until)| Instant::now() < *until)
+                .unwrap_or(false)
+    }
+
+    pub fn on_system_hud(&mut self, kind: SystemHudKind) {
+        if !self.config.show_system_huds && !matches!(kind, SystemHudKind::FocusComplete) {
+            return;
+        }
+        let dur_ms = match kind {
+            SystemHudKind::FocusComplete
+            | SystemHudKind::DeviceConnected(_)
+            | SystemHudKind::DeviceDisconnected(_) => 2400,
+            SystemHudKind::CapsLock(_)
+            | SystemHudKind::NumLock(_)
+            | SystemHudKind::Brightness(_) => 1500,
+        };
+        self.system_hud = Some((
+            kind,
+            Instant::now() + std::time::Duration::from_millis(dur_ms),
+        ));
+        self.dirty = true;
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn on_files_dropped(&mut self, paths: Vec<String>) -> Vec<UiEffect> {
+        let mut changed = false;
+        for path in paths {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let exists = self
+                .config
+                .pinned_files
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(trimmed));
+            if !exists {
+                self.config.pinned_files.insert(0, trimmed.to_string());
+                if self.config.pinned_files.len() > 12 {
+                    self.config.pinned_files.truncate(12);
+                }
+                changed = true;
+            }
+        }
+        self.expanded = true;
+        self.settings_open = false;
+        self.audio_picker_open = false;
+        self.expanded_panel = ExpandedPanel::Shelf;
+        self.dirty = true;
+        if changed {
+            vec![UiEffect::SaveConfig]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn wants_live_spectrum(&self) -> bool {
+        self.media.has_session
+            && self.media.is_playing
+            && self.config.visualizer_style != "classic"
+            && ((self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media)
+                || (!self.expanded
+                    && !self.show_vol_hud()
+                    && !self.show_system_hud()
+                    && !self.show_notif_banner()
+                    && self.config.show_media_in_idle
+                    && !self.is_lyric_pill_active()))
+    }
+
+    fn karaoke_progress(&self) -> f32 {
+        let Some(idx) = self.lyric_line_idx else {
+            return 1.0;
+        };
+        let Some(cur_line) = self.lyrics.lines.get(idx) else {
+            return 1.0;
+        };
+        let next_time = self
+            .lyrics
+            .lines
+            .iter()
+            .skip(idx + 1)
+            .find(|l| !l.text.trim().is_empty())
+            .map(|l| l.time_secs)
+            .unwrap_or(cur_line.time_secs + 4.0);
+        let span = (next_time - cur_line.time_secs).clamp(1.0, 12.0);
+        let eff_pos = self.display_pos_secs + self.effective_lyrics_offset();
+        ((eff_pos - cur_line.time_secs) / span).clamp(0.0, 1.0) as f32
     }
 
     fn is_taskbar_docked(&self) -> bool {
@@ -413,6 +587,7 @@ impl UiState {
     pub fn show_notif_banner(&self) -> bool {
         !self.expanded
             && !self.show_vol_hud()
+            && !self.show_system_hud()
             && self.active_notif.is_some()
             && self
                 .notif_until
@@ -493,7 +668,7 @@ impl UiState {
         if !want_lyrics {
             return;
         }
-        let offset = self.config.lyrics_offset_secs as f64;
+        let offset = self.effective_lyrics_offset();
         let expected_key = format!("{}|{}", self.media.title.trim(), self.media.artist.trim());
         let (next_idx, next_text, is_real) =
             if self.lyrics.status == LyricStatus::Ready && self.lyrics.track_key == expected_key {
@@ -561,28 +736,45 @@ impl UiState {
             // Keep Studio at crisp 1.0x so controls never shrink or clip
             (536.0, 412.0, 26.0)
         } else if self.show_now_playing() {
-            let lyrics_extra = if self.has_expanded_lyrics() {
-                92.0 * scale
-            } else {
-                0.0
+            let w = (444.0 * scale).min(CANVAS_W - 16.0);
+            let h = match self.expanded_panel {
+                ExpandedPanel::Focus => 186.0 * scale,
+                ExpandedPanel::Shelf => {
+                    if self.config.pinned_files.is_empty() {
+                        164.0 * scale
+                    } else {
+                        let rows = self.config.pinned_files.len().clamp(1, 5) as f32;
+                        (88.0 + rows * 34.0) * scale
+                    }
+                }
+                ExpandedPanel::Media => {
+                    let lyrics_extra = if self.has_expanded_lyrics() {
+                        92.0 * scale
+                    } else {
+                        0.0
+                    };
+                    let base_h = 164.0 * scale + lyrics_extra;
+                    let picker_extra = if self.audio_picker_open {
+                        let count = self.audio_devices.len().clamp(1, 5) as f32;
+                        34.0 + count * 34.0 + 10.0
+                    } else {
+                        0.0
+                    };
+                    base_h + picker_extra
+                }
             };
-            let base_h = 164.0 * scale + lyrics_extra;
-            let picker_extra = if self.audio_picker_open {
-                let count = self.audio_devices.len().clamp(1, 5) as f32;
-                34.0 + count * 34.0 + 10.0
-            } else {
-                0.0
-            };
-            (
-                (444.0 * scale).min(CANVAS_W - 16.0),
-                (base_h + picker_extra).min(CANVAS_H - 16.0),
-                26.0 * scale,
-            )
+            (w, h.min(CANVAS_H - 16.0), 26.0 * scale)
         } else if self.show_vol_hud() {
             (
                 (288.0 * scale).min(CANVAS_W - 16.0),
                 (46.0 * scale).min(CANVAS_H - 16.0),
                 23.0 * scale,
+            )
+        } else if self.show_system_hud() {
+            (
+                (276.0 * scale).min(CANVAS_W - 16.0),
+                (44.0 * scale).min(CANVAS_H - 16.0),
+                22.0 * scale,
             )
         } else if self.show_notif_banner() {
             (
@@ -687,8 +879,25 @@ impl UiState {
         let lyric_mode = !self.expanded && self.is_lyric_pill_active();
         let eq_active = self.media.has_session
             && self.media.is_playing
-            && (self.show_now_playing()
-                || (!self.expanded && self.config.show_media_in_idle && !lyric_mode));
+            && ((self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media)
+                || (!self.expanded
+                    && !self.show_vol_hud()
+                    && !self.show_system_hud()
+                    && !self.show_notif_banner()
+                    && self.config.show_media_in_idle
+                    && !lyric_mode));
+
+        let karaoke_active = lyric_mode
+            && self.lyric_is_real
+            && self.media.is_playing
+            && self.config.lyrics_idle_lines.clamp(1, 3) == 1
+            && self.config.lyrics_transition == "karaoke";
+
+        let wavy_active = self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Media
+            && self.media.has_session
+            && self.media.is_playing
+            && self.config.progress_style == "wavy";
 
         let lyric_animating = (lyric_mode
             && (self.lyric_anim < 0.999
@@ -698,13 +907,20 @@ impl UiState {
                         .duration_since(self.lyric_line_started_at)
                         .as_secs_f32()
                         >= 0.65)))
-            || (self.show_now_playing() && self.has_expanded_lyrics() && self.lyric_anim < 0.999);
+            || (self.show_now_playing()
+                && self.expanded_panel == ExpandedPanel::Media
+                && self.has_expanded_lyrics()
+                && self.lyric_anim < 0.999);
 
-        let title_marquee_active = (self.show_now_playing() && self.title_has_overflow)
+        let title_marquee_active = (self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Media
+            && self.title_has_overflow)
             || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5);
 
         self.is_spring_moving()
             || eq_active
+            || karaoke_active
+            || wavy_active
             || lyric_animating
             || title_marquee_active
             || self.focused_field.is_some()
@@ -726,6 +942,10 @@ impl UiState {
         consider(self.hover_open_at);
         consider(self.collapse_at);
         consider(self.volume_hud_until);
+        consider(self.system_hud.as_ref().map(|(_, t)| *t));
+        if self.focus_running {
+            consider(Some(self.focus_last_tick + std::time::Duration::from_secs(1)));
+        }
         if !self.hovered {
             consider(self.notif_until);
         }
@@ -735,7 +955,7 @@ impl UiState {
         if !self.expanded && self.is_lyric_pill_active() {
             let expected_key = format!("{}|{}", self.media.title.trim(), self.media.artist.trim());
             if self.lyrics.status == LyricStatus::Ready && self.lyrics.track_key == expected_key {
-                let offset = self.config.lyrics_offset_secs as f64;
+                let offset = self.effective_lyrics_offset();
                 let rate = self.media.effective_rate();
                 let elapsed = now.duration_since(self.last_pos_tick).as_secs_f64();
                 let est_pos = self.estimate_pos_at(now, elapsed, rate);
@@ -818,7 +1038,17 @@ impl UiState {
             16_666 // 60Hz silky horizontal marquee scroll (long titles/artists or fallback title)
         } else if self.media.has_session && self.media.is_playing {
             if self.expanded {
-                33_333 // 30Hz smooth EQ when expanded
+                if self.wants_live_spectrum() {
+                    25_000 // 40Hz crisp live WASAPI FFT visualizer & wavy progress
+                } else {
+                    33_333 // 30Hz smooth EQ/wavy when expanded
+                }
+            } else if (self.is_lyric_pill_active()
+                && self.config.lyrics_idle_lines.clamp(1, 3) == 1
+                && self.config.lyrics_transition == "karaoke")
+                || self.wants_live_spectrum()
+            {
+                33_333 // 30Hz silky low-GPU karaoke sweep or live WASAPI spectrum in collapsed pill
             } else {
                 50_000 // 20Hz ultra-low-GPU EQ when collapsed pill
             }
@@ -922,6 +1152,29 @@ impl UiState {
             }
         }
 
+        // System HUD auto-dismiss (Caps/NumLock, Brightness, Bluetooth/USB, Focus complete)
+        if let Some((_, until)) = self.system_hud {
+            if now >= until {
+                self.system_hud = None;
+                self.dirty = true;
+            }
+        }
+
+        // Pomodoro Focus Timer (event-driven 1Hz tick — zero GPU spin when idle!)
+        if self.focus_running {
+            let elapsed_secs = now.duration_since(self.focus_last_tick).as_secs() as u32;
+            if elapsed_secs >= 1 {
+                self.focus_last_tick += std::time::Duration::from_secs(elapsed_secs as u64);
+                self.focus_rem_secs = self.focus_rem_secs.saturating_sub(elapsed_secs);
+                self.dirty = true;
+                if self.focus_rem_secs == 0 {
+                    self.focus_running = false;
+                    self.focus_rem_secs = self.focus_total_secs;
+                    self.on_system_hud(SystemHudKind::FocusComplete);
+                }
+            }
+        }
+
         // Notification banner auto-dismiss (pauses while hovered so user can read/click!)
         if let Some(until) = self.notif_until {
             if !self.hovered && now >= until {
@@ -967,9 +1220,10 @@ impl UiState {
             self.title_marquee_secs = 0.0;
         }
 
-        // Equalizer phase
+        // Equalizer & wavy progress bar phases
         if self.media.has_session && self.media.is_playing {
             self.eq_phase = (self.eq_phase + dt * 6.5) % (std::f32::consts::TAU * 100.0);
+            self.wavy_phase = (self.wavy_phase + dt * 5.2) % (std::f32::consts::TAU * 100.0);
         }
 
         // Critically-damped exponential spring interpolation (identically silky at 60Hz..360Hz!)
@@ -1341,6 +1595,90 @@ impl UiState {
                     self.config.lyrics_transition = mode.to_string();
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::ToggleAutoBtLyricsOffset => {
+                    self.config.auto_bt_lyrics_offset = !self.config.auto_bt_lyrics_offset;
+                    self.sync_active_lyric(Instant::now(), 0.0);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetVisualizerStyle(style) => {
+                    self.config.visualizer_style = style.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetProgressStyle(style) => {
+                    self.config.progress_style = style.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetIslandShape(shape) => {
+                    self.config.island_shape = shape.to_string();
+                    self.capsule_rect.y = self.capsule_y(self.cur_h);
+                    effects.push(UiEffect::SaveConfig);
+                    effects.push(UiEffect::RepositionWindow);
+                }
+                WidgetAction::ToggleCtrlClickThrough => {
+                    self.config.ctrl_click_through = !self.config.ctrl_click_through;
+                    if !self.config.ctrl_click_through {
+                        self.ctrl_passthrough = false;
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleSystemHuds => {
+                    self.config.show_system_huds = !self.config.show_system_huds;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleFocusPanel => {
+                    self.audio_picker_open = false;
+                    self.expanded_panel = if self.expanded_panel == ExpandedPanel::Focus {
+                        ExpandedPanel::Media
+                    } else {
+                        ExpandedPanel::Focus
+                    };
+                }
+                WidgetAction::ToggleShelfPanel => {
+                    self.audio_picker_open = false;
+                    self.expanded_panel = if self.expanded_panel == ExpandedPanel::Shelf {
+                        ExpandedPanel::Media
+                    } else {
+                        ExpandedPanel::Shelf
+                    };
+                }
+                WidgetAction::FocusToggleRun => {
+                    self.focus_running = !self.focus_running;
+                    self.focus_last_tick = Instant::now();
+                }
+                WidgetAction::FocusReset => {
+                    self.focus_running = false;
+                    self.focus_rem_secs = self.focus_total_secs;
+                    self.focus_last_tick = Instant::now();
+                }
+                WidgetAction::FocusSetMinutes(mins) => {
+                    let secs = mins.clamp(1, 120) * 60;
+                    self.focus_total_secs = secs;
+                    self.focus_rem_secs = secs;
+                    self.focus_running = false;
+                    self.focus_last_tick = Instant::now();
+                }
+                WidgetAction::ShelfOpenFile(idx) => {
+                    if let Some(p) = self.config.pinned_files.get(idx).cloned() {
+                        effects.push(UiEffect::OpenFilePath(p));
+                    }
+                }
+                WidgetAction::ShelfDragFile(idx) => {
+                    if let Some(p) = self.config.pinned_files.get(idx).cloned() {
+                        effects.push(UiEffect::StartFileDragOut(p));
+                    }
+                }
+                WidgetAction::ShelfRemoveFile(idx) => {
+                    if idx < self.config.pinned_files.len() {
+                        self.config.pinned_files.remove(idx);
+                        effects.push(UiEffect::SaveConfig);
+                    }
+                }
+                WidgetAction::ShelfClearAll => {
+                    if !self.config.pinned_files.is_empty() {
+                        self.config.pinned_files.clear();
+                        effects.push(UiEffect::SaveConfig);
+                    }
+                }
                 WidgetAction::ToggleClock => {
                     self.config.show_clock = !self.config.show_clock;
                     effects.push(UiEffect::SaveConfig);
@@ -1429,6 +1767,7 @@ impl UiState {
                 SliderId::AnimSpeed
                     | SliderId::LyricsTransSpeed
                     | SliderId::LyricsOffset
+                    | SliderId::LyricsBtOffset
                     | SliderId::FontScale
                     | SliderId::FontWeight
                     | SliderId::GlassOpacity
@@ -1495,7 +1834,7 @@ impl UiState {
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
-            FieldId::LyricsOffset => {
+            FieldId::LyricsOffset | FieldId::LyricsBtOffset => {
                 (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+')
                     && self.edit_buffer.len() < 6
             }
@@ -1564,6 +1903,11 @@ impl UiState {
                 self.config.lyrics_offset_secs = ((val * 10.0).round() / 10.0).clamp(-5.0, 5.0);
                 self.sync_active_lyric(Instant::now(), 0.0);
             }
+            SliderId::LyricsBtOffset => {
+                self.config.lyrics_bt_offset_secs =
+                    ((val * 10.0).round() / 10.0).clamp(-5.0, 5.0);
+                self.sync_active_lyric(Instant::now(), 0.0);
+            }
             SliderId::FontScale => {
                 self.config.font_scale = (val.round() / 100.0).clamp(0.85, 1.35);
             }
@@ -1609,6 +1953,7 @@ impl UiState {
             FieldId::AnimSpeed => format!("{:.2}", self.config.animation_speed),
             FieldId::LyricsTransSpeed => format!("{:.2}", self.config.lyrics_transition_speed),
             FieldId::LyricsOffset => format!("{:.1}", self.config.lyrics_offset_secs),
+            FieldId::LyricsBtOffset => format!("{:.1}", self.config.lyrics_bt_offset_secs),
             FieldId::FontScale => format!("{}", (self.config.font_scale * 100.0).round() as u32),
             FieldId::FontWeight => self.config.font_weight.to_string(),
             FieldId::GlassOpacity => {
@@ -1661,6 +2006,15 @@ impl UiState {
             FieldId::LyricsOffset => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.lyrics_offset_secs =
+                        ((v * 10.0).round() / 10.0).clamp(-60.0, 60.0);
+                    self.sync_active_lyric(Instant::now(), 0.0);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::LyricsBtOffset => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.lyrics_bt_offset_secs =
                         ((v * 10.0).round() / 10.0).clamp(-60.0, 60.0);
                     self.sync_active_lyric(Instant::now(), 0.0);
                 } else {
@@ -1792,6 +2146,8 @@ impl UiState {
                 ^ ((self.stats.cpu_percent as u64) << 36)
                 ^ ((self.stats.ram_percent as u64) << 28)
                 ^ ((self.live_fps as u64) << 20)
+                ^ ((self.focus_running as u64) << 19)
+                ^ ((if self.focus_running { self.focus_rem_secs } else { 0 } as u64) << 13)
                 ^ (((self.config.scale * 100.0).round() as u64) << 12)
                 ^ (((self.config.font_scale * 100.0).round() as u64) << 4)
                 ^ (self.config.font_family.len() as u64)
@@ -1855,23 +2211,45 @@ impl UiState {
                 (None, 0.0)
             };
 
-        // Sync real-time DWM GPU Gaussian-blurred backdrop strictly to our morphing capsule!
-        r.sync_backdrop(cx, cy, cw, ch, cr, &self.config.glass_preset, 1.0);
+        let notch = self.is_notch_mode();
+        let pass_mul = if self.ctrl_passthrough { 0.42 } else { 1.0 };
+        let (cap_y, cap_h) = if notch {
+            (cy - cr, ch + cr)
+        } else {
+            (cy, ch)
+        };
 
-        r.draw_liquid_capsule(
+        // Sync real-time DWM GPU Gaussian-blurred backdrop strictly to our morphing capsule!
+        r.sync_backdrop(
             cx,
-            cy,
+            cap_y,
             cw,
-            ch,
+            cap_h,
             cr,
             &self.config.glass_preset,
-            self.config.glass_opacity,
-            self.config.specular_intensity,
-            self.config.shadow_intensity,
+            pass_mul,
+        );
+
+        if notch {
+            r.push_rect_clip(0.0, 0.0, CANVAS_W, CANVAS_H);
+        }
+        r.draw_liquid_capsule(
+            cx,
+            cap_y,
+            cw,
+            cap_h,
+            cr,
+            &self.config.glass_preset,
+            self.config.glass_opacity * pass_mul,
+            self.config.specular_intensity * pass_mul,
+            self.config.shadow_intensity * pass_mul,
             self.show_studio(),
             ambient_art,
-            ambient_opacity,
+            ambient_opacity * pass_mul,
         );
+        if notch {
+            r.pop_rect_clip();
+        }
 
         // Clip interior cleanly inside capsule bounds
         r.push_rect_clip(cx + 2.0, cy + 2.0, (cw - 4.0).max(1.0), (ch - 4.0).max(1.0));
@@ -1882,6 +2260,8 @@ impl UiState {
             self.render_now_playing(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         } else if self.show_vol_hud() && cw > 210.0 {
             self.render_volume_hud(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
+        } else if self.show_system_hud() && cw > 180.0 {
+            self.render_system_hud(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
         } else if self.show_notif_banner() && ch > 54.0 {
             self.render_notif_banner(r, cx, cy, cw, ch, &family, fscale, base_w, crisp);
         } else {
@@ -2233,7 +2613,9 @@ impl UiState {
         let has_bat = self.config.show_battery && self.stats.has_battery;
         let has_priv =
             self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
-        let has_right = self.config.show_clock
+        let has_focus = self.focus_running;
+        let has_right = has_focus
+            || self.config.show_clock
             || has_bat
             || self.config.show_sys_stats
             || self.config.show_fps_overlay
@@ -2248,6 +2630,20 @@ impl UiState {
         } else {
             0.0
         };
+
+        let focus_str = if has_focus {
+            Some(format!(
+                "{:02}:{:02}",
+                self.focus_rem_secs / 60,
+                self.focus_rem_secs % 60
+            ))
+        } else {
+            None
+        };
+        let focus_w = focus_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, &family, 12.2 * fscale, 700).ceil() + 12.0 * s)
+            .unwrap_or(0.0);
 
         let clk_str = if self.config.show_clock {
             Some(format_clock_now(self.config.clock_24h))
@@ -2299,7 +2695,14 @@ impl UiState {
 
         let mut right_w = 0.0f32;
         let mut r_items = 0;
+        if focus_w > 0.0 {
+            right_w += focus_w;
+            r_items += 1;
+        }
         if clk_w > 0.0 {
+            if r_items > 0 {
+                right_w += 8.0 * s;
+            }
             right_w += clk_w;
             r_items += 1;
         }
@@ -2332,6 +2735,8 @@ impl UiState {
         }
 
         self.idle_metrics = IdleTextMetrics {
+            focus_str,
+            focus_w,
             clk_str,
             clk_w,
             bat_str,
@@ -2385,7 +2790,8 @@ impl UiState {
         let has_bat = self.config.show_battery && self.stats.has_battery;
         let has_priv =
             self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
-        let has_right = self.config.show_clock
+        let has_right = self.focus_running
+            || self.config.show_clock
             || has_bat
             || self.config.show_sys_stats
             || self.config.show_fps_overlay
@@ -2757,6 +3163,62 @@ impl UiState {
                         r.pop_rect_clip();
                     }
                 }
+                "karaoke" => {
+                    if !self.lyric_cache_cur.lines.is_empty() {
+                        // Dim base layer for unsung portion
+                        draw_wrapped_block(
+                            r,
+                            &self.lyric_cache_cur,
+                            tx,
+                            cy,
+                            tw,
+                            ch,
+                            family,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.36),
+                            lyr_align,
+                            crisp,
+                        );
+                        // Bright accent-tinted highlight swept left-to-right synced to sentence duration!
+                        let kp = self.karaoke_progress();
+                        let max_lw = self
+                            .lyric_cache_cur
+                            .widths
+                            .iter()
+                            .copied()
+                            .fold(0.0f32, f32::max)
+                            .min(tw);
+                        let line_left = match lyr_align {
+                            TextAlign::Left => tx,
+                            TextAlign::Right => tx + (tw - max_lw).max(0.0),
+                            TextAlign::Center => tx + ((tw - max_lw) * 0.5).max(0.0),
+                        };
+                        let lit_w = (max_lw * kp).max(0.0);
+                        if lit_w > 0.5 {
+                            let glow_col = Rgba::new(
+                                (0.78 + accent.r * 0.22).min(1.0),
+                                (0.78 + accent.g * 0.22).min(1.0),
+                                (0.78 + accent.b * 0.22).min(1.0),
+                                base_alpha,
+                            );
+                            r.push_rect_clip(line_left, cy + 2.0, lit_w, (ch - 4.0).max(1.0));
+                            draw_wrapped_block(
+                                r,
+                                &self.lyric_cache_cur,
+                                tx,
+                                cy,
+                                tw,
+                                ch,
+                                family,
+                                600,
+                                glow_col,
+                                lyr_align,
+                                crisp,
+                            );
+                            r.pop_rect_clip();
+                        }
+                    }
+                }
                 _ => {
                     // Default "fade": silky zero-jitter pure crossfade!
                     if t < 0.999 && !self.lyric_cache_prev_anim.lines.is_empty() {
@@ -2798,6 +3260,9 @@ impl UiState {
             return;
         }
 
+        let viz_style = self.config.visualizer_style.clone();
+        let spec_bands = self.spectrum_bands;
+        let spec_beat = self.spectrum_beat;
         let draw_media_group = |r: &mut NativeRenderer,
                                 start_x: f32,
                                 art: Option<&DecodedArt>,
@@ -2817,13 +3282,16 @@ impl UiState {
                 );
                 draw_music_icon(r, start_x + thumb_sz * 0.5, mid_y, 5.5 * s, accent);
             }
-            draw_eq_bars_scaled(
+            draw_visualizer_scaled(
                 r,
                 start_x + thumb_sz + media_gap,
                 mid_y,
                 s,
                 is_playing,
                 eq_phase,
+                &viz_style,
+                &spec_bands,
+                spec_beat,
                 accent,
             );
         };
@@ -2833,6 +3301,34 @@ impl UiState {
         let m = &self.idle_metrics;
 
         let draw_right_group = |r: &mut NativeRenderer, mut rx: f32| {
+            if let Some(ref f_txt) = m.focus_str {
+                let bh = (18.0 * s).min(ch - 8.0).max(14.0);
+                let by = mid_y - bh * 0.5;
+                r.fill_rounded_rect(rx, by, m.focus_w, bh, bh * 0.5, accent.with_alpha(0.24));
+                r.draw_rounded_rect(
+                    rx,
+                    by,
+                    m.focus_w,
+                    bh,
+                    bh * 0.5,
+                    1.0,
+                    accent.with_alpha(0.65),
+                );
+                r.draw_text(
+                    f_txt,
+                    rx,
+                    by,
+                    m.focus_w,
+                    bh,
+                    family,
+                    11.5 * eff_fscale,
+                    700,
+                    accent,
+                    TextAlign::Center,
+                    crisp,
+                );
+                rx += m.focus_w + 8.0 * s;
+            }
             if let Some(ref clk) = m.clk_str {
                 r.draw_text(
                     clk,
@@ -3046,6 +3542,183 @@ impl UiState {
             TextAlign::Right,
             crisp,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_system_hud(
+        &mut self,
+        r: &mut NativeRenderer,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+    ) {
+        let Some((ref kind, _)) = self.system_hud else {
+            return;
+        };
+        let tr = i18n::tr(Lang::from_code(&self.config.language));
+        let mid_y = cy + ch * 0.5;
+        let icon_x = cx + 22.0;
+
+        match kind {
+            SystemHudKind::Brightness(pct) => {
+                // Crisp sun icon + sleek brightness bar + %
+                let sun_col = Rgba::u8(250, 204, 21, 0.98);
+                r.fill_circle(icon_x, mid_y, 4.2, sun_col);
+                for i in 0..8 {
+                    let ang = i as f32 * std::f32::consts::FRAC_PI_4;
+                    r.draw_line(
+                        icon_x + ang.cos() * 6.0,
+                        mid_y + ang.sin() * 6.0,
+                        icon_x + ang.cos() * 8.2,
+                        mid_y + ang.sin() * 8.2,
+                        1.4,
+                        sun_col,
+                    );
+                }
+                let track = RectF {
+                    x: cx + 44.0,
+                    y: mid_y - 10.0,
+                    w: (cw - 102.0).max(40.0),
+                    h: 20.0,
+                };
+                draw_slider(r, track, (*pct as f32 / 100.0).clamp(0.0, 1.0), sun_col);
+                r.draw_text(
+                    &format!("{pct}%"),
+                    cx + cw - 54.0,
+                    cy,
+                    42.0,
+                    ch,
+                    family,
+                    12.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    TextAlign::Right,
+                    crisp,
+                );
+            }
+            SystemHudKind::CapsLock(on) | SystemHudKind::NumLock(on) => {
+                let is_caps = matches!(kind, SystemHudKind::CapsLock(_));
+                let col = if *on {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.55)
+                };
+                r.fill_rounded_rect(
+                    icon_x - 10.0,
+                    mid_y - 9.0,
+                    20.0,
+                    18.0,
+                    5.0,
+                    col.with_alpha(if *on { 0.25 } else { 0.12 }),
+                );
+                r.draw_rounded_rect(
+                    icon_x - 10.0,
+                    mid_y - 9.0,
+                    20.0,
+                    18.0,
+                    5.0,
+                    1.2,
+                    col.with_alpha(0.85),
+                );
+                r.draw_text(
+                    if is_caps { "A" } else { "1" },
+                    icon_x - 10.0,
+                    mid_y - 9.0,
+                    20.0,
+                    18.0,
+                    family,
+                    10.5 * fscale,
+                    700,
+                    col,
+                    TextAlign::Center,
+                    crisp,
+                );
+                let title = if is_caps { "Caps Lock" } else { "Num Lock" };
+                r.draw_text(
+                    title,
+                    cx + 42.0,
+                    cy,
+                    (cw - 106.0).max(60.0),
+                    ch,
+                    family,
+                    12.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    TextAlign::Left,
+                    crisp,
+                );
+                let state_txt = if *on { "ON" } else { "OFF" };
+                let badge_w = 40.0;
+                let badge_x = cx + cw - badge_w - 14.0;
+                r.fill_rounded_rect(
+                    badge_x,
+                    mid_y - 10.0,
+                    badge_w,
+                    20.0,
+                    10.0,
+                    col.with_alpha(if *on { 0.28 } else { 0.12 }),
+                );
+                r.draw_text(
+                    state_txt,
+                    badge_x,
+                    mid_y - 10.0,
+                    badge_w,
+                    20.0,
+                    family,
+                    10.5 * fscale,
+                    700,
+                    col,
+                    TextAlign::Center,
+                    crisp,
+                );
+            }
+            SystemHudKind::DeviceConnected(name) | SystemHudKind::DeviceDisconnected(name) => {
+                let connected = matches!(kind, SystemHudKind::DeviceConnected(_));
+                let col = if connected {
+                    Rgba::u8(52, 211, 153, 0.98)
+                } else {
+                    Rgba::u8(248, 113, 113, 0.95)
+                };
+                r.fill_circle(icon_x, mid_y, 7.5, col.with_alpha(0.22));
+                r.fill_circle(icon_x, mid_y, 3.6, col);
+                r.draw_text(
+                    name,
+                    cx + 38.0,
+                    cy,
+                    (cw - 54.0).max(80.0),
+                    ch,
+                    family,
+                    12.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
+            SystemHudKind::FocusComplete => {
+                let col = Rgba::u8(52, 211, 153, 0.98);
+                r.fill_circle(icon_x, mid_y, 8.5, col.with_alpha(0.24));
+                draw_check_icon(r, icon_x, mid_y, col);
+                r.draw_text(
+                    tr.focus_done,
+                    cx + 38.0,
+                    cy,
+                    (cw - 52.0).max(80.0),
+                    ch,
+                    family,
+                    12.2 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3364,7 +4037,7 @@ impl UiState {
             });
         }
 
-        // Liquid Glass Audio Output Switcher & Settings Gear buttons (top-right)
+        // Liquid Glass Focus, File Shelf, Audio Output Switcher & Settings Gear buttons (top-right)
         let gear_rect = RectF {
             x: cx + cw - pad_x - 27.0,
             y: art_y - 2.0,
@@ -3372,11 +4045,76 @@ impl UiState {
             h: 27.0,
         };
         let out_rect = RectF {
-            x: gear_rect.x - 33.0,
+            x: gear_rect.x - 32.0,
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
         };
+        let shelf_rect = RectF {
+            x: out_rect.x - 32.0,
+            y: art_y - 2.0,
+            w: 27.0,
+            h: 27.0,
+        };
+        let focus_rect = RectF {
+            x: shelf_rect.x - 32.0,
+            y: art_y - 2.0,
+            w: 27.0,
+            h: 27.0,
+        };
+
+        let focus_active = self.expanded_panel == ExpandedPanel::Focus || self.focus_running;
+        let focus_hov = focus_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            focus_rect.x + 13.5,
+            focus_rect.y + 13.5,
+            13.5,
+            focus_hov,
+            focus_active,
+            false,
+            accent,
+        );
+        draw_timer_icon(
+            r,
+            focus_rect.x + 13.5,
+            focus_rect.y + 13.5,
+            if focus_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: focus_rect,
+            action: WidgetAction::ToggleFocusPanel,
+        });
+
+        let shelf_active = self.expanded_panel == ExpandedPanel::Shelf;
+        let shelf_hov = shelf_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            shelf_rect.x + 13.5,
+            shelf_rect.y + 13.5,
+            13.5,
+            shelf_hov,
+            shelf_active,
+            false,
+            accent,
+        );
+        draw_folder_icon(
+            r,
+            shelf_rect.x + 13.5,
+            shelf_rect.y + 13.5,
+            if shelf_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: shelf_rect,
+            action: WidgetAction::ToggleShelfPanel,
+        });
+
         let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
         let active_is_hp = self
             .audio_devices
@@ -3450,8 +4188,366 @@ impl UiState {
             tr.ready_sub
         };
 
+        // Alternate expanded modes: Focus Pomodoro Timer or File Drop Shelf!
+        if self.expanded_panel == ExpandedPanel::Focus {
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 50.0 * s;
+            let panel_w = (cw - pad_x * 2.0).max(120.0);
+            let panel_h = (ch - 64.0 * s).max(96.0);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                accent,
+                self.config.specular_intensity,
+            );
+            // Preset duration pills: 25m / 5m / 15m
+            let presets: [(u32, &str); 3] = [(25, "25m"), (5, "5m"), (15, "15m")];
+            let pw = 52.0;
+            let ph = 24.0;
+            let mut px = panel_x + 14.0;
+            let py = panel_y + 14.0;
+            for (mins, lbl) in presets {
+                let pr = RectF {
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: ph,
+                };
+                let active = self.focus_total_secs == mins * 60;
+                let hov = pr.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(pr.x, pr.y, pr.w, pr.h, 12.0, hov, active, accent);
+                r.draw_text(
+                    lbl,
+                    pr.x,
+                    pr.y,
+                    pr.w,
+                    pr.h,
+                    family,
+                    11.5 * fscale,
+                    700,
+                    if active {
+                        accent
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.90)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: pr,
+                    action: WidgetAction::FocusSetMinutes(mins),
+                });
+                px += pw + 8.0;
+            }
+
+            // Header label on top-right of Focus panel
+            r.draw_text(
+                &tr.focus_title.to_uppercase(),
+                panel_x + panel_w - 134.0,
+                py,
+                120.0,
+                ph,
+                family,
+                10.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.56),
+                TextAlign::Right,
+                crisp,
+            );
+
+            // Large crisp countdown clock
+            let clock_txt = format!(
+                "{:02}:{:02}",
+                self.focus_rem_secs / 60,
+                self.focus_rem_secs % 60
+            );
+            r.draw_text(
+                &clock_txt,
+                panel_x + 14.0,
+                panel_y + 44.0,
+                170.0,
+                52.0,
+                family,
+                34.0 * fscale,
+                700,
+                if self.focus_running {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.98)
+                },
+                TextAlign::Left,
+                crisp,
+            );
+
+            // Start/Pause + Reset Liquid Glass action buttons on right
+            let btn_w = 88.0;
+            let btn_h = 30.0;
+            let run_rect = RectF {
+                x: panel_x + panel_w - btn_w * 2.0 - 22.0,
+                y: panel_y + panel_h - btn_h - 16.0,
+                w: btn_w,
+                h: btn_h,
+            };
+            let run_hov = run_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                run_rect.x,
+                run_rect.y,
+                run_rect.w,
+                run_rect.h,
+                15.0,
+                run_hov,
+                self.focus_running,
+                accent,
+            );
+            r.draw_text(
+                if self.focus_running {
+                    tr.focus_pause
+                } else {
+                    tr.focus_start
+                },
+                run_rect.x,
+                run_rect.y,
+                run_rect.w,
+                run_rect.h,
+                family,
+                12.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.98),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: run_rect,
+                action: WidgetAction::FocusToggleRun,
+            });
+
+            let reset_rect = RectF {
+                x: panel_x + panel_w - btn_w - 14.0,
+                y: panel_y + panel_h - btn_h - 16.0,
+                w: btn_w,
+                h: btn_h,
+            };
+            let reset_hov = reset_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                reset_rect.x,
+                reset_rect.y,
+                reset_rect.w,
+                reset_rect.h,
+                15.0,
+                reset_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                tr.focus_reset,
+                reset_rect.x,
+                reset_rect.y,
+                reset_rect.w,
+                reset_rect.h,
+                family,
+                12.0 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.88),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: reset_rect,
+                action: WidgetAction::FocusReset,
+            });
+            return;
+        }
+
+        if self.expanded_panel == ExpandedPanel::Shelf {
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 50.0 * s;
+            let panel_w = (cw - pad_x * 2.0).max(120.0);
+            let panel_h = (ch - 64.0 * s).max(96.0);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                accent,
+                self.config.specular_intensity,
+            );
+            r.draw_text(
+                &tr.shelf_title.to_uppercase(),
+                panel_x + 14.0,
+                panel_y + 10.0,
+                180.0,
+                18.0,
+                family,
+                10.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.65),
+                TextAlign::Left,
+                crisp,
+            );
+            if !self.config.pinned_files.is_empty() {
+                let clr_rect = RectF {
+                    x: panel_x + panel_w - 64.0,
+                    y: panel_y + 8.0,
+                    w: 52.0,
+                    h: 20.0,
+                };
+                let clr_hov = clr_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    clr_rect.x,
+                    clr_rect.y,
+                    clr_rect.w,
+                    clr_rect.h,
+                    10.0,
+                    clr_hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    tr.shelf_clear,
+                    clr_rect.x,
+                    clr_rect.y,
+                    clr_rect.w,
+                    clr_rect.h,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.88),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: clr_rect,
+                    action: WidgetAction::ShelfClearAll,
+                });
+            }
+
+            if self.config.pinned_files.is_empty() {
+                r.draw_text(
+                    tr.shelf_empty,
+                    panel_x + 16.0,
+                    panel_y + 34.0,
+                    panel_w - 32.0,
+                    panel_h - 46.0,
+                    family,
+                    12.0 * fscale,
+                    base_w,
+                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    TextAlign::Center,
+                    crisp,
+                );
+            } else {
+                let mut ry = panel_y + 34.0;
+                let row_h = 28.0;
+                for (idx, path) in self.config.pinned_files.iter().take(5).enumerate() {
+                    let row_rect = RectF {
+                        x: panel_x + 10.0,
+                        y: ry,
+                        w: panel_w - 20.0,
+                        h: row_h,
+                    };
+                    let name = std::path::Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(path.as_str());
+                    let open_rect = RectF {
+                        x: row_rect.x,
+                        y: row_rect.y,
+                        w: (row_rect.w - 58.0).max(40.0),
+                        h: row_h,
+                    };
+                    let drag_rect = RectF {
+                        x: row_rect.x + row_rect.w - 54.0,
+                        y: row_rect.y + 2.0,
+                        w: 24.0,
+                        h: 24.0,
+                    };
+                    let rm_rect = RectF {
+                        x: row_rect.x + row_rect.w - 26.0,
+                        y: row_rect.y + 2.0,
+                        w: 24.0,
+                        h: 24.0,
+                    };
+                    let open_hov = open_rect.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        row_rect.x,
+                        row_rect.y,
+                        row_rect.w,
+                        row_rect.h,
+                        9.0,
+                        Rgba::new(1.0, 1.0, 1.0, if open_hov { 0.14 } else { 0.07 }),
+                    );
+                    draw_folder_icon(r, row_rect.x + 14.0, row_rect.y + row_h * 0.5, accent);
+                    r.draw_text(
+                        name,
+                        row_rect.x + 28.0,
+                        row_rect.y,
+                        (open_rect.w - 32.0).max(20.0),
+                        row_h,
+                        family,
+                        11.5 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.94),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: open_rect,
+                        action: WidgetAction::ShelfOpenFile(idx),
+                    });
+
+                    let drag_hov = drag_rect.contains(self.mouse_x, self.mouse_y);
+                    r.draw_glass_circle_btn(
+                        drag_rect.x + 12.0,
+                        drag_rect.y + 12.0,
+                        11.5,
+                        drag_hov,
+                        false,
+                        false,
+                        accent,
+                    );
+                    draw_drag_handle_icon(
+                        r,
+                        drag_rect.x + 12.0,
+                        drag_rect.y + 12.0,
+                        Rgba::new(1.0, 1.0, 1.0, 0.85),
+                    );
+                    self.widgets.push(HitItem {
+                        rect: drag_rect,
+                        action: WidgetAction::ShelfDragFile(idx),
+                    });
+
+                    let rm_hov = rm_rect.contains(self.mouse_x, self.mouse_y);
+                    r.draw_glass_circle_btn(
+                        rm_rect.x + 12.0,
+                        rm_rect.y + 12.0,
+                        11.5,
+                        rm_hov,
+                        false,
+                        false,
+                        Rgba::u8(248, 113, 113, 1.0),
+                    );
+                    draw_close_icon(
+                        r,
+                        rm_rect.x + 12.0,
+                        rm_rect.y + 12.0,
+                        Rgba::new(1.0, 1.0, 1.0, 0.78),
+                    );
+                    self.widgets.push(HitItem {
+                        rect: rm_rect,
+                        action: WidgetAction::ShelfRemoveFile(idx),
+                    });
+                    ry += row_h + 6.0;
+                }
+            }
+            return;
+        }
+
         // Ping-pong horizontal marquee for long song titles & artists so NOTHING EVER gets truncated with "..."!
-        let title_avail_w = (meta_w - 64.0).max(80.0);
+        let title_avail_w = (meta_w - 128.0).max(60.0);
         let title_sz = 14.2 * fscale;
         let title_w = r.measure_text_width(title, family, title_sz, 700).ceil();
         let title_overflow = (title_w - title_avail_w + 8.0).max(0.0);
@@ -3723,7 +4819,18 @@ impl UiState {
         } else {
             0.0
         };
-        draw_slider(r, track_rect, pct, accent);
+        if self.config.progress_style == "wavy" {
+            draw_wavy_progress(
+                r,
+                track_rect,
+                pct,
+                self.media.is_playing && !self.config.reduce_motion,
+                self.wavy_phase,
+                accent,
+            );
+        } else {
+            draw_slider(r, track_rect, pct, accent);
+        }
         if self.media.has_session && eff_dur > 0.0 {
             self.widgets.push(HitItem {
                 rect: track_rect,
@@ -3823,12 +4930,16 @@ impl UiState {
             action: WidgetAction::MediaNext,
         });
 
-        draw_eq_bars(
+        draw_visualizer_scaled(
             r,
             cx + pad_x + 128.0,
             ctrl_y,
+            1.0,
             self.media.is_playing,
             self.eq_phase,
+            &self.config.visualizer_style,
+            &self.spectrum_bands,
+            self.spectrum_beat,
             accent,
         );
 
@@ -4712,6 +5823,101 @@ impl UiState {
                     }
                 }
                 y += rh + 8.0;
+
+                // Island Shape: Floating Pill vs. Top-Edge Flush Notch
+                let shape = self.config.island_shape.clone();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.island_shape_title,
+                    tr.island_shape_sub,
+                    &[
+                        (
+                            tr.shape_pill,
+                            shape != "notch",
+                            WidgetAction::SetIslandShape("pill"),
+                        ),
+                        (
+                            tr.shape_notch,
+                            shape == "notch",
+                            WidgetAction::SetIslandShape("notch"),
+                        ),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // Audio Visualizer: Live WASAPI 5-Band Bars | Beat Pulse Orb | Classic
+                let viz = self.config.visualizer_style.clone();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.viz_style_title,
+                    tr.viz_style_sub,
+                    &[
+                        (
+                            tr.viz_bars,
+                            viz != "pulse" && viz != "classic",
+                            WidgetAction::SetVisualizerStyle("bars"),
+                        ),
+                        (
+                            tr.viz_pulse,
+                            viz == "pulse",
+                            WidgetAction::SetVisualizerStyle("pulse"),
+                        ),
+                        (
+                            tr.viz_classic,
+                            viz == "classic",
+                            WidgetAction::SetVisualizerStyle("classic"),
+                        ),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // Progress Bar Style: Animated Wavy vs. Sleek Slim
+                let prog = self.config.progress_style.clone();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.progress_style_title,
+                    tr.progress_style_sub,
+                    &[
+                        (
+                            tr.prog_wavy,
+                            prog != "slim",
+                            WidgetAction::SetProgressStyle("wavy"),
+                        ),
+                        (
+                            tr.prog_slim,
+                            prog == "slim",
+                            WidgetAction::SetProgressStyle("slim"),
+                        ),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
             }
 
             StudioTab::Island => {
@@ -4987,6 +6193,11 @@ impl UiState {
                                     WidgetAction::SetLyricsTransition("wipe"),
                                 ),
                                 (
+                                    tr.trans_karaoke,
+                                    lt == "karaoke",
+                                    WidgetAction::SetLyricsTransition("karaoke"),
+                                ),
+                                (
                                     tr.trans_none,
                                     lt == "none",
                                     WidgetAction::SetLyricsTransition("none"),
@@ -5083,6 +6294,51 @@ impl UiState {
                         base_w,
                         crisp,
                     );
+
+                    // Auto Wired vs. Bluetooth Lyrics Offset
+                    let auto_bt = self.config.auto_bt_lyrics_offset;
+                    y = self.draw_toggle_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_bt_auto_title,
+                        tr.lyrics_bt_auto_sub,
+                        auto_bt,
+                        WidgetAction::ToggleAutoBtLyricsOffset,
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                    if auto_bt {
+                        let btoff = self.config.lyrics_bt_offset_secs.clamp(-60.0, 60.0);
+                        let btoff_sub = i18n::lyrics_offset_sub(lang, btoff);
+                        y = self.draw_slider_num_row(
+                            r,
+                            inner_x,
+                            y,
+                            row_w,
+                            view_y,
+                            view_h,
+                            tr.lyrics_bt_offset_title,
+                            &btoff_sub,
+                            SliderId::LyricsBtOffset,
+                            btoff,
+                            -5.0,
+                            5.0,
+                            FieldId::LyricsBtOffset,
+                            "s",
+                            accent,
+                            family,
+                            fscale,
+                            base_w,
+                            crisp,
+                        );
+                    }
                 }
 
                 // Clock + 24h row
@@ -5230,6 +6486,44 @@ impl UiState {
                     tr.fullscreen_hide_sub,
                     fs_hide,
                     WidgetAction::ToggleFullscreenHide,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let ctrl_pass = self.config.ctrl_click_through;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ctrl_pass_title,
+                    tr.ctrl_pass_sub,
+                    ctrl_pass,
+                    WidgetAction::ToggleCtrlClickThrough,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let sys_huds = self.config.show_system_huds;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.sys_huds_title,
+                    tr.sys_huds_sub,
+                    sys_huds,
+                    WidgetAction::ToggleSystemHuds,
                     accent,
                     family,
                     fscale,
@@ -5995,15 +7289,137 @@ fn draw_slider(r: &NativeRenderer, rect: RectF, ratio: f32, accent: Rgba) {
     r.fill_circle(thumb_x, mid_y, 6.2, Rgba::new(1.0, 1.0, 1.0, 0.98));
 }
 
-fn draw_eq_bars(
+fn draw_wavy_progress(
     r: &NativeRenderer,
-    x: f32,
-    mid_y: f32,
+    rect: RectF,
+    ratio: f32,
     playing: bool,
     phase: f32,
     accent: Rgba,
 ) {
-    draw_eq_bars_scaled(r, x, mid_y, 1.0, playing, phase, accent);
+    let mid_y = rect.y + rect.h * 0.5;
+    let rail_h = 4.4;
+    let fill_w = (rect.w * ratio.clamp(0.0, 1.0)).max(0.0);
+    // Unplayed flat rail on right
+    let rem_x = rect.x + fill_w;
+    let rem_w = (rect.w - fill_w).max(0.0);
+    if rem_w > 1.0 {
+        r.fill_rounded_rect(
+            rem_x,
+            mid_y - rail_h * 0.5,
+            rem_w,
+            rail_h,
+            2.2,
+            Rgba::new(1.0, 1.0, 1.0, 0.22),
+        );
+    }
+    // Animated smooth sinusoidal squiggle along the played portion while playing; flattens when paused!
+    if fill_w > 2.0 {
+        if playing {
+            let amp = 2.6f32;
+            let freq = 0.28f32;
+            let step = 3.0f32;
+            let mut x0 = rect.x;
+            let mut y0 = mid_y;
+            while x0 < rect.x + fill_w {
+                let x1 = (x0 + step).min(rect.x + fill_w);
+                let env0 = ((x0 - rect.x) / 8.0)
+                    .min((rect.x + fill_w - x0) / 8.0)
+                    .clamp(0.0, 1.0);
+                let env1 = ((x1 - rect.x) / 8.0)
+                    .min((rect.x + fill_w - x1) / 8.0)
+                    .clamp(0.0, 1.0);
+                let py0 = mid_y + (x0 * freq - phase).sin() * amp * env0;
+                let py1 = mid_y + (x1 * freq - phase).sin() * amp * env1;
+                if x0 == rect.x {
+                    y0 = py0;
+                }
+                r.draw_line(x0, y0, x1, py1, 2.8, accent);
+                x0 = x1;
+                y0 = py1;
+            }
+        } else {
+            r.fill_rounded_rect(rect.x, mid_y - rail_h * 0.5, fill_w, rail_h, 2.2, accent);
+        }
+    }
+    let thumb_x = rect.x + fill_w;
+    r.fill_circle(thumb_x, mid_y, 5.8, Rgba::new(1.0, 1.0, 1.0, 0.98));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_visualizer_scaled(
+    r: &NativeRenderer,
+    x: f32,
+    mid_y: f32,
+    scale: f32,
+    playing: bool,
+    phase: f32,
+    style: &str,
+    spectrum: &[f32; 5],
+    beat: f32,
+    accent: Rgba,
+) {
+    let has_live = spectrum.iter().any(|&v| v > 0.015);
+    if style == "pulse" {
+        let cx = x + 8.5 * scale;
+        let energy = if playing {
+            if has_live {
+                beat.clamp(0.0, 1.0)
+            } else {
+                (phase * 1.1).sin() * 0.35 + 0.5
+            }
+        } else {
+            0.12
+        };
+        let outer = (5.0 + energy * 4.5) * scale;
+        let core = (3.0 + energy * 2.2) * scale;
+        r.fill_circle(cx, mid_y, outer, accent.with_alpha(0.24 + energy * 0.25));
+        r.fill_circle(cx, mid_y, core, accent.with_alpha(if playing { 0.98 } else { 0.60 }));
+        return;
+    }
+    if style == "bars" && has_live {
+        let max_h = 14.0 * scale;
+        let bar_w = 2.2 * scale;
+        let step = 3.6 * scale;
+        for (i, &band) in spectrum.iter().enumerate() {
+            let level = if playing {
+                (0.20 + band.clamp(0.0, 1.0) * 0.80).clamp(0.20, 1.0)
+            } else {
+                0.22
+            };
+            let bh = max_h * level;
+            r.fill_rounded_rect(
+                x + i as f32 * step,
+                mid_y + max_h * 0.5 - bh,
+                bar_w,
+                bh,
+                bar_w * 0.5,
+                accent.with_alpha(if playing { 0.96 } else { 0.62 }),
+            );
+        }
+        return;
+    }
+    draw_eq_bars_scaled(r, x, mid_y, scale, playing, phase, accent);
+}
+
+fn draw_timer_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_circle(cx, cy + 0.8, 5.4, 1.4, color);
+    r.draw_line(cx - 2.0, cy - 6.0, cx + 2.0, cy - 6.0, 1.4, color);
+    r.draw_line(cx, cy + 0.8, cx, cy - 2.2, 1.4, color);
+    r.draw_line(cx, cy + 0.8, cx + 2.6, cy + 2.2, 1.4, color);
+}
+
+fn draw_folder_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_rounded_rect(cx - 5.5, cy - 3.2, 11.0, 7.6, 1.8, 1.35, color);
+    r.draw_line(cx - 5.0, cy - 4.4, cx - 1.2, cy - 4.4, 1.4, color);
+    r.draw_line(cx - 1.2, cy - 4.4, cx + 0.2, cy - 3.2, 1.4, color);
+}
+
+fn draw_drag_handle_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    for dy in [-3.2f32, 0.0, 3.2] {
+        r.fill_circle(cx - 1.8, cy + dy, 1.0, color);
+        r.fill_circle(cx + 1.8, cy + dy, 1.0, color);
+    }
 }
 
 fn draw_eq_bars_scaled(
@@ -6839,5 +8255,120 @@ mod tests {
             ui.next_deadline_us().is_none(),
             "once live_fps resets to 0 while idle, main loop must sleep infinitely at 0% CPU"
         );
+    }
+
+    #[test]
+    fn bluetooth_auto_lyrics_offset_switches_automatically() {
+        let cfg = AppConfig {
+            lyrics_offset_secs: -0.1,
+            lyrics_bt_offset_secs: 0.25,
+            auto_bt_lyrics_offset: true,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.audio_devices = vec![
+            AudioDevice {
+                id: "wired".to_string(),
+                name: "Speakers (Realtek)".to_string(),
+                is_default: true,
+                is_headphone: false,
+                is_bluetooth: false,
+            },
+            AudioDevice {
+                id: "bt".to_string(),
+                name: "AirPods Pro Stereo".to_string(),
+                is_default: false,
+                is_headphone: true,
+                is_bluetooth: true,
+            },
+        ];
+        assert!((ui.effective_lyrics_offset() - (-0.1)).abs() < 1e-4);
+
+        ui.audio_devices[0].is_default = false;
+        ui.audio_devices[1].is_default = true;
+        assert!((ui.effective_lyrics_offset() - 0.25).abs() < 1e-4);
+
+        ui.config.auto_bt_lyrics_offset = false;
+        assert!((ui.effective_lyrics_offset() - (-0.1)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn notch_mode_flushes_top_edge_to_zero() {
+        let cfg = AppConfig {
+            island_shape: "notch".to_string(),
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.set_anchor(false, 1);
+        assert!(ui.is_notch_mode());
+        assert_eq!(ui.capsule_y(38.0), 0.0);
+        // Bottom-docked taskbar never clips top edge
+        ui.set_anchor(true, 0);
+        assert!(!ui.is_notch_mode());
+    }
+
+    #[test]
+    fn file_shelf_dedups_and_caps_at_twelve() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let paths: Vec<String> = (0..15).map(|i| format!("C:\\tmp\\file_{i}.txt")).collect();
+        let fx = ui.on_files_dropped(paths);
+        assert!(!fx.is_empty());
+        assert_eq!(ui.config.pinned_files.len(), 12);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
+        assert!(ui.expanded);
+        // Duplicate drop does not add a second copy
+        let fx_dup = ui.on_files_dropped(vec!["c:\\tmp\\FILE_14.TXT".to_string()]);
+        assert!(fx_dup.is_empty());
+        assert_eq!(ui.config.pinned_files.len(), 12);
+    }
+
+    #[test]
+    fn focus_timer_uses_one_second_deadline_without_gpu_spin() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let (tw, th, tr) = ui.target_size();
+        ui.cur_w = tw;
+        ui.cur_h = th;
+        ui.cur_r = tr;
+        ui.cur_x = ui.target_x(tw);
+        ui.focus_running = true;
+        ui.focus_last_tick = Instant::now();
+        assert!(
+            !ui.is_animating(),
+            "Pomodoro focus timer must NOT spin GPU frames between 1s ticks"
+        );
+        let dl = ui.next_deadline_us().expect("1s focus timer deadline");
+        assert!(dl <= 1_050_000);
     }
 }

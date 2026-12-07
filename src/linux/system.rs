@@ -219,6 +219,22 @@ pub fn set_start_with_windows(enable: bool) -> bool {
     fs::write(path, content).is_ok()
 }
 
+#[allow(dead_code)]
+pub fn read_laptop_brightness() -> Option<u8> {
+    None
+}
+
+pub fn open_file_path(path: &str) {
+    if !path.trim().is_empty() {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+#[allow(dead_code)]
+pub fn start_file_drag_out(_path: &str) -> bool {
+    false
+}
+
 pub fn start_system_monitor(
     wake_ui: Arc<dyn Fn() + Send + Sync>,
     initial_sys_stats: bool,
