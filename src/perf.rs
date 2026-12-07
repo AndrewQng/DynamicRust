@@ -5,6 +5,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct HardwareProfile {
     pub detected_refresh_hz: u32,
+    #[allow(dead_code)]
     pub effective_fps_target: u32,
     #[allow(dead_code)]
     pub effective_hit_test_hz: u32,
