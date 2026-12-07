@@ -3626,30 +3626,16 @@ impl UiState {
                             lyr_align,
                             crisp,
                         );
-                        // Bright accent-tinted highlight swept left-to-right synced to sentence duration!
+                        // Bright accent-tinted highlight swept SEQUENTIALLY line-by-line (line 1 -> line 2 -> ...)
                         let kp = self.karaoke_progress();
-                        let max_lw = self
-                            .lyric_cache_cur
-                            .widths
-                            .iter()
-                            .copied()
-                            .fold(0.0f32, f32::max)
-                            .min(tw);
-                        let line_left = match lyr_align {
-                            TextAlign::Left => tx,
-                            TextAlign::Right => tx + (tw - max_lw).max(0.0),
-                            TextAlign::Center => tx + ((tw - max_lw) * 0.5).max(0.0),
-                        };
-                        let lit_w = (max_lw * kp).max(0.0);
-                        if lit_w > 0.5 {
+                        if kp > 0.002 {
                             let glow_col = Rgba::new(
                                 (0.78 + accent.r * 0.22).min(1.0),
                                 (0.78 + accent.g * 0.22).min(1.0),
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 base_alpha,
                             );
-                            r.push_rect_clip(line_left, cy + 2.0, lit_w, (ch - 4.0).max(1.0));
-                            draw_wrapped_block(
+                            draw_wrapped_block_karaoke(
                                 r,
                                 &self.lyric_cache_cur,
                                 tx,
@@ -3661,8 +3647,8 @@ impl UiState {
                                 glow_col,
                                 lyr_align,
                                 crisp,
+                                kp,
                             );
-                            r.pop_rect_clip();
                         }
                     }
                 }
@@ -7096,18 +7082,13 @@ impl UiState {
                             &[
                                 (
                                     tr.trans_fade,
-                                    lt == "fade",
+                                    lt == "fade" || lt == "wipe",
                                     WidgetAction::SetLyricsTransition("fade"),
                                 ),
                                 (
                                     tr.trans_slide,
                                     lt == "slide",
                                     WidgetAction::SetLyricsTransition("slide"),
-                                ),
-                                (
-                                    tr.trans_wipe,
-                                    lt == "wipe",
-                                    WidgetAction::SetLyricsTransition("wipe"),
                                 ),
                                 (
                                     tr.trans_karaoke,
@@ -9107,6 +9088,96 @@ fn draw_wrapped_block(
         for (i, (line, &lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
             draw_line(r, line, lw, top + line_h * i as f32, line_h);
         }
+    }
+}
+
+/// Draws a sequential line-by-line karaoke highlight overlay across a wrapped lyric block:
+/// sweeps sub-line 0 left-to-right from 0%→100% FIRST, then sub-line 1, then sub-line 2...
+#[allow(clippy::too_many_arguments)]
+fn draw_wrapped_block_karaoke(
+    r: &mut NativeRenderer,
+    block: &WrappedBlock,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    family: &str,
+    weight: u16,
+    color: Rgba,
+    align: TextAlign,
+    crisp: bool,
+    progress: f32,
+) {
+    let count = block.lines.len();
+    if count == 0 || w <= 2.0 || color.a <= 0.01 {
+        return;
+    }
+    let sz = block.fit_sz;
+    let total_w: f32 = block
+        .widths
+        .iter()
+        .copied()
+        .map(|lw| lw.min(w).max(1.0))
+        .sum();
+    if total_w <= 1.0 {
+        return;
+    }
+    let mut rem = total_w * progress.clamp(0.0, 1.0);
+    let line_h = if count == 1 {
+        h
+    } else {
+        (sz * 1.15).max(12.0)
+    };
+    let top = if count == 1 {
+        y
+    } else {
+        y + (h - line_h * count as f32) * 0.5
+    };
+
+    for (i, (line, &raw_lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
+        let lw = raw_lw.min(w).max(1.0);
+        let sub_lit = rem.clamp(0.0, lw);
+        rem = (rem - lw).max(0.0);
+        if sub_lit <= 0.5 {
+            break;
+        }
+        let dy = if count == 1 {
+            y
+        } else {
+            top + line_h * i as f32
+        };
+        let box_w = w.max(raw_lw + 16.0);
+        let draw_x = match align {
+            TextAlign::Left => x,
+            TextAlign::Right => x + w - box_w,
+            TextAlign::Center => x - (box_w - w) * 0.5,
+        };
+        let line_left = match align {
+            TextAlign::Left => x,
+            TextAlign::Right => x + (w - lw).max(0.0),
+            TextAlign::Center => x + ((w - lw) * 0.5).max(0.0),
+        };
+        let clip_y = if count == 1 { dy + 1.0 } else { dy - 1.5 };
+        let clip_h = if count == 1 {
+            (line_h - 2.0).max(1.0)
+        } else {
+            line_h + 3.0
+        };
+        r.push_rect_clip(line_left, clip_y, sub_lit, clip_h);
+        r.draw_text(
+            line,
+            draw_x,
+            dy,
+            box_w,
+            line_h,
+            family,
+            sz,
+            weight,
+            color,
+            align,
+            crisp,
+        );
+        r.pop_rect_clip();
     }
 }
 

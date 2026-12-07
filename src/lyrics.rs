@@ -1359,7 +1359,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 6;
+const DISK_CACHE_VERSION: u32 = 7;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -2326,13 +2326,29 @@ pub fn apply_sponsorblock_mv_shift(
     // through the song's normal musical instrumental intro to the first vocal (common on Live
     // Sessions / Acoustic videos), `total_skip` exceeds `music_end - matched_dur`. Clamp the
     // leading intro to the true extra non-music duration so lyrics are never shifted 10-20s late!
+    //
+    // Exception: some community uploaders submit *unshifted* studio LRC timestamps tagged with the
+    // YouTube MV's longer duration (`extra_dur < 1.5`, e.g. 302s Lyric Video with 8.3s non-music
+    // intro whose LRC ends at 282.8s). When `total_skip <= 18s` and the LRC's final timestamp has
+    // >= `total_skip + 4s` of trailing slack before `music_end`, allow the SponsorBlock shift
+    // while still refusing double-shifts on genuinely MV-timed LRCs!
     if let Some(md) = matched_dur.filter(|&d| d >= 45.0) {
         let extra_dur = music_end - md;
         if total_skip > extra_dur + 3.5 {
             if extra_dur < 1.5 {
-                return false;
-            }
-            if let Some((seg_start, seg_end)) = interior.first_mut() {
+                let last_any_ts = lines
+                    .iter()
+                    .map(|l| l.time_secs)
+                    .reduce(f64::max)
+                    .unwrap_or(0.0);
+                let unshifted_mv_upload = lines.len() >= 2
+                    && total_skip <= 18.0
+                    && last_any_ts >= music_end * 0.65
+                    && last_any_ts + total_skip <= music_end - 4.0;
+                if !unshifted_mv_upload {
+                    return false;
+                }
+            } else if let Some((seg_start, seg_end)) = interior.first_mut() {
                 if *seg_start <= 2.5 {
                     let overshoot = total_skip - extra_dur;
                     let trimmed_end = (*seg_end - overshoot).max(*seg_start);
@@ -3752,5 +3768,47 @@ mod tests {
         assert_eq!(sung2.len(), 1);
         assert!((sung2[0].time_secs - 10.0).abs() < 0.01);
         assert_eq!(sung2[0].text, "Clean line");
+    }
+
+    #[test]
+    fn test_sponsorblock_shifts_unshifted_lrc_with_mv_duration_and_guards_already_shifted() {
+        // Real-world case (Official Lyric Video 302s with 8.325s non-music intro [0.675, 9.0]):
+        // LRCLIB record tagged with duration=302s but unshifted studio timestamps (21.22..282.81s).
+        let segs = vec![OfftopicSegment {
+            start: 0.675,
+            end: 9.0,
+            video_duration: 301.781,
+        }];
+        let mut unshifted = vec![
+            LyricLine {
+                time_secs: 21.22,
+                text: "Cách đây vài năm thôi".into(),
+            },
+            LyricLine {
+                time_secs: 273.57,
+                text: "Câu chuyện thật đẹp".into(),
+            },
+            LyricLine {
+                time_secs: 282.81,
+                text: String::new(),
+            },
+        ];
+        assert!(apply_sponsorblock_mv_shift(
+            &mut unshifted,
+            &segs,
+            302.0,
+            Some(302.0)
+        ));
+        assert!((unshifted[0].time_secs - 29.545).abs() < 0.02);
+        assert!((unshifted[1].time_secs - 281.895).abs() < 0.02);
+
+        // Already-shifted MV LRC (29.55..291.14s) must NOT be double-shifted!
+        assert!(!apply_sponsorblock_mv_shift(
+            &mut unshifted,
+            &segs,
+            302.0,
+            Some(302.0)
+        ));
+        assert!((unshifted[0].time_secs - 29.545).abs() < 0.02);
     }
 }
