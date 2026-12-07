@@ -1,4 +1,4 @@
-name: Release Windows Build
+name: Release Build
 
 on:
   push:
@@ -46,15 +46,13 @@ jobs:
           ./packaging/build-msix.ps1 -Version $ver -SkipBuild
           Copy-Item "dist/Rustamic_$($ver)_x64.msix" "Rustamic-$($ver)-x64.msix"
 
-      - name: Upload to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref_name }}
-          files: |
+          name: release-windows
+          path: |
             DynamicRust-*-windows-x64.exe
             Rustamic-*-x64.msix
-          generate_release_notes: true
 
   build-linux:
     runs-on: ubuntu-latest
@@ -80,14 +78,11 @@ jobs:
           chmod +x dist-linux/rustamic
           tar -czf "Rustamic-${TAG}-linux-x86_64.tar.gz" -C dist-linux rustamic
 
-      - name: Upload Linux build to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ github.ref_name }}
-          files: |
-            Rustamic-*-linux-x86_64.tar.gz
-          generate_release_notes: true
+          name: release-linux
+          path: Rustamic-*-linux-x86_64.tar.gz
 
   build-macos:
     runs-on: macos-15
@@ -110,11 +105,27 @@ jobs:
           chmod +x packaging/build-macos-dmg.sh
           bash packaging/build-macos-dmg.sh "${TAG}"
 
-      - name: Upload macOS build to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: Rustamic-*-macos-universal.dmg
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
-          files: |
-            Rustamic-*-macos-universal.dmg
+          files: release-assets/*
           generate_release_notes: true
