@@ -40,6 +40,7 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -71,6 +72,9 @@ const WM_APP_AUDIO_DEVICES: u32 = WM_APP + 6;
 const WM_APP_NOTIFICATION: u32 = WM_APP + 7;
 const WM_APP_LYRICS: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
+const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
+const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
+const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
 
@@ -397,6 +401,8 @@ struct AppContext {
     pending_manual_trim: bool,
     idle_trimmed: bool,
     raw_mouse_registered: bool,
+    last_tray_menu_at: Instant,
+    pending_tray_pt: Option<POINT>,
     tray: TrayIcon,
     visible: bool,
     hidden_by_fullscreen: bool,
@@ -724,18 +730,51 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
         y: cap_cy_px.round() as i32,
     };
 
-    let (mon, _, new_dpi) = get_monitor_info_for_point(target_pt, ctx.dpi);
+    let (mon, work, new_dpi) = get_monitor_info_for_point(target_pt, ctx.dpi);
     let new_scale = (new_dpi / 96.0).max(1.0);
     let mon_w_dip = ((mon.right - mon.left) as f32 / new_scale).max(320.0);
     let mon_h_dip = ((mon.bottom - mon.top) as f32 / new_scale).max(320.0);
+    let work_bottom_dip = ((work.bottom - mon.top) as f32 / new_scale).clamp(120.0, mon_h_dip);
 
     let cap_cx_dip = (cap_cx_px - mon.left as f32) / new_scale;
     let cap_cy_dip = (cap_cy_px - mon.top as f32) / new_scale;
     let cap_left = cap_cx_dip - cap.w * 0.5;
     let cap_top = cap_cy_dip - cap.h * 0.5;
 
-    let c_left = cap_left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
-    let c_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
+    let mut c_left = cap_left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
+    let mut c_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
+
+    let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+    if ctx.ui.config.magnetic_snap && !shift_held {
+        let snap = crate::ui::compute_magnetic_snap(
+            c_left,
+            c_top,
+            cap.w,
+            cap.h,
+            mon_w_dip,
+            mon_h_dip,
+            work_bottom_dip,
+            ctx.ui.config.island_shape == "notch",
+            24.0,
+        );
+        if let Some(preset) = snap.preset {
+            ctx.ui.config.dock_position = preset.to_string();
+            ctx.ui.config.monitor_anchor_x = Some((mon.left + mon.right) / 2);
+            ctx.ui.config.monitor_anchor_y = Some((mon.top + mon.bottom) / 2);
+            let _ = config::save_config(&ctx.ui.config);
+
+            let (_, _, expand_up, align, rect, actual_dpi) =
+                position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
+            ctx.dpi = actual_dpi;
+            ctx.win_rect = rect;
+            ctx.ui.set_anchor(expand_up, align);
+            refresh_monitor_hz(ctx);
+            sync_timers(ctx);
+            return;
+        }
+        c_left = snap.left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
+        c_top = snap.top.clamp(0.0, (mon_h_dip - cap.h - 2.0).max(4.0));
+    }
     let c_right = c_left + cap.w;
     let c_bottom = c_top + cap.h;
     let c_cx = c_left + cap.w * 0.5;
@@ -900,7 +939,7 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
     }
 
     let inside = if in_halo {
-        let cap = ctx.ui.capsule_rect;
+        let cap = ctx.ui.hover_hit_rect();
         let lx = (pt.x - wr.left) as f64 / scale;
         let ly = (pt.y - wr.top) as f64 / scale;
         let pad = 2.0;
@@ -976,8 +1015,8 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
 }
 
 /// Event-driven WinEventHook callback fired instantly (<1ms) on foreground changes and shell menu
-/// dismissals (e.g. pressing Win key / Start Menu / Taskbar popups): drives Fullscreen Auto-Hide
-/// and Taskbar Topmost reinforcement with ZERO continuous polling!
+/// dismissals: posts an asynchronous check to our UI queue and returns immediately so Alt+Tab
+/// (especially from Chromium/Chrome) NEVER experiences synchronous DWM or Z-order stalls!
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -990,18 +1029,10 @@ unsafe extern "system" fn win_event_proc(
     if event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MENUPOPUPEND {
         return;
     }
-    with_ctx(|ctx| {
-        if event == EVENT_SYSTEM_FOREGROUND {
-            check_fullscreen_state(ctx);
-        }
-        if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active {
-            // When owned by Shell_TrayWnd, avoid blindly calling SetWindowPos while Start Menu
-            // lifts the owner into ZBID_IMMERSIVE_MOGO; only re-seat if Shell_TrayWnd is above us.
-            let has_owner = !ctx.taskbar_owner.is_invalid();
-            ensure_above_taskbar(ctx.hwnd, !has_owner);
-            arm_topmost_burst(ctx);
-        }
-    });
+    let target_hwnd = with_ctx(|ctx| ctx.hwnd);
+    if let Some(hwnd) = target_hwnd {
+        let _ = PostMessageW(hwnd, WM_APP_FOREGROUND_CHECK, WPARAM(event as usize), LPARAM(0));
+    }
 }
 
 fn sync_lyrics_request(ctx: &mut AppContext) {
@@ -1283,6 +1314,8 @@ unsafe extern "system" fn wnd_proc(
                 with_ctx(|ctx| {
                     let eff = ctx.ui.on_files_dropped(dropped);
                     apply_effects(ctx, eff);
+                    evaluate_hover_from_cursor(ctx, true);
+                    sync_timers(ctx);
                 });
             }
             LRESULT(0)
@@ -1322,10 +1355,45 @@ unsafe extern "system" fn wnd_proc(
                             sync_taskbar_owner(ctx);
                         }
                         if ctx.drag.active {
-                            let nx = ctx.drag.start_win_x + dx;
-                            let ny = ctx.drag.start_win_y + dy;
+                            let mut nx = ctx.drag.start_win_x + dx;
+                            let mut ny = ctx.drag.start_win_y + dy;
                             let w = ctx.win_rect.right - ctx.win_rect.left;
                             let h = ctx.win_rect.bottom - ctx.win_rect.top;
+                            let shift_held = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                            if ctx.ui.config.magnetic_snap && !shift_held {
+                                let scale = (ctx.dpi / 96.0).max(1.0);
+                                let cap = ctx.ui.capsule_rect;
+                                let raw_cap_l = nx as f32 + cap.x * scale;
+                                let raw_cap_t = ny as f32 + cap.y * scale;
+                                let center_pt = POINT {
+                                    x: (raw_cap_l + cap.w * 0.5 * scale).round() as i32,
+                                    y: (raw_cap_t + cap.h * 0.5 * scale).round() as i32,
+                                };
+                                let (mon, work, mon_dpi) =
+                                    get_monitor_info_for_point(center_pt, ctx.dpi);
+                                let m_scale = (mon_dpi / 96.0).max(1.0);
+                                let mon_w_dip = ((mon.right - mon.left) as f32 / m_scale).max(320.0);
+                                let mon_h_dip = ((mon.bottom - mon.top) as f32 / m_scale).max(320.0);
+                                let work_b_dip = ((work.bottom - mon.top) as f32 / m_scale)
+                                    .clamp(120.0, mon_h_dip);
+                                let cap_l_dip = (raw_cap_l - mon.left as f32) / m_scale;
+                                let cap_t_dip = (raw_cap_t - mon.top as f32) / m_scale;
+                                let snap = crate::ui::compute_magnetic_snap(
+                                    cap_l_dip,
+                                    cap_t_dip,
+                                    cap.w,
+                                    cap.h,
+                                    mon_w_dip,
+                                    mon_h_dip,
+                                    work_b_dip,
+                                    ctx.ui.config.island_shape == "notch",
+                                    24.0,
+                                );
+                                nx = mon.left
+                                    + (snap.left * m_scale - cap.x * scale).round() as i32;
+                                ny = mon.top
+                                    + (snap.top * m_scale - cap.y * scale).round() as i32;
+                            }
                             let _ = SetWindowPos(
                                 ctx.hwnd,
                                 HWND_TOPMOST,
@@ -1671,21 +1739,40 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_FOREGROUND_CHECK => {
+            let event = wparam.0 as u32;
+            with_ctx(|ctx| {
+                if event == EVENT_SYSTEM_FOREGROUND {
+                    check_fullscreen_state(ctx);
+                }
+                // Only re-seat above Shell_TrayWnd when bottom-docked (top-docked WS_EX_TOPMOST
+                // never needs forced SetWindowPos on every Alt+Tab!).
+                if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active && ctx.ui.expand_up
+                {
+                    ensure_above_taskbar(ctx.hwnd, false);
+                    arm_topmost_burst(ctx);
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
-            if event == WM_RBUTTONUP {
-                // CRITICAL: Drop APP_CTX borrow AND detach cross-process Taskbar owner BEFORE
-                // TrackPopupMenu enters its blocking modal loop (prevents explorer input-queue stalls).
-                let lang = with_ctx(|ctx| {
-                    if !ctx.taskbar_owner.is_invalid() {
-                        set_window_owner(ctx.hwnd, HWND::default());
-                        ctx.taskbar_owner = HWND::default();
+            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                // Defer menu display via PostMessageW so Windows 11's System Tray Overflow XAML
+                // flyout finishes its click transition first and APP_CTX is guaranteed unborrowed.
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let should_post = with_ctx(|ctx| {
+                    if ctx.last_tray_menu_at.elapsed().as_millis() < 220 {
+                        return false;
                     }
-                    i18n::Lang::from_code(&ctx.ui.config.language)
-                });
-                if let Some(lang) = lang {
-                    tray::show_context_menu(hwnd, lang);
-                    with_ctx(sync_taskbar_owner);
+                    ctx.last_tray_menu_at = Instant::now();
+                    ctx.pending_tray_pt = Some(pt);
+                    true
+                })
+                .unwrap_or(true);
+                if should_post {
+                    let _ = PostMessageW(hwnd, WM_APP_TRAY_MENU, WPARAM(0), LPARAM(0));
                 }
             } else if event == WM_LBUTTONUP {
                 with_ctx(|ctx| {
@@ -1705,6 +1792,27 @@ unsafe extern "system" fn wnd_proc(
                     ctx.ui.dirty = true;
                     sync_timers(ctx);
                 });
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_MENU => {
+            // CRITICAL: Drop APP_CTX borrow AND detach cross-process Taskbar owner BEFORE
+            // TrackPopupMenu enters its blocking modal loop (prevents explorer input-queue stalls).
+            let (lang, anchor_pt) = with_ctx(|ctx| {
+                if !ctx.taskbar_owner.is_invalid() {
+                    set_window_owner(ctx.hwnd, HWND::default());
+                    ctx.taskbar_owner = HWND::default();
+                }
+                (
+                    i18n::Lang::from_code(&ctx.ui.config.language),
+                    ctx.pending_tray_pt.take(),
+                )
+            })
+            .unwrap_or((i18n::Lang::En, None));
+            let cmd = tray::show_context_menu(hwnd, lang, anchor_pt);
+            with_ctx(sync_taskbar_owner);
+            if cmd != 0 {
+                let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(cmd as usize), LPARAM(0));
             }
             LRESULT(0)
         }
@@ -2069,6 +2177,8 @@ pub fn run() {
             pending_manual_trim: false,
             idle_trimmed: false,
             raw_mouse_registered: true,
+            last_tray_menu_at: Instant::now() - std::time::Duration::from_secs(5),
+            pending_tray_pt: None,
             tray: tray_icon,
             visible: true,
             hidden_by_fullscreen: false,

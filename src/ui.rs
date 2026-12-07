@@ -133,6 +133,8 @@ pub enum WidgetAction {
     SetProgressStyle(&'static str),
     SetIslandShape(&'static str),
     ToggleCtrlClickThrough,
+    ToggleAutoHideEdge,
+    ToggleMagneticSnap,
     ToggleSystemHuds,
     ToggleLockPosition,
     SelectExpandedPanel(ExpandedPanel),
@@ -319,6 +321,7 @@ pub struct UiState {
     pub edit_buffer: String,
     pub scroll_y: f32,
     pub max_scroll: f32,
+    edge_reveal_until: Option<Instant>,
 
     // Live FPS measurement
     pub live_fps: u32,
@@ -436,6 +439,7 @@ impl UiState {
             edit_buffer: String::new(),
             scroll_y: 0.0,
             max_scroll: 0.0,
+            edge_reveal_until: None,
             live_fps: 0,
             fps_frames: 0,
             fps_last_sample: Instant::now(),
@@ -461,13 +465,52 @@ impl UiState {
         self.config.island_shape == "notch" && !self.expand_up
     }
 
+    /// True when "Auto-Hide at Top Edge" is active and the Island should tuck into a slim edge lip
+    /// until hovered, expanded, or woken by a HUD/notification.
+    pub fn is_edge_tucked(&self) -> bool {
+        self.config.auto_hide_edge
+            && !self.expand_up
+            && !self.hovered
+            && !self.expanded
+            && !self.settings_open
+            && !self.show_vol_hud()
+            && !self.show_system_hud()
+            && !self.show_notif_banner()
+            && self
+                .edge_reveal_until
+                .is_none_or(|until| Instant::now() >= until)
+    }
+
+    /// Interactive hover hit-box: widens vertically/horizontally along the top monitor edge while
+    /// tucked so brushing the top screen bezel reveals the pill effortlessly.
+    pub fn hover_hit_rect(&self) -> RectF {
+        if self.config.auto_hide_edge && !self.expand_up && self.capsule_rect.h < 18.0 {
+            let s = self.config.scale.clamp(0.85, 1.25);
+            let w = (160.0 * s).max(self.capsule_rect.w + 48.0).min(CANVAS_W);
+            let cx = self.capsule_rect.x + self.capsule_rect.w * 0.5;
+            let x = (cx - w * 0.5).clamp(0.0, (CANVAS_W - w).max(0.0));
+            RectF {
+                x,
+                y: 0.0,
+                w,
+                h: 16.0,
+            }
+        } else {
+            self.capsule_rect
+        }
+    }
+
     pub fn capsule_y(&self, h: f32) -> f32 {
         if self.expand_up {
             (CANVAS_H - BOTTOM_PAD - h).max(12.0)
-        } else if self.is_notch_mode() {
-            0.0
         } else {
-            12.0
+            let base_y = if self.is_notch_mode() { 0.0 } else { 12.0 };
+            if self.config.auto_hide_edge && h < 22.0 {
+                let tuck_t = ((22.0 - h) / 17.5).clamp(0.0, 1.0);
+                base_y + (2.0 - base_y) * tuck_t
+            } else {
+                base_y
+            }
         }
     }
 
@@ -596,12 +639,14 @@ impl UiState {
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn on_files_dropped(&mut self, paths: Vec<String>) -> Vec<UiEffect> {
+        let mut valid_count = 0usize;
         let mut changed = false;
         for path in paths {
             let trimmed = path.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            valid_count += 1;
             let exists = self
                 .config
                 .pinned_files
@@ -615,10 +660,21 @@ impl UiState {
                 changed = true;
             }
         }
+        if valid_count == 0 {
+            return Vec::new();
+        }
+        self.hover_open_at = None;
         self.expanded = true;
         self.settings_open = false;
         self.audio_picker_open = false;
         self.expanded_panel = ExpandedPanel::Shelf;
+        // If Explorer drag capture prevented hover tracking (or cursor left on drop), schedule a
+        // graceful auto-collapse so the File Shelf NEVER gets permanently stuck expanded!
+        if !self.hovered {
+            self.collapse_at = Some(Instant::now() + std::time::Duration::from_millis(3500));
+        } else {
+            self.collapse_at = None;
+        }
         self.dirty = true;
         if changed {
             vec![UiEffect::SaveConfig]
@@ -635,6 +691,7 @@ impl UiState {
     pub fn wants_live_spectrum(&self) -> bool {
         self.media.has_session
             && self.media.is_playing
+            && !self.is_edge_tucked()
             && self.config.visualizer_style != "classic"
             && ((self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media)
                 || (!self.expanded
@@ -888,7 +945,7 @@ impl UiState {
                         164.0 * scale
                     } else {
                         let rows = self.config.pinned_files.len().clamp(1, 5) as f32;
-                        (88.0 + rows * 34.0) * scale
+                        (112.0 + rows * 34.0).max(156.0) * scale
                     }
                 }
                 ExpandedPanel::Media => {
@@ -926,6 +983,8 @@ impl UiState {
                 (72.0 * scale).min(CANVAS_H - 16.0),
                 24.0 * scale,
             )
+        } else if self.is_edge_tucked() {
+            ((68.0 * scale).round(), 4.5, 2.25)
         } else if self.is_lyric_pill_active() {
             // Uniform Spotify-style compact column width: normal/long lyric sentences wrap into
             // 1, 2, or 3 balanced sub-lines with generous breathing room between sentences 1 / 2 / 3!
@@ -1020,9 +1079,11 @@ impl UiState {
     /// Returns true ONLY when pixels actually change every frame (springs, live EQ, lyric transitions, FPS overlay, blinking caret).
     /// Static deadline timers (Volume HUD, notification banner, hover/collapse delay, steady lyric lines, idle trim) do NOT spin the GPU!
     pub fn is_animating(&self) -> bool {
-        let lyric_mode = !self.expanded && self.is_lyric_pill_active();
+        let edge_tucked = self.is_edge_tucked();
+        let lyric_mode = !self.expanded && !edge_tucked && self.is_lyric_pill_active();
         let eq_active = self.media.has_session
             && self.media.is_playing
+            && !edge_tucked
             && ((self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media)
                 || (!self.expanded
                     && !self.show_vol_hud()
@@ -1086,6 +1147,7 @@ impl UiState {
         };
         consider(self.hover_open_at);
         consider(self.collapse_at);
+        consider(self.edge_reveal_until);
         consider(self.volume_hud_until);
         consider(self.system_hud.as_ref().map(|(_, t)| *t));
         if self.focus_running {
@@ -1299,6 +1361,14 @@ impl UiState {
             }
         }
 
+        // Edge auto-hide grace timer expiry -> smoothly tuck back to top edge
+        if let Some(until) = self.edge_reveal_until {
+            if now >= until {
+                self.edge_reveal_until = None;
+                self.dirty = true;
+            }
+        }
+
         // System HUD auto-dismiss (Caps/NumLock, Brightness, Bluetooth/USB, Focus complete)
         if let Some((_, until)) = self.system_hud {
             if now >= until {
@@ -1444,6 +1514,7 @@ impl UiState {
     pub fn on_hover_enter(&mut self) {
         self.hovered = true;
         self.collapse_at = None;
+        self.edge_reveal_until = None;
         self.idle_trim_at = None;
         // When a notification banner is showing, hovering keeps it open for reading/clicking
         // instead of immediately replacing it with the media player!
@@ -1491,6 +1562,11 @@ impl UiState {
                         + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64),
                 );
             }
+            self.dirty = true;
+        }
+        if self.config.auto_hide_edge && !self.expand_up {
+            // Brief grace before tucking back into the top edge lip
+            self.edge_reveal_until = Some(Instant::now() + std::time::Duration::from_millis(650));
             self.dirty = true;
         }
     }
@@ -1840,6 +1916,15 @@ impl UiState {
                     if !self.config.ctrl_click_through {
                         self.ctrl_passthrough = false;
                     }
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleAutoHideEdge => {
+                    self.config.auto_hide_edge = !self.config.auto_hide_edge;
+                    self.edge_reveal_until = None;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleMagneticSnap => {
+                    self.config.magnetic_snap = !self.config.magnetic_snap;
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::ToggleSystemHuds => {
@@ -2465,8 +2550,15 @@ impl UiState {
             };
 
         let notch = self.is_notch_mode();
-        let pass_mul = if self.ctrl_passthrough { 0.42 } else { 1.0 };
-        let (cap_y, cap_h) = if notch {
+        let tucked_lip = self.config.auto_hide_edge && !self.expand_up && ch < 16.0;
+        let pass_mul = if self.ctrl_passthrough {
+            0.42
+        } else if tucked_lip {
+            0.55
+        } else {
+            1.0
+        };
+        let (cap_y, cap_h) = if notch && !tucked_lip {
             (cy - cr, ch + cr)
         } else {
             (cy, ch)
@@ -2480,36 +2572,60 @@ impl UiState {
             cap_h,
             cr,
             &self.config.glass_preset,
-            pass_mul,
+            if tucked_lip { 0.0 } else { pass_mul },
         );
 
-        if notch {
+        if notch && !tucked_lip {
             r.push_rect_clip(0.0, 0.0, CANVAS_W, CANVAS_H);
         }
-        r.draw_liquid_capsule(
-            cx,
-            cap_y,
-            cw,
-            cap_h,
-            cr,
-            &self.config.glass_preset,
-            self.config.glass_opacity * pass_mul,
-            self.config.specular_intensity * pass_mul,
-            self.config.shadow_intensity * pass_mul,
-            self.show_studio(),
-            ambient_art,
-            ambient_opacity * pass_mul,
-        );
-        if notch {
+        if tucked_lip {
+            // Ultra-minimal translucent top-edge lip (unobtrusive over browser tabs, reveals on hover)
+            r.fill_rounded_rect(
+                cx,
+                cy,
+                cw,
+                ch,
+                cr,
+                Rgba::new(0.88, 0.92, 0.98, 0.34),
+            );
+            r.draw_rounded_rect(
+                cx,
+                cy,
+                cw,
+                ch,
+                cr,
+                0.75,
+                Rgba::new(1.0, 1.0, 1.0, 0.42),
+            );
+        } else {
+            r.draw_liquid_capsule(
+                cx,
+                cap_y,
+                cw,
+                cap_h,
+                cr,
+                &self.config.glass_preset,
+                self.config.glass_opacity * pass_mul,
+                self.config.specular_intensity * pass_mul,
+                self.config.shadow_intensity * pass_mul,
+                self.show_studio(),
+                ambient_art,
+                ambient_opacity * pass_mul,
+            );
+        }
+        if notch && !tucked_lip {
             r.pop_rect_clip();
         }
 
         // Clip interior cleanly inside capsule bounds
         r.push_rect_clip(cx + 2.0, cy + 2.0, (cw - 4.0).max(1.0), (ch - 4.0).max(1.0));
 
-        if self.show_studio() && ch > 230.0 {
+        let scale_now = self.config.scale.clamp(0.85, 1.25);
+        if tucked_lip || ch < 20.0 {
+            // Slim edge lip: skip interior text/icons cleanly
+        } else if self.show_studio() && ch > 230.0 {
             self.render_studio(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
-        } else if self.show_now_playing() && ch > 110.0 {
+        } else if self.show_now_playing() && ch > (90.0 * scale_now) {
             self.render_now_playing(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         } else if self.show_vol_hud() && cw > 210.0 {
             self.render_volume_hud(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
@@ -2917,7 +3033,12 @@ impl UiState {
         };
         let focus_w = focus_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 12.2 * fscale, 700).ceil() + 12.0 * s)
+            .map(|t| {
+                let w = r
+                    .measure_text_width(t, &family, 12.2 * fscale, 700)
+                    .max(r.measure_text_width("88:88", &family, 12.2 * fscale, 700));
+                (w + 12.0 * s).ceil()
+            })
             .unwrap_or(0.0);
 
         let clk_str = if self.config.show_clock {
@@ -2927,7 +3048,17 @@ impl UiState {
         };
         let clk_w = clk_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 13.0 * fscale, 600).ceil() + 2.0 * s)
+            .map(|t| {
+                let tmpl = if self.config.clock_24h {
+                    "88:88"
+                } else {
+                    "12:88 PM"
+                };
+                let w = r
+                    .measure_text_width(t, &family, 13.0 * fscale, 600)
+                    .max(r.measure_text_width(tmpl, &family, 13.0 * fscale, 600));
+                (w + 2.0 * s).ceil()
+            })
             .unwrap_or(0.0);
 
         let bat_str = if has_bat {
@@ -2937,9 +3068,14 @@ impl UiState {
         };
         let bat_txt_w = bat_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 12.0 * fscale, 600).ceil())
+            .map(|t| {
+                r.measure_text_width(t, &family, 12.0 * fscale, 600)
+                    .max(r.measure_text_width("100%", &family, 12.0 * fscale, 600))
+                    .ceil()
+            })
             .unwrap_or(0.0);
-        let bat_w = if has_bat { 24.5 * s + bat_txt_w } else { 0.0 };
+        let bat_icon_adv = (25.0 * s).round();
+        let bat_w = if has_bat { bat_icon_adv + bat_txt_w } else { 0.0 };
 
         let sys_str = if self.config.show_sys_stats {
             Some(format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent))
@@ -2948,7 +3084,12 @@ impl UiState {
         };
         let sys_w = sys_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 11.5 * fscale, 600).ceil() + 2.0 * s)
+            .map(|t| {
+                let w = r
+                    .measure_text_width(t, &family, 11.5 * fscale, 600)
+                    .max(r.measure_text_width("99% \u{00B7} 99%", &family, 11.5 * fscale, 600));
+                (w + 2.0 * s).ceil()
+            })
             .unwrap_or(0.0);
 
         let fps_str = if self.config.show_fps_overlay {
@@ -2958,16 +3099,23 @@ impl UiState {
         };
         let fps_w = fps_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 11.5 * fscale, 700).ceil() + 2.0 * s)
+            .map(|t| {
+                let w = r
+                    .measure_text_width(t, &family, 11.5 * fscale, 700)
+                    .max(r.measure_text_width("240Hz", &family, 11.5 * fscale, 700));
+                (w + 2.0 * s).ceil()
+            })
             .unwrap_or(0.0);
 
         let priv_w = if has_priv {
             let dots = (self.stats.camera_active as usize) + (self.stats.mic_active as usize);
-            dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s
+            (dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s).ceil()
         } else {
             0.0
         };
 
+        let gap_sm = (8.0 * s).round();
+        let gap_md = (9.0 * s).round();
         let mut right_w = 0.0f32;
         let mut r_items = 0;
         if focus_w > 0.0 {
@@ -2976,35 +3124,35 @@ impl UiState {
         }
         if clk_w > 0.0 {
             if r_items > 0 {
-                right_w += 8.0 * s;
+                right_w += gap_sm;
             }
             right_w += clk_w;
             r_items += 1;
         }
         if bat_w > 0.0 {
             if r_items > 0 {
-                right_w += 9.0 * s;
+                right_w += gap_md;
             }
             right_w += bat_w;
             r_items += 1;
         }
         if sys_w > 0.0 {
             if r_items > 0 {
-                right_w += 8.0 * s;
+                right_w += gap_sm;
             }
             right_w += sys_w;
             r_items += 1;
         }
         if fps_w > 0.0 {
             if r_items > 0 {
-                right_w += 8.0 * s;
+                right_w += gap_sm;
             }
             right_w += fps_w;
             r_items += 1;
         }
         if priv_w > 0.0 {
             if r_items > 0 {
-                right_w += 8.0 * s;
+                right_w += gap_sm;
             }
             right_w += priv_w;
         }
@@ -3582,14 +3730,38 @@ impl UiState {
         };
 
         // Reuse pre-measured strings & widths from `update_idle_width` (ZERO DirectWrite layout allocs/frame!)
+        // Anchor all compact status items to one unified integer origin & fixed compact pill height band
+        // so numbers NEVER jitter relative to each other or vertically during expand/collapse morphs!
+        let pill_h = self.compact_pill_h(s).round();
+        let idle_alpha = if ch > pill_h + 2.0 {
+            (1.0 - ((ch - pill_h) / 36.0).clamp(0.0, 1.0)).powf(1.4)
+        } else {
+            1.0
+        };
+        if idle_alpha <= 0.02 {
+            return;
+        }
+        let text_y = (mid_y - pill_h * 0.5).round();
+        let locked_mid_y = text_y + pill_h * 0.5;
+        let gap_sm = (8.0 * s).round();
+        let gap_md = (9.0 * s).round();
+        let bat_icon_adv = (25.0 * s).round();
         let right_total = self.idle_metrics.right_total;
         let m = &self.idle_metrics;
 
-        let draw_right_group = |r: &mut NativeRenderer, mut rx: f32| {
+        let draw_right_group = |r: &mut NativeRenderer, raw_rx: f32| {
+            let mut rx = raw_rx.round();
             if let Some(ref f_txt) = m.focus_str {
-                let bh = (18.0 * s).min(ch - 8.0).max(14.0);
-                let by = mid_y - bh * 0.5;
-                r.fill_rounded_rect(rx, by, m.focus_w, bh, bh * 0.5, Rgba::new(1.0, 1.0, 1.0, 0.14));
+                let bh = (18.0 * s).min(pill_h - 8.0).max(14.0).round();
+                let by = (locked_mid_y - bh * 0.5).round();
+                r.fill_rounded_rect(
+                    rx,
+                    by,
+                    m.focus_w,
+                    bh,
+                    bh * 0.5,
+                    Rgba::new(1.0, 1.0, 1.0, 0.14 * idle_alpha),
+                );
                 r.draw_rounded_rect(
                     rx,
                     by,
@@ -3597,7 +3769,7 @@ impl UiState {
                     bh,
                     bh * 0.5,
                     1.0,
-                    Rgba::new(1.0, 1.0, 1.0, 0.34),
+                    Rgba::new(1.0, 1.0, 1.0, 0.34 * idle_alpha),
                 );
                 r.draw_text(
                     f_txt,
@@ -3608,50 +3780,52 @@ impl UiState {
                     family,
                     11.5 * eff_fscale,
                     700,
-                    accent,
+                    accent.with_alpha(accent.a * idle_alpha),
                     TextAlign::Center,
                     crisp,
                 );
-                rx += m.focus_w + 8.0 * s;
+                rx += m.focus_w + gap_sm;
             }
             if let Some(ref clk) = m.clk_str {
                 r.draw_text(
                     clk,
                     rx,
-                    cy,
+                    text_y,
                     m.clk_w + 4.0,
-                    ch,
+                    pill_h,
                     family,
                     13.0 * eff_fscale,
                     600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    Rgba::new(1.0, 1.0, 1.0, 0.96 * idle_alpha),
                     TextAlign::Left,
                     crisp,
                 );
-                rx += m.clk_w + 9.0 * s;
+                rx += m.clk_w + gap_md;
             }
             if let Some(ref bat) = m.bat_str {
-                draw_battery_icon(
-                    r,
-                    rx,
-                    mid_y + 0.5 * s,
-                    s,
-                    self.stats.battery_percent,
-                    self.stats.is_charging,
-                );
+                if idle_alpha > 0.25 {
+                    draw_battery_icon(
+                        r,
+                        rx,
+                        locked_mid_y + 0.5 * s,
+                        s,
+                        self.stats.battery_percent,
+                        self.stats.is_charging,
+                    );
+                }
                 let bat_col = if self.stats.is_charging {
-                    Rgba::u8(52, 211, 153, 0.96)
+                    Rgba::u8(52, 211, 153, 0.96 * idle_alpha)
                 } else if self.stats.battery_percent <= 20 {
-                    Rgba::u8(248, 113, 113, 0.96)
+                    Rgba::u8(248, 113, 113, 0.96 * idle_alpha)
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.90)
+                    Rgba::new(1.0, 1.0, 1.0, 0.90 * idle_alpha)
                 };
                 r.draw_text(
                     bat,
-                    (rx + 24.5 * s).round(),
-                    cy - 0.5 * s,
+                    rx + bat_icon_adv,
+                    text_y,
                     m.bat_txt_w + 4.0,
-                    ch,
+                    pill_h,
                     family,
                     12.0 * eff_fscale,
                     600,
@@ -3659,50 +3833,50 @@ impl UiState {
                     TextAlign::Left,
                     crisp,
                 );
-                rx += m.bat_w + 9.0 * s;
+                rx += m.bat_w + gap_sm;
             }
             if let Some(ref sys) = m.sys_str {
                 r.draw_text(
                     sys,
                     rx,
-                    cy,
+                    text_y,
                     m.sys_w + 4.0,
-                    ch,
+                    pill_h,
                     family,
                     11.5 * eff_fscale,
                     600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.85),
+                    Rgba::new(1.0, 1.0, 1.0, 0.85 * idle_alpha),
                     TextAlign::Left,
                     crisp,
                 );
-                rx += m.sys_w + 8.0 * s;
+                rx += m.sys_w + gap_sm;
             }
             if let Some(ref fps) = m.fps_str {
                 r.draw_text(
                     fps,
                     rx,
-                    cy,
+                    text_y,
                     m.fps_w + 4.0,
-                    ch,
+                    pill_h,
                     family,
                     11.5 * eff_fscale,
                     700,
-                    accent,
+                    accent.with_alpha(accent.a * idle_alpha),
                     TextAlign::Left,
                     crisp,
                 );
-                rx += m.fps_w + 8.0 * s;
+                rx += m.fps_w + gap_sm;
             }
             if has_priv && m.priv_w > 0.0 {
-                let mut dx = rx + 4.0 * s;
+                let mut dx = rx + (4.0 * s).round();
                 if self.stats.camera_active {
-                    r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28));
-                    r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(34, 197, 94, 1.0));
-                    dx += 12.0 * s;
+                    r.fill_circle(dx, locked_mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28 * idle_alpha));
+                    r.fill_circle(dx, locked_mid_y, 3.1 * s, Rgba::u8(34, 197, 94, idle_alpha));
+                    dx += (12.0 * s).round();
                 }
                 if self.stats.mic_active {
-                    r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(251, 146, 60, 0.28));
-                    r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(251, 146, 60, 1.0));
+                    r.fill_circle(dx, locked_mid_y, 5.2 * s, Rgba::u8(251, 146, 60, 0.28 * idle_alpha));
+                    r.fill_circle(dx, locked_mid_y, 3.1 * s, Rgba::u8(251, 146, 60, idle_alpha));
                 }
             }
         };
@@ -7239,6 +7413,44 @@ impl UiState {
                     crisp,
                 );
 
+                let auto_hide_edge = self.config.auto_hide_edge;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.auto_hide_edge_title,
+                    tr.auto_hide_edge_sub,
+                    auto_hide_edge,
+                    WidgetAction::ToggleAutoHideEdge,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let magnetic_snap = self.config.magnetic_snap;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.magnetic_snap_title,
+                    tr.magnetic_snap_sub,
+                    magnetic_snap,
+                    WidgetAction::ToggleMagneticSnap,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 let sys_huds = self.config.show_system_huds;
                 y = self.draw_toggle_row(
                     r,
@@ -8926,6 +9138,74 @@ fn wrap_lyric_to_block(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MagneticSnapResult {
+    pub left: f32,
+    pub top: f32,
+    pub preset: Option<&'static str>,
+}
+
+/// Magnetically snaps a dragged capsule `(left, top, w, h)` in monitor-relative DIPs to canonical
+/// anchor points (top-center, top-left, top-right, taskbar-left, bottom work-area/center/edges)
+/// whenever within `threshold` DIPs.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn compute_magnetic_snap(
+    left: f32,
+    top: f32,
+    w: f32,
+    h: f32,
+    mon_w: f32,
+    mon_h: f32,
+    work_bottom: f32,
+    notch_mode: bool,
+    threshold: f32,
+) -> MagneticSnapResult {
+    let left_edge = 12.0f32;
+    let center_x = ((mon_w - w) * 0.5).max(4.0);
+    let right_edge = (mon_w - w - 12.0).max(4.0);
+
+    let h_targets: [(u8, f32); 3] = [(0, left_edge), (1, center_x), (2, right_edge)];
+    let mut best_h: Option<(u8, f32, f32)> = None;
+    for (idx, tx) in h_targets {
+        let d = (left - tx).abs();
+        if d <= threshold && best_h.is_none_or(|(_, _, bd)| d < bd) {
+            best_h = Some((idx, tx, d));
+        }
+    }
+
+    let top_edge = if notch_mode { 0.0f32 } else { 10.0f32 };
+    let tb_h = (mon_h - work_bottom).max(48.0);
+    let tb_top = (mon_h - tb_h).max(0.0);
+    let tb_pill_top = (tb_top + (tb_h - h) * 0.5).clamp(4.0, (mon_h - h - 2.0).max(4.0));
+    let work_pill_top = (work_bottom - h - 8.0).clamp(4.0, (mon_h - h - 4.0).max(4.0));
+
+    let v_targets: [(u8, f32); 3] = [(0, top_edge), (1, tb_pill_top), (2, work_pill_top)];
+    let mut best_v: Option<(u8, f32, f32)> = None;
+    for (idx, ty) in v_targets {
+        let d = (top - ty).abs();
+        if d <= threshold && best_v.is_none_or(|(_, _, bd)| d < bd) {
+            best_v = Some((idx, ty, d));
+        }
+    }
+
+    let snapped_left = best_h.map(|(_, tx, _)| tx).unwrap_or(left);
+    let snapped_top = best_v.map(|(_, ty, _)| ty).unwrap_or(top);
+    let preset = match (best_h.map(|x| x.0), best_v.map(|y| y.0)) {
+        (Some(1), Some(0)) => Some("top-center"),
+        (Some(0), Some(0)) => Some("top-left"),
+        (Some(2), Some(0)) => Some("top-right"),
+        (Some(0), Some(1)) => Some("taskbar-left"),
+        _ => None,
+    };
+
+    MagneticSnapResult {
+        left: snapped_left,
+        top: snapped_top,
+        preset,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9157,5 +9437,84 @@ mod tests {
         // Switching to the Official Audio cut (different videoId) uses its own 0.0s per-song offset!
         ui.media.browser_tab_hint.as_mut().unwrap().video_id = Some("AAAAAAAAAAA".to_string());
         assert!((ui.effective_lyrics_offset() - 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn file_drop_shelf_height_stays_above_render_threshold_and_auto_collapses_unhovered() {
+        let cfg = AppConfig {
+            scale: 0.85,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw.clone());
+        let fx = ui.on_files_dropped(vec!["C:\\tmp\\report.pdf".to_string()]);
+        assert!(!fx.is_empty());
+        assert!(ui.expanded);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
+        assert!(ui.collapse_at.is_some()); // unhovered drop schedules graceful collapse
+        let (_tw, th, _tr) = ui.target_size();
+        assert!(th > 90.0 * 0.85 + 20.0);
+
+        // Empty/whitespace drop does not trap the pill expanded
+        let mut ui2 = UiState::new(AppConfig::default(), hw);
+        assert!(ui2.on_files_dropped(vec!["   ".to_string()]).is_empty());
+        assert!(!ui2.expanded);
+    }
+
+    #[test]
+    fn auto_hide_edge_tucks_to_slim_lip_and_widens_hover_trigger() {
+        let cfg = AppConfig {
+            auto_hide_edge: true,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.set_anchor(false, 1);
+        assert!(ui.is_edge_tucked());
+        let (tw, th, _tr) = ui.target_size();
+        assert!((th - 4.5).abs() < 0.01);
+        ui.capsule_rect = RectF {
+            x: ui.target_x(tw),
+            y: ui.capsule_y(th),
+            w: tw,
+            h: th,
+        };
+        assert!(ui.capsule_rect.y <= 2.5);
+        let hit = ui.hover_hit_rect();
+        assert!(hit.y <= 0.1 && hit.h >= 14.0 && hit.w >= 140.0);
+
+        ui.on_hover_enter();
+        assert!(!ui.is_edge_tucked());
+    }
+
+    #[test]
+    fn magnetic_snap_clicks_to_canonical_anchors_and_edges() {
+        let top_c = compute_magnetic_snap(855.0, 18.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
+        assert_eq!(top_c.preset, Some("top-center"));
+        assert!((top_c.left - 860.0).abs() < 0.01);
+        assert!((top_c.top - 10.0).abs() < 0.01);
+
+        let tb_l = compute_magnetic_snap(18.0, 1044.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
+        assert_eq!(tb_l.preset, Some("taskbar-left"));
+        assert!((tb_l.left - 12.0).abs() < 0.01);
+
+        let free = compute_magnetic_snap(420.0, 360.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
+        assert_eq!(free.preset, None);
+        assert!((free.left - 420.0).abs() < 0.01);
+        assert!((free.top - 360.0).abs() < 0.01);
     }
 }

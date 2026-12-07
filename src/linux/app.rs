@@ -1286,18 +1286,19 @@ mod wayland_backend {
         kde_blur: Option<&org_kde_kwin_blur::OrgKdeKwinBlur>,
         qh: &QueueHandle<WlState>,
         cap: RectF,
+        hit_cap: RectF,
         rad: f32,
         visible: bool,
         input_enabled: bool,
         notch: bool,
     ) {
         let input_region = compositor.create_region(qh, ());
-        if visible && input_enabled && cap.w > 2.0 && cap.h > 2.0 {
+        if visible && input_enabled && hit_cap.w > 2.0 && hit_cap.h > 2.0 {
             input_region.add(
-                (cap.x - 2.0).floor().max(0.0) as i32,
-                (cap.y - 2.0).floor().max(0.0) as i32,
-                (cap.w + 4.0).ceil() as i32,
-                (cap.h + 4.0).ceil() as i32,
+                (hit_cap.x - 2.0).floor().max(0.0) as i32,
+                (hit_cap.y - 2.0).floor().max(0.0) as i32,
+                (hit_cap.w + 4.0).ceil() as i32,
+                (hit_cap.h + 4.0).ceil() as i32,
             );
         }
         surface.set_input_region(Some(&input_region));
@@ -1652,6 +1653,7 @@ mod wayland_backend {
                                 kde_blur.as_ref(),
                                 &qh,
                                 cap,
+                                core.ui.hover_hit_rect(),
                                 core.ui.cur_r,
                                 core.visible,
                                 input_enabled,
@@ -2138,7 +2140,12 @@ mod x11_backend {
                     y += rows;
                 }
                 if cap_changed {
-                    update_xshape_input(&conn, win, cap, core.visible && input_enabled);
+                    update_xshape_input(
+                        &conn,
+                        win,
+                        core.ui.hover_hit_rect(),
+                        core.visible && input_enabled,
+                    );
                     last_cap = cap;
                     was_visible = core.visible;
                     was_input_enabled = input_enabled;

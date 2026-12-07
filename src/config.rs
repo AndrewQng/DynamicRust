@@ -59,6 +59,8 @@ pub struct AppConfig {
     pub ctrl_click_through: bool,     // hold Ctrl while hovering to pass clicks through Island
     pub show_system_huds: bool,       // CapsLock/NumLock, laptop brightness, USB/Bluetooth device HUDs
     pub lock_position: bool,          // lock Island position in place (prevent accidental drag-move)
+    pub auto_hide_edge: bool,         // auto-tuck pill into top screen edge when idle, reveal on hover
+    pub magnetic_snap: bool,          // magnetically snap pill to top-center/corners/edges while dragging
     pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
     pub show_volume_hud: bool,
     pub ambient_glow: bool,
@@ -138,6 +140,8 @@ impl Default for AppConfig {
             ctrl_click_through: true,
             show_system_huds: true,
             lock_position: false,
+            auto_hide_edge: false,
+            magnetic_snap: true,
             pinned_files: Vec::new(),
             show_volume_hud: true,
             ambient_glow: true,
