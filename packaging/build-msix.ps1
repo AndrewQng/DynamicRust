@@ -15,7 +15,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root    = Split-Path -Parent $PSScriptRoot
-$crate   = Join-Path $root "src-tauri"
+$crate   = $root
 $dist    = Join-Path $root "dist"
 $stage   = Join-Path $dist "msix-stage"
 $assets  = Join-Path $stage "Assets"

@@ -31,13 +31,13 @@ jobs:
             "-C", "link-arg=/PDBALTPATH:dynamic-rust.pdb"
           )
           $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join $sep)
-          cargo build --release --manifest-path src-tauri/Cargo.toml
+          cargo build --release
 
       - name: Rename portable binary
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "latest" }
-          Copy-Item "src-tauri\target\release\dynamic-rust.exe" "DynamicRust-$tag-windows-x64.exe"
+          Copy-Item "target\release\dynamic-rust.exe" "DynamicRust-$tag-windows-x64.exe"
 
       - name: Build Microsoft Store MSIX
         shell: pwsh

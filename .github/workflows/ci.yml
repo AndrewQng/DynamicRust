@@ -30,14 +30,12 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
 
       - name: Run Clippy (deny warnings)
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test
 
       - name: Verify release build
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml
+        run: cargo build --release
