@@ -1394,21 +1394,23 @@ unsafe extern "system" fn wnd_proc(
                                 ny = mon.top
                                     + (snap.top * m_scale - cap.y * scale).round() as i32;
                             }
-                            let _ = SetWindowPos(
-                                ctx.hwnd,
-                                HWND_TOPMOST,
-                                nx,
-                                ny,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE,
-                            );
-                            ctx.win_rect = RECT {
-                                left: nx,
-                                top: ny,
-                                right: nx + w,
-                                bottom: ny + h,
-                            };
+                            if nx != ctx.win_rect.left || ny != ctx.win_rect.top {
+                                let _ = SetWindowPos(
+                                    ctx.hwnd,
+                                    HWND_TOPMOST,
+                                    nx,
+                                    ny,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                                ctx.win_rect = RECT {
+                                    left: nx,
+                                    top: ny,
+                                    right: nx + w,
+                                    bottom: ny + h,
+                                };
+                            }
                             return;
                         }
                     }

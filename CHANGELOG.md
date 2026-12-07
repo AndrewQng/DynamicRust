@@ -2,6 +2,13 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Top-Edge Auto-Hide Hover Oscillation**: Extended `hover_hit_rect()` up to `y = 0` while revealed (bridging the top bezel gap) and smoothly faded compact pill text while tucking into the top-edge handle so holding the cursor at the top screen edge never oscillates open/closed.
+
+---
+
 ## [v1.6.0] - 2026-12-08
 
 ### Added

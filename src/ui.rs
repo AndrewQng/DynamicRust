@@ -481,19 +481,33 @@ impl UiState {
                 .is_none_or(|until| Instant::now() >= until)
     }
 
-    /// Interactive hover hit-box: widens vertically/horizontally along the top monitor edge while
-    /// tucked so brushing the top screen bezel reveals the pill effortlessly.
+    /// Interactive hover hit-box: widens along the top monitor edge while tucked AND bridges the
+    /// `0..cap.y` top bezel gap while revealed so holding the cursor at the top edge never falls
+    /// into a dead zone and oscillates open/closed!
     pub fn hover_hit_rect(&self) -> RectF {
-        if self.config.auto_hide_edge && !self.expand_up && self.capsule_rect.h < 18.0 {
+        if self.config.auto_hide_edge && !self.expand_up {
             let s = self.config.scale.clamp(0.85, 1.25);
-            let w = (160.0 * s).max(self.capsule_rect.w + 48.0).min(CANVAS_W);
-            let cx = self.capsule_rect.x + self.capsule_rect.w * 0.5;
-            let x = (cx - w * 0.5).clamp(0.0, (CANVAS_W - w).max(0.0));
-            RectF {
-                x,
-                y: 0.0,
-                w,
-                h: 16.0,
+            let edge_min_w = (160.0 * s).min(CANVAS_W);
+            let cap = self.capsule_rect;
+            let cx = cap.x + cap.w * 0.5;
+            if cap.h < 18.0 {
+                let w = edge_min_w.max(cap.w + 48.0).min(CANVAS_W);
+                let x = (cx - w * 0.5).clamp(0.0, (CANVAS_W - w).max(0.0));
+                RectF {
+                    x,
+                    y: 0.0,
+                    w,
+                    h: 16.0,
+                }
+            } else {
+                let w = cap.w.max(edge_min_w).min(CANVAS_W);
+                let x = (cx - w * 0.5).clamp(0.0, (CANVAS_W - w).max(0.0));
+                RectF {
+                    x,
+                    y: 0.0,
+                    w,
+                    h: (cap.y + cap.h).max(16.0),
+                }
             }
         } else {
             self.capsule_rect
@@ -3735,6 +3749,8 @@ impl UiState {
         let pill_h = self.compact_pill_h(s).round();
         let idle_alpha = if ch > pill_h + 2.0 {
             (1.0 - ((ch - pill_h) / 36.0).clamp(0.0, 1.0)).powf(1.4)
+        } else if ch < pill_h - 2.0 {
+            ((ch - 20.0) / (pill_h - 22.0).max(1.0)).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -9499,6 +9515,19 @@ mod tests {
 
         ui.on_hover_enter();
         assert!(!ui.is_edge_tucked());
+        // Once revealed (pill at y=12, h=36), top-edge cursor (y=4) MUST stay inside hover_hit_rect
+        // so holding the cursor at the top monitor bezel never oscillates open/closed!
+        ui.capsule_rect = RectF {
+            x: ui.target_x(210.0),
+            y: 12.0,
+            w: 210.0,
+            h: 36.0,
+        };
+        let revealed_hit = ui.hover_hit_rect();
+        assert!(revealed_hit.y <= 0.1);
+        assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 4.0));
+        assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 30.0));
+        assert!(!revealed_hit.contains(ui.capsule_rect.x + 105.0, 56.0));
     }
 
     #[test]
