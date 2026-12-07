@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -50,6 +51,7 @@ pub struct AppConfig {
     pub lyrics_offset_secs: f32,      // -60.0..60.0s wired/default sync offset (+delays lyrics, -advances)
     pub lyrics_bt_offset_secs: f32,   // -60.0..60.0s automatic Bluetooth output sync offset
     pub auto_bt_lyrics_offset: bool,  // switch offset automatically when default output is Bluetooth
+    pub song_lyrics_offsets: BTreeMap<String, f32>, // per-track saved fine-tune offset ("yt:<videoId>" or "title|artist")
     pub visualizer_style: String,     // "bars" (WASAPI FFT) | "pulse" (beat orb) | "classic" (lightweight sine)
     pub progress_style: String,       // "wavy" | "slim"
     pub island_shape: String,         // "pill" | "notch" (flush top bezel)
@@ -128,6 +130,7 @@ impl Default for AppConfig {
             lyrics_offset_secs: 0.0,
             lyrics_bt_offset_secs: 0.22,
             auto_bt_lyrics_offset: true,
+            song_lyrics_offsets: BTreeMap::new(),
             visualizer_style: "bars".to_string(),
             progress_style: "wavy".to_string(),
             island_shape: "pill".to_string(),

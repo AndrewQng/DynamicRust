@@ -613,19 +613,21 @@ fn compute_5band_spectrum(samples: &[f32; 64]) -> ([f32; 5], f32) {
         len <<= 1;
     }
 
-    let mag = |bin: usize| -> f32 { (re[bin] * re[bin] + im[bin] * im[bin]).sqrt() / 12.0 };
+    let mag = |bin: usize| -> f32 { (re[bin] * re[bin] + im[bin] * im[bin]).sqrt() / 10.0 };
+    // Pink-noise spectral tilt compensation (+3 dB/oct + boxcar roll-off compensation)
+    // so mid, vocal & treble bands dance at the same expressive height as bass!
     let raw = [
-        (mag(1) * 1.15 + mag(2) * 0.95) * 0.5,
-        (mag(3) + mag(4) + mag(5)) / 3.0 * 1.15,
-        (mag(6) + mag(7) + mag(8) + mag(9) + mag(10)) / 5.0 * 1.35,
-        (mag(11) + mag(12) + mag(14) + mag(16) + mag(18)) / 5.0 * 1.6,
-        (mag(20) + mag(22) + mag(25) + mag(28) + mag(30)) / 5.0 * 1.9,
+        (mag(1) + mag(2)) * 0.55,
+        (mag(3) + mag(4) + mag(5)) / 3.0 * 1.9,
+        (mag(6) + mag(7) + mag(8) + mag(9) + mag(10)) / 5.0 * 3.4,
+        (mag(11) + mag(12) + mag(14) + mag(16) + mag(18)) / 5.0 * 5.2,
+        (mag(20) + mag(22) + mag(25) + mag(28) + mag(30)) / 5.0 * 7.2,
     ];
     let mut bands = [0.0f32; 5];
     for (i, &v) in raw.iter().enumerate() {
-        bands[i] = ((v * 2.4).ln_1p() / 1.45).clamp(0.0, 1.0);
+        bands[i] = ((v * 3.6).ln_1p() / 1.15).clamp(0.0, 1.0);
     }
-    let beat = (bands[0] * 0.62 + bands[1] * 0.38).clamp(0.0, 1.0);
+    let beat = (bands[0] * 0.58 + bands[1] * 0.42).clamp(0.0, 1.0);
     (bands, beat)
 }
 
@@ -639,14 +641,18 @@ fn run_wasapi_loopback_fft(
     }
 
     let mut smooth = [0.0f32; 5];
+    let mut band_peak = [0.22f32; 5];
     let mut smooth_beat = 0.0f32;
+    let mut agc_peak = 0.12f32;
     let mut ring = [0.0f32; 64];
     let mut ring_idx: usize = 0;
 
     loop {
         if !active.load(Ordering::Relaxed) {
             smooth = [0.0; 5];
+            band_peak = [0.22; 5];
             smooth_beat = 0.0;
+            agc_peak = 0.12;
             for slot in bands_out.iter() {
                 slot.store(0.0f32.to_bits(), Ordering::Relaxed);
             }
@@ -692,29 +698,39 @@ fn run_wasapi_loopback_fft(
                     let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
                         || data_ptr.is_null();
                     let ch = channels.max(1) as usize;
-                    let stride = (num_frames as usize / 64).max(1);
                     if !silent && num_frames > 0 {
                         got_audio = true;
-                        for f in (0..num_frames as usize).step_by(stride) {
-                            let sample = if is_float && bits_per_sample == 32 {
-                                let p = data_ptr.add(f * ch * 4) as *const f32;
-                                let mut acc = 0.0f32;
-                                for c in 0..ch.min(2) {
-                                    acc += *p.add(c);
-                                }
-                                acc / (ch.min(2) as f32)
-                            } else if bits_per_sample == 16 {
-                                let p = data_ptr.add(f * ch * 2) as *const i16;
-                                let mut acc = 0.0f32;
-                                for c in 0..ch.min(2) {
-                                    acc += (*p.add(c) as f32) / 32768.0;
-                                }
-                                acc / (ch.min(2) as f32)
-                            } else {
-                                0.0
-                            };
-                            ring[ring_idx] = sample;
+                        // Anti-aliased 4-sample boxcar decimation (~48kHz -> ~12kHz) so bass & vocals
+                        // map cleanly into our 64-pt FFT bins without high-frequency aliasing jitter!
+                        let step = 4usize;
+                        let n = num_frames as usize;
+                        let mut f = 0usize;
+                        while f < n {
+                            let end = (f + step).min(n);
+                            let mut blk = 0.0f32;
+                            for k in f..end {
+                                let sample = if is_float && bits_per_sample == 32 {
+                                    let p = data_ptr.add(k * ch * 4) as *const f32;
+                                    let mut acc = 0.0f32;
+                                    for c in 0..ch.min(2) {
+                                        acc += *p.add(c);
+                                    }
+                                    acc / (ch.min(2) as f32)
+                                } else if bits_per_sample == 16 {
+                                    let p = data_ptr.add(k * ch * 2) as *const i16;
+                                    let mut acc = 0.0f32;
+                                    for c in 0..ch.min(2) {
+                                        acc += (*p.add(c) as f32) / 32768.0;
+                                    }
+                                    acc / (ch.min(2) as f32)
+                                } else {
+                                    0.0
+                                };
+                                blk += sample;
+                            }
+                            ring[ring_idx] = blk / ((end - f) as f32);
                             ring_idx = (ring_idx + 1) & 63;
+                            f = end;
                         }
                     }
                     let _ = capture.ReleaseBuffer(num_frames);
@@ -722,28 +738,57 @@ fn run_wasapi_loopback_fft(
             }
 
             if got_audio {
-                let (raw_bands, raw_beat) = compute_5band_spectrum(&ring);
+                // Automatic Gain Control (AGC) so quiet Windows volume (10-30%) & soft acoustic tracks
+                // animate with the exact same expressive dynamic range as loud tracks!
+                let mut frame_peak = 0.0f32;
+                for &s in &ring {
+                    let a = s.abs();
+                    if a > frame_peak {
+                        frame_peak = a;
+                    }
+                }
+                if frame_peak > agc_peak {
+                    agc_peak += (frame_peak - agc_peak) * 0.25;
+                } else {
+                    agc_peak = (agc_peak * 0.992).max(0.035);
+                }
+                let gain = if frame_peak > 0.0008 {
+                    (0.55 / agc_peak.max(0.035)).clamp(1.0, 14.0)
+                } else {
+                    1.0
+                };
+                let mut norm_ring = [0.0f32; 64];
+                for i in 0..64 {
+                    norm_ring[i] = (ring[i] * gain).clamp(-1.0, 1.0);
+                }
+                let (raw_bands, raw_beat) = compute_5band_spectrum(&norm_ring);
                 for i in 0..5 {
-                    let target = raw_bands[i];
-                    smooth[i] = if target > smooth[i] {
-                        smooth[i] + (target - smooth[i]) * 0.68
+                    // Per-band auto-leveling so bass, vocals, and treble all bounce with full dynamic range!
+                    if raw_bands[i] > band_peak[i] {
+                        band_peak[i] += (raw_bands[i] - band_peak[i]) * 0.22;
                     } else {
-                        smooth[i] * 0.80
+                        band_peak[i] = (band_peak[i] * 0.994).max(0.14);
+                    }
+                    let target = (raw_bands[i] / band_peak[i]).powf(0.78).clamp(0.0, 1.0);
+                    smooth[i] = if target > smooth[i] {
+                        smooth[i] + (target - smooth[i]) * 0.46
+                    } else {
+                        smooth[i] + (target - smooth[i]) * 0.18
                     };
                     bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
                 }
                 smooth_beat = if raw_beat > smooth_beat {
-                    smooth_beat + (raw_beat - smooth_beat) * 0.65
+                    smooth_beat + (raw_beat - smooth_beat) * 0.42
                 } else {
-                    smooth_beat * 0.82
+                    smooth_beat + (raw_beat - smooth_beat) * 0.16
                 };
                 bands_out[5].store(smooth_beat.to_bits(), Ordering::Relaxed);
             } else {
                 for i in 0..5 {
-                    smooth[i] *= 0.78;
+                    smooth[i] *= 0.86;
                     bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
                 }
-                smooth_beat *= 0.78;
+                smooth_beat *= 0.86;
                 bands_out[5].store(smooth_beat.to_bits(), Ordering::Relaxed);
             }
 

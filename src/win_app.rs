@@ -477,6 +477,12 @@ fn ms_until_next_minute() -> u32 {
 
 fn sync_timers(ctx: &mut AppContext) {
     sync_taskbar_owner(ctx);
+    let want_sys = ctx.ui.wants_live_sys_stats();
+    let prev_sys = ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed);
+    if want_sys && !prev_sys {
+        ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+        ctx.sys_ctrl.trigger_refresh();
+    }
     unsafe {
         // 1. Minute-aligned clock timer (only active when show_clock is enabled!)
         if ctx.ui.config.show_clock {
@@ -1399,6 +1405,7 @@ unsafe extern "system" fn wnd_proc(
             with_ctx(|ctx| {
                 let eff = ctx.ui.on_wheel(delta);
                 apply_effects(ctx, eff);
+                sync_timers(ctx);
             });
             LRESULT(0)
         }
@@ -1505,6 +1512,7 @@ unsafe extern "system" fn wnd_proc(
             with_ctx(|ctx| {
                 if let Ok(s) = ctx.sys_ctrl.latest.lock() {
                     ctx.ui.stats = s.clone();
+                    ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                     ctx.ui.dirty = true;
                 }
             });
@@ -2104,20 +2112,6 @@ pub fn run() {
                     };
                     last_frame = now;
 
-                    let prev_cap = ctx.ui.capsule_rect;
-                    let effects = ctx.ui.tick(dt);
-                    apply_effects(ctx, effects);
-
-                    // Re-verify click-through if the capsule resized under a stationary cursor
-                    let cur_cap = ctx.ui.capsule_rect;
-                    let cap_moved = (cur_cap.x - prev_cap.x).abs() > 0.5
-                        || (cur_cap.y - prev_cap.y).abs() > 0.5
-                        || (cur_cap.w - prev_cap.w).abs() > 0.5
-                        || (cur_cap.h - prev_cap.h).abs() > 0.5;
-                    if cap_moved && ctx.cursor_in_halo {
-                        evaluate_hover_from_cursor(ctx, true);
-                    }
-
                     let want_spec = ctx.ui.wants_live_spectrum();
                     ctx.spectrum.set_active(want_spec);
                     if want_spec {
@@ -2127,6 +2121,27 @@ pub fn run() {
                     } else {
                         ctx.ui.spectrum_bands = [0.0; 5];
                         ctx.ui.spectrum_beat = 0.0;
+                    }
+
+                    let prev_cap = ctx.ui.capsule_rect;
+                    let effects = ctx.ui.tick(dt);
+                    apply_effects(ctx, effects);
+                    let want_sys = ctx.ui.wants_live_sys_stats();
+                    if ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed) != want_sys
+                        && want_sys
+                    {
+                        ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+                        ctx.sys_ctrl.trigger_refresh();
+                    }
+
+                    // Re-verify click-through if the capsule resized under a stationary cursor
+                    let cur_cap = ctx.ui.capsule_rect;
+                    let cap_moved = (cur_cap.x - prev_cap.x).abs() > 0.5
+                        || (cur_cap.y - prev_cap.y).abs() > 0.5
+                        || (cur_cap.w - prev_cap.w).abs() > 0.5
+                        || (cur_cap.h - prev_cap.h).abs() > 0.5;
+                    if cap_moved && ctx.cursor_in_halo {
+                        evaluate_hover_from_cursor(ctx, true);
                     }
 
                     if animating || ctx.ui.dirty {
