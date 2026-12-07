@@ -721,6 +721,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 if prev_notif != ctx.ui.config.show_notifications {
                     let _ = ctx.notif_ctrl.wake_tx.send(NotifWake::ConfigChanged);
                 }
+                ctx.media_ctrl
+                    .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
                 if (ctx.ui.config.show_sys_stats && !prev_sys)
                     || (ctx.ui.config.show_battery && !prev_bat)
                     || (ctx.ui.config.show_privacy_dots && !prev_priv)
@@ -835,6 +837,9 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                         &ctx.ui.media.app_name,
                         &ctx.ui.media.title,
                         &ctx.ui.media.artist,
+                        &ctx.ui.media.album,
+                        ctx.ui.media.is_playing,
+                        ctx.ui.media.browser_tab_hint.clone(),
                     );
                 }
             }
@@ -1000,6 +1005,9 @@ unsafe extern "system" fn wnd_proc(
                                     &ctx.ui.media.app_name,
                                     &ctx.ui.media.title,
                                     &ctx.ui.media.artist,
+                                    &ctx.ui.media.album,
+                                    ctx.ui.media.is_playing,
+                                    ctx.ui.media.browser_tab_hint.clone(),
                                 );
                                 if was_collapsed && !ctx.ui.config.hover_to_open {
                                     ctx.ui.expanded = false;
@@ -1054,7 +1062,7 @@ unsafe extern "system" fn wnd_proc(
                     info
                 });
                 if let Some(info) = next_info {
-                    if !info.has_session {
+                    if !info.has_session || info.thumbnail_id == 0 {
                         ctx.ui.art = None;
                         ctx.ui.art_id = 0;
                     }
@@ -1440,7 +1448,8 @@ fn main() {
 
     // Start background native services (NON-BLOCKING startup — zero duplicate sync Core Audio calls!)
     let hwnd_raw = hwnd.0 as isize;
-    let media_ctrl = media::start_media_service(hwnd_raw, WM_APP_MEDIA);
+    let media_ctrl =
+        media::start_media_service(hwnd_raw, WM_APP_MEDIA, initial_cfg.web_browsing_mode);
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,
