@@ -121,5 +121,10 @@ pub fn read_app_ram_mb() -> f32 {
 }
 
 pub fn trim_process_working_set() {
-    // macOS libmalloc releases unused magazine pages asynchronously; no explicit trim syscall needed.
+    extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
 }

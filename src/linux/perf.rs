@@ -90,8 +90,19 @@ pub fn detect_monitor_refresh_hz() -> u32 {
     60
 }
 
+fn read_proc_stack<const N: usize>(path: &str, buf: &mut [u8; N]) -> Option<usize> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let n = f.read(buf).ok()?;
+    Some(n)
+}
+
 pub fn read_system_memory_gb() -> (f32, f32) {
-    let Ok(content) = std::fs::read_to_string("/proc/meminfo") else {
+    let mut buf = [0u8; 512];
+    let Some(n) = read_proc_stack("/proc/meminfo", &mut buf) else {
+        return (16.0, 0.0);
+    };
+    let Ok(content) = std::str::from_utf8(&buf[..n]) else {
         return (16.0, 0.0);
     };
     let mut total_kb = 0u64;
@@ -109,6 +120,9 @@ pub fn read_system_memory_gb() -> (f32, f32) {
                 .next()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
+            if total_kb > 0 {
+                break;
+            }
         }
     }
     if total_kb == 0 {
@@ -124,7 +138,11 @@ pub fn read_system_memory_gb() -> (f32, f32) {
 }
 
 pub fn read_app_ram_mb() -> f32 {
-    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+    let mut buf = [0u8; 128];
+    let Some(n) = read_proc_stack("/proc/self/statm", &mut buf) else {
+        return 0.0;
+    };
+    let Ok(statm) = std::str::from_utf8(&buf[..n]) else {
         return 0.0;
     };
     let rss_pages: u64 = statm
@@ -138,7 +156,7 @@ pub fn read_app_ram_mb() -> f32 {
 }
 
 pub fn trim_process_working_set() {
-    // On glibc Linux, `malloc_trim(0)` releases unused heap pages back to the OS cleanly.
+    #[cfg(target_env = "gnu")]
     unsafe {
         extern "C" {
             fn malloc_trim(pad: usize) -> libc::c_int;

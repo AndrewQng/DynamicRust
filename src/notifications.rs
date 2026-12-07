@@ -1552,6 +1552,7 @@ fn poll_winrt_toasts(
     };
     let count = list.Size().unwrap_or(0);
     let mut live_ids = HashSet::with_capacity(count as usize);
+    let toast_binding = KnownNotificationBindings::ToastGeneric().ok();
 
     for i in 0..count {
         let Ok(n) = list.GetAt(i) else { continue };
@@ -1559,6 +1560,13 @@ fn poll_winrt_toasts(
         live_ids.insert(id);
 
         let creation_ticks = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
+        if *winrt_seeded
+            && seen_toasts
+                .get(&id)
+                .is_some_and(|prev| prev.creation_ticks == creation_ticks)
+        {
+            continue;
+        }
 
         let raw_app = n
             .AppInfo()
@@ -1571,8 +1579,8 @@ fn poll_winrt_toasts(
         let mut lines: Vec<String> = Vec::new();
         if let Ok(notif) = n.Notification() {
             if let Ok(vis) = notif.Visual() {
-                if let Ok(binding_name) = KnownNotificationBindings::ToastGeneric() {
-                    if let Ok(binding) = vis.GetBinding(&binding_name) {
+                if let Some(ref binding_name) = toast_binding {
+                    if let Ok(binding) = vis.GetBinding(binding_name) {
                         if let Ok(texts) = binding.GetTextElements() {
                             let tcount = texts.Size().unwrap_or(0);
                             for j in 0..tcount {
@@ -1959,7 +1967,7 @@ impl AppleMusicUiaReader {
             let Some(stem) = window_exe_name(hwnd) else {
                 return BOOL(1);
             };
-            if stem != "applemusic" {
+            if stem.trim_end_matches(".exe") != "applemusic" {
                 return BOOL(1);
             }
             let len = GetWindowTextLengthW(hwnd);

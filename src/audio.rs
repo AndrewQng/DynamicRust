@@ -17,7 +17,8 @@ use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -120,26 +121,37 @@ fn read_device_id(device: &IMMDevice) -> String {
     unsafe { guard.0.to_string().unwrap_or_default() }
 }
 
-fn read_friendly_name(device: &IMMDevice) -> String {
-    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
-        return String::new();
-    };
-    let Ok(prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
-        return String::new();
-    };
-    prop.to_string()
+struct ComInitGuard(bool);
+
+impl ComInitGuard {
+    unsafe fn new() -> Self {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        Self(hr.is_ok())
+    }
 }
 
-fn read_is_bluetooth(device: &IMMDevice, name: &str) -> bool {
-    if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) } {
-        if let Ok(prop) = unsafe { store.GetValue(&PKEY_DEVICE_ENUMERATOR_NAME) } {
-            let enumerator = prop.to_string().to_uppercase();
-            if enumerator.starts_with("BTH") {
-                return true;
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
             }
         }
     }
-    looks_like_bluetooth_name(name)
+}
+
+fn read_device_props(device: &IMMDevice) -> (String, bool) {
+    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
+        return (String::new(), false);
+    };
+    let name = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }
+        .map(|p| p.to_string())
+        .unwrap_or_default();
+    let is_bt = unsafe { store.GetValue(&PKEY_DEVICE_ENUMERATOR_NAME) }
+        .ok()
+        .is_some_and(|p| p.to_string().to_ascii_uppercase().starts_with("BTH"))
+        || looks_like_bluetooth_name(&name);
+    (name, is_bt)
 }
 
 pub fn looks_like_bluetooth_name(name: &str) -> bool {
@@ -183,7 +195,7 @@ fn looks_like_headphone(name: &str) -> bool {
 /// Enumerates all active audio playback (render) endpoints: speakers, headphones, monitors, Bluetooth.
 pub fn list_output_devices() -> Vec<AudioDevice> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComInitGuard::new();
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
@@ -209,12 +221,11 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
             if id.is_empty() {
                 continue;
             }
-            let name = read_friendly_name(&dev);
+            let (name, is_bluetooth) = read_device_props(&dev);
             if name.is_empty() {
                 continue;
             }
             let is_default = !default_id.is_empty() && id == default_id;
-            let is_bluetooth = read_is_bluetooth(&dev, &name);
             let is_headphone = is_bluetooth || looks_like_headphone(&name);
             devices.push(AudioDevice {
                 id,
@@ -344,7 +355,7 @@ where
     F: FnOnce(&IAudioEndpointVolume) -> Result<R, String>,
 {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComInitGuard::new();
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("CoCreateInstance failed: {e}"))?;
@@ -581,25 +592,58 @@ impl AudioSpectrum {
     }
 }
 
+struct FftTables {
+    hann: [f32; 64],
+    // Packed twiddles for stages len=2,4,8,16,32,64: total 1+2+4+8+16+32 = 63 entries
+    sin_t: [f32; 63],
+    cos_t: [f32; 63],
+}
+
+fn fft_tables() -> &'static FftTables {
+    static TABLES: std::sync::OnceLock<FftTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut hann = [0.0f32; 64];
+        for (i, slot) in hann.iter_mut().enumerate() {
+            *slot = 0.5 * (1.0 - ((2.0 * std::f32::consts::PI * i as f32) / 63.0).cos());
+        }
+        let mut sin_t = [0.0f32; 63];
+        let mut cos_t = [0.0f32; 63];
+        let mut off = 0usize;
+        let mut len = 2usize;
+        while len <= 64 {
+            let half = len / 2;
+            let angle = -2.0 * std::f32::consts::PI / len as f32;
+            for k in 0..half {
+                let (s, c) = (angle * k as f32).sin_cos();
+                sin_t[off + k] = s;
+                cos_t[off + k] = c;
+            }
+            off += half;
+            len <<= 1;
+        }
+        FftTables { hann, sin_t, cos_t }
+    })
+}
+
 /// Zero-allocation 64-point Radix-2 Cooley-Tukey FFT producing 5 perceptual frequency bands + beat energy.
 fn compute_5band_spectrum(samples: &[f32; 64]) -> ([f32; 5], f32) {
+    let tbl = fft_tables();
     let mut re = [0.0f32; 64];
     let mut im = [0.0f32; 64];
 
     for (i, &s) in samples.iter().enumerate() {
-        let w = 0.5 * (1.0 - ((2.0 * std::f32::consts::PI * i as f32) / 63.0).cos());
         let rev = (i as u8).reverse_bits() >> 2;
-        re[rev as usize] = s * w;
+        re[rev as usize] = s * tbl.hann[i];
     }
 
+    let mut off = 0usize;
     let mut len = 2usize;
     while len <= 64 {
         let half = len / 2;
-        let angle = -2.0 * std::f32::consts::PI / len as f32;
         for start in (0..64).step_by(len) {
             for k in 0..half {
-                let theta = angle * k as f32;
-                let (sin_t, cos_t) = theta.sin_cos();
+                let sin_t = tbl.sin_t[off + k];
+                let cos_t = tbl.cos_t[off + k];
                 let u_re = re[start + k];
                 let u_im = im[start + k];
                 let v_re = re[start + k + half] * cos_t - im[start + k + half] * sin_t;
@@ -610,6 +654,7 @@ fn compute_5band_spectrum(samples: &[f32; 64]) -> ([f32; 5], f32) {
                 im[start + k + half] = u_im - v_im;
             }
         }
+        off += half;
         len <<= 1;
     }
 
@@ -713,7 +758,29 @@ fn run_wasapi_loopback_fft(
                                     let p = data_ptr.add(k * ch * 4) as *const f32;
                                     let mut acc = 0.0f32;
                                     for c in 0..ch.min(2) {
-                                        acc += *p.add(c);
+                                        let v = *p.add(c);
+                                        if v.is_finite() {
+                                            acc += v;
+                                        }
+                                    }
+                                    acc / (ch.min(2) as f32)
+                                } else if !is_float && bits_per_sample == 32 {
+                                    let p = data_ptr.add(k * ch * 4) as *const i32;
+                                    let mut acc = 0.0f32;
+                                    for c in 0..ch.min(2) {
+                                        acc += (*p.add(c) as f32) / 2_147_483_648.0;
+                                    }
+                                    acc / (ch.min(2) as f32)
+                                } else if !is_float && bits_per_sample == 24 {
+                                    let p = data_ptr.add(k * ch * 3);
+                                    let mut acc = 0.0f32;
+                                    for c in 0..ch.min(2) {
+                                        let b = p.add(c * 3);
+                                        let raw = ((*b as i32)
+                                            | ((*b.add(1) as i32) << 8)
+                                            | ((*b.add(2) as i8 as i32) << 16))
+                                            as f32;
+                                        acc += raw / 8_388_608.0;
                                     }
                                     acc / (ch.min(2) as f32)
                                 } else if bits_per_sample == 16 {
@@ -758,8 +825,8 @@ fn run_wasapi_loopback_fft(
                     1.0
                 };
                 let mut norm_ring = [0.0f32; 64];
-                for i in 0..64 {
-                    norm_ring[i] = (ring[i] * gain).clamp(-1.0, 1.0);
+                for (i, slot) in norm_ring.iter_mut().enumerate() {
+                    *slot = (ring[(ring_idx + i) & 63] * gain).clamp(-1.0, 1.0);
                 }
                 let (raw_bands, raw_beat) = compute_5band_spectrum(&norm_ring);
                 for i in 0..5 {
@@ -841,7 +908,17 @@ unsafe fn open_loopback_capture(
     let fmt = *mix_ptr;
     let channels = fmt.nChannels;
     let bits = fmt.wBitsPerSample;
-    let is_float = fmt.wFormatTag == 3 || (fmt.wFormatTag == 0xFFFE && bits == 32);
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x0000_0003_0000_0010_8000_00AA_0038_9B71);
+    let is_float = if fmt.wFormatTag == 3 {
+        true
+    } else if fmt.wFormatTag == 0xFFFE && fmt.cbSize >= 22 {
+        // WAVEFORMATEXTENSIBLE::SubFormat sits at byte offset 24 (18B WAVEFORMATEX + 2B Samples + 4B ChannelMask)
+        let subformat = std::ptr::read_unaligned((mix_ptr as *const u8).add(24) as *const GUID);
+        subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    } else {
+        false
+    };
 
     let init_res = client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,

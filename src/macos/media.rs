@@ -589,6 +589,8 @@ fn run_media_loop(
 ) {
     let mc_bin = find_media_control_bin();
     let mut art_cache: HashMap<String, ArtEntry> = HashMap::new();
+    let mut last_b64_hash: u64 = 0;
+    let mut last_b64_art: Option<(Arc<Vec<u8>>, u64)> = None;
     let mut pinned_id: Option<String> = None;
 
     loop {
@@ -624,11 +626,22 @@ fn run_media_loop(
 
         let next_info = if let Some(active) = last_sessions.get(last_idx) {
             let art = if !active.art_base64.is_empty() {
-                decode_base64(&active.art_base64).map(|bytes| {
-                    let h = hash_bytes(&bytes);
-                    (Arc::new(bytes), h)
-                })
+                let b64_h = hash_bytes(active.art_base64.as_bytes());
+                if b64_h == last_b64_hash && last_b64_art.is_some() {
+                    last_b64_art.clone()
+                } else {
+                    let decoded = decode_base64(&active.art_base64).map(|bytes| {
+                        let h = hash_bytes(&bytes);
+                        (Arc::new(bytes), h)
+                    });
+                    last_b64_hash = b64_h;
+                    last_b64_art = decoded.clone();
+                    decoded
+                }
             } else {
+                if art_cache.len() > 4 {
+                    art_cache.clear();
+                }
                 fetch_art_url(&active.art_url, &mut art_cache)
             };
 

@@ -393,6 +393,7 @@ impl CompositionBackdrop {
             Z: 0.0,
         });
         let _ = self.backdrop_visual.SetSize(Vector2 { X: pw, Y: ph });
+        let _ = self.backdrop_visual.SetIsVisible(op > 0.005);
         let _ = self.backdrop_visual.SetOpacity(op);
         let _ = self.clip_geom.SetSize(Vector2 { X: pw, Y: ph });
         let _ = self.clip_geom.SetCornerRadius(Vector2 { X: pr, Y: pr });

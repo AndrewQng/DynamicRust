@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,7 +200,12 @@ impl Default for AppConfig {
     }
 }
 
-fn config_file_path() -> PathBuf {
+fn config_file_path() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(build_config_file_path)
+}
+
+fn build_config_file_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var("APPDATA")
@@ -237,9 +243,9 @@ fn config_file_path() -> PathBuf {
 pub fn load_config() -> AppConfig {
     let path = config_file_path();
     // Guard against oversized/corrupted config files (max 256 KB)
-    if let Ok(meta) = fs::metadata(&path) {
+    if let Ok(meta) = fs::metadata(path) {
         if meta.len() <= 262_144 {
-            if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(content) = fs::read_to_string(path) {
                 if let Ok(parsed) = serde_json::from_str::<AppConfig>(&content) {
                     return parsed;
                 }
@@ -257,5 +263,14 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+    }
+    Ok(())
 }

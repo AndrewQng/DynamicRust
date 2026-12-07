@@ -819,11 +819,23 @@ pub fn start_system_monitor(
             let mut audio_enum_tried = false;
             let mut reg_watcher: Option<ConsentRegWatcher> = None;
             let mut last: Option<SystemStats> = None;
+            let mut last_priv_at: Option<std::time::Instant> = None;
+            let mut last_bat_at: Option<std::time::Instant> = None;
+            let mut cached_power = (false, 100u8, true);
+            let mut cached_priv = (false, false);
+            let mut prev_want_sys = false;
+            let mut force_priv = true;
+            let mut force_bat = true;
 
             loop {
                 let want_sys = active_ref.load(Ordering::Relaxed);
                 let want_bat = battery_ref.load(Ordering::Relaxed);
                 let want_priv = privacy_ref.load(Ordering::Relaxed);
+
+                if !want_sys && prev_want_sys {
+                    sampler = CpuSampler::default();
+                }
+                prev_want_sys = want_sys;
 
                 if want_priv {
                     if !audio_enum_tried {
@@ -834,14 +846,27 @@ pub fn start_system_monitor(
                     }
                     if reg_watcher.is_none() {
                         reg_watcher = ConsentRegWatcher::new();
+                        force_priv = true;
                     }
                 } else {
                     reg_watcher = None;
+                    cached_priv = (false, false);
+                    last_priv_at = None;
                 }
 
                 if want_sys || want_bat || want_priv {
+                    let now = std::time::Instant::now();
                     let (has_battery, battery_percent, is_charging) = if want_bat || want_sys {
-                        read_power()
+                        let bat_due = force_bat
+                            || last_bat_at
+                                .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(30))
+                                .unwrap_or(true);
+                        if bat_due {
+                            cached_power = read_power();
+                            last_bat_at = Some(now);
+                            force_bat = false;
+                        }
+                        cached_power
                     } else {
                         (false, 100, true)
                     };
@@ -853,7 +878,20 @@ pub fn start_system_monitor(
                         (0, 0, 0.0, 0.0)
                     };
                     let (camera_active, mic_active) = if want_priv {
-                        read_privacy_dots(&audio_enum)
+                        let priv_interval = if reg_watcher.is_some() { 15 } else { 3 };
+                        let priv_due = force_priv
+                            || last_priv_at
+                                .map(|t| {
+                                    now.duration_since(t)
+                                        >= std::time::Duration::from_secs(priv_interval)
+                                })
+                                .unwrap_or(true);
+                        if priv_due {
+                            cached_priv = read_privacy_dots(&audio_enum);
+                            last_priv_at = Some(now);
+                            force_priv = false;
+                        }
+                        cached_priv
                     } else {
                         (false, false)
                     };
@@ -886,10 +924,6 @@ pub fn start_system_monitor(
                 }
 
                 // Event-driven kernel wait!
-                // - CPU/RAM telemetry ON: 1.4s cadence
-                // - Privacy dots ON (with kernel RegNotifyChangeKeyValue armed!): instant <1ms wake on Cam/Mic change, 15s sparse safety check
-                // - Battery only (handled instantly via WM_POWERBROADCAST): 60s safety check
-                // - All OFF: INFINITE kernel sleep (0.00% CPU, 0 wakeups!)
                 let wait_ms: u32 = if want_sys {
                     1_400
                 } else if want_priv {
@@ -904,13 +938,20 @@ pub fn start_system_monitor(
                     if let Some(ref watcher) = reg_watcher {
                         let handles = [wake_ref.raw(), watcher.event_handle()];
                         let res = WaitForMultipleObjects(&handles, false, wait_ms);
-                        // WAIT_OBJECT_0 + 1 == 1 means Registry key changed; re-arm immediately!
-                        if res.0 == 1 {
+                        if res.0 == 0 {
+                            force_bat = true;
+                            force_priv = true;
+                        } else if res.0 == 1 {
                             watcher.rearm();
+                            force_priv = true;
                         }
                     } else {
                         let handles = [wake_ref.raw()];
-                        let _ = WaitForMultipleObjects(&handles, false, wait_ms);
+                        let res = WaitForMultipleObjects(&handles, false, wait_ms);
+                        if res.0 == 0 {
+                            force_bat = true;
+                            force_priv = true;
+                        }
                     }
                 }
             }

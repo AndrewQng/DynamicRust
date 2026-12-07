@@ -218,6 +218,11 @@ impl HighResTimer {
             )
             .ok()
             .filter(|h| !h.is_invalid())
+            .or_else(|| {
+                CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS)
+                    .ok()
+                    .filter(|h| !h.is_invalid())
+            })
         };
         Self { handle }
     }

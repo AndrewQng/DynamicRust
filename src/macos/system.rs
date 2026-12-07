@@ -308,7 +308,7 @@ fn is_mic_active() -> bool {
     };
     let running_addr = AudioObjectPropertyAddress {
         selector: u32::from_be_bytes(*b"gone"),
-        scope: u32::from_be_bytes(*b"inpt"),
+        scope: u32::from_be_bytes(*b"glob"),
         element: 0,
     };
     for id in ids {
@@ -479,10 +479,18 @@ pub fn start_system_monitor(
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut cpu = CpuSampler::default();
+            let mut last_bat_at: Option<std::time::Instant> = None;
+            let mut cached_power = (false, 100u8, true);
+            let mut prev_want_sys = false;
             loop {
                 let want_sys = active_bg.load(Ordering::Relaxed);
                 let want_bat = battery_bg.load(Ordering::Relaxed);
                 let want_priv = privacy_bg.load(Ordering::Relaxed);
+
+                if !want_sys && prev_want_sys {
+                    cpu = CpuSampler::default();
+                }
+                prev_want_sys = want_sys;
 
                 if !want_sys && !want_bat && !want_priv {
                     if wake_rx.recv().is_err() {
@@ -492,7 +500,14 @@ pub fn start_system_monitor(
                 }
 
                 let (has_battery, battery_percent, is_charging) = if want_bat {
-                    read_power()
+                    let due = last_bat_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(30))
+                        .unwrap_or(true);
+                    if due {
+                        cached_power = read_power();
+                        last_bat_at = Some(std::time::Instant::now());
+                    }
+                    cached_power
                 } else {
                     (false, 100, true)
                 };

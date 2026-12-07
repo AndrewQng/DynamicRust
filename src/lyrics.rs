@@ -738,21 +738,25 @@ fn strip_enhanced_lrc_tags(raw: &str) -> (String, Option<f64>) {
 const INSTRUMENTAL_GAP_SECS: f64 = 5.0;
 
 fn insert_instrumental_breaks(
-    timed_lines: Vec<(f64, Option<f64>, String)>,
+    mut timed_lines: Vec<(f64, Option<f64>, String)>,
     song_secs: Option<f64>,
 ) -> Vec<LyricLine> {
     let mut out = Vec::with_capacity(timed_lines.len() + 4);
     let n = timed_lines.len();
-    for (i, (start, end_opt, text)) in timed_lines.iter().enumerate() {
+    for i in 0..n {
+        let start = timed_lines[i].0;
+        let end_opt = timed_lines[i].1;
+        let text = std::mem::take(&mut timed_lines[i].2);
+        let is_empty = text.is_empty();
         out.push(LyricLine {
-            time_secs: *start,
-            text: text.clone(),
+            time_secs: start,
+            text,
         });
-        if text.is_empty() {
+        if is_empty {
             continue;
         }
-        if let Some(end) = *end_opt {
-            if end > *start {
+        if let Some(end) = end_opt {
+            if end > start {
                 let next_start = timed_lines.get(i + 1).map(|(s, _, _)| *s);
                 let next_is_empty = timed_lines.get(i + 1).is_some_and(|(_, _, t)| t.is_empty());
                 if let Some(ns) = next_start {
@@ -874,8 +878,10 @@ pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLi
             } else {
                 String::new()
             };
-            let multi = timestamps.len() > 1;
-            for ts in timestamps {
+            let ts_len = timestamps.len();
+            let multi = ts_len > 1;
+            let mut text_opt = Some(text);
+            for (ti, ts) in timestamps.into_iter().enumerate() {
                 if entries.len() >= 2000 {
                     break;
                 }
@@ -887,7 +893,12 @@ pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLi
                 } else {
                     None
                 };
-                entries.push((start, end_opt, text.clone()));
+                let line_text = if ti + 1 == ts_len {
+                    text_opt.take().unwrap_or_default()
+                } else {
+                    text_opt.as_ref().cloned().unwrap_or_default()
+                };
+                entries.push((start, end_opt, line_text));
             }
         }
     }
@@ -1529,26 +1540,26 @@ impl LyricsDiskCache {
                 }
                 continue;
             }
-            let expired = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<DiskCacheEntry>(&b).ok())
-                .is_none_or(|en| {
-                    let ttl = if en.lines.is_empty() {
-                        self.ttl_none
-                    } else {
-                        self.ttl_found
-                    };
-                    en.version != DISK_CACHE_VERSION || now.saturating_sub(en.saved_secs) >= ttl
-                });
-            if expired {
-                let _ = std::fs::remove_file(&path);
-                continue;
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            let mtime_secs = mtime.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let fast_fresh = mtime_secs <= now
+                && now.saturating_sub(mtime_secs) < self.ttl_none.min(self.ttl_found)
+                && meta.len() > 2;
+            if !fast_fresh {
+                let remove_file = std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<DiskCacheEntry>(&b).ok())
+                    .is_none_or(|en| {
+                        en.version != DISK_CACHE_VERSION
+                            || (en.lines.is_empty()
+                                && now.saturating_sub(en.saved_secs) >= self.ttl_none)
+                    });
+                if remove_file {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
             }
-            kept.push((
-                meta.modified().unwrap_or(UNIX_EPOCH),
-                meta.len(),
-                path,
-            ));
+            kept.push((mtime, meta.len(), path));
         }
         let mut total: u64 = kept.iter().map(|k| k.1).sum();
         if total <= cap_bytes {
@@ -1761,17 +1772,17 @@ impl WinHttpClient {
             };
 
             let mut body: Vec<u8> = Vec::with_capacity(4096);
+            let mut buf = [0u8; 16 * 1024];
             while body.len() < max_body_bytes {
                 let mut avail: u32 = 0;
                 if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
                     break;
                 }
                 let remaining = max_body_bytes - body.len();
-                let chunk_len = (avail as usize).min(16 * 1024).min(remaining);
+                let chunk_len = (avail as usize).min(buf.len()).min(remaining);
                 if chunk_len == 0 {
                     break;
                 }
-                let mut buf = vec![0u8; chunk_len];
                 let mut read: u32 = 0;
                 if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, chunk_len as u32, &mut read)
                     .is_err()
@@ -1783,9 +1794,21 @@ impl WinHttpClient {
             }
 
             let _ = WinHttpCloseHandle(req);
-            String::from_utf8(body)
-                .map(|s| (status_code, s, retry_after_secs))
-                .map_err(|_| ())
+            let text = match String::from_utf8(body) {
+                Ok(s) => s,
+                Err(e) => {
+                    let valid_up_to = e.utf8_error().valid_up_to();
+                    let incomplete_tail = e.utf8_error().error_len().is_none();
+                    let mut raw = e.into_bytes();
+                    if incomplete_tail && raw.len().saturating_sub(valid_up_to) <= 3 {
+                        raw.truncate(valid_up_to);
+                        String::from_utf8(raw).map_err(|_| ())?
+                    } else {
+                        String::from_utf8_lossy(&raw).into_owned()
+                    }
+                }
+            };
+            Ok((status_code, text, retry_after_secs))
         }
     }
 }
@@ -1852,8 +1875,10 @@ impl WinHttpClient {
                 "3",
                 "--max-time",
                 "5",
+                "--max-filesize",
+                "786432",
                 "-A",
-                "Rustamic/1.3 (https://github.com/AndrewQng/DynamicRust)",
+                "Rustamic/1.5 (https://github.com/AndrewQng/DynamicRust)",
                 "-w",
                 "\n%{http_code}",
             ]);
@@ -2489,16 +2514,32 @@ fn parse_ttml_clock(raw: &str) -> Option<f64> {
 }
 
 fn extract_xml_attr<'a>(tag_attrs: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}=");
-    let pos = tag_attrs.find(&needle)?;
-    let rest = tag_attrs[pos + needle.len()..].trim_start();
-    let quote = rest.chars().next()?;
-    if quote != '"' && quote != '\'' {
+    let bytes = tag_attrs.as_bytes();
+    let nb = name.as_bytes();
+    if nb.is_empty() || bytes.len() < nb.len() + 3 {
         return None;
     }
-    let inner = &rest[1..];
-    let end = inner.find(quote)?;
-    Some(&inner[..end])
+    let mut offset = 0;
+    while offset + nb.len() < bytes.len() {
+        let rel = tag_attrs[offset..].find(name)?;
+        let pos = offset + rel;
+        let boundary_ok = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+        let after_name = pos + nb.len();
+        if boundary_ok && after_name < bytes.len() {
+            let after_ws = tag_attrs[after_name..].trim_start();
+            if let Some(after_eq) = after_ws.strip_prefix('=') {
+                let rest = after_eq.trim_start();
+                let quote = rest.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let inner = &rest[1..];
+                    let end = inner.find(quote)?;
+                    return Some(&inner[..end]);
+                }
+            }
+        }
+        offset = after_name;
+    }
+    None
 }
 
 /// Lightweight zero-crate TTML `<p begin="..." end="...">...</p>` parser for community synced lyrics.
@@ -2506,6 +2547,9 @@ pub fn parse_ttml_lines(xml: &str, song_dur: Option<f64>) -> Vec<LyricLine> {
     let mut timed_lines: Vec<(f64, Option<f64>, String)> = Vec::new();
     let mut rest = xml;
     while let Some(open) = rest.find("<p") {
+        if timed_lines.len() >= 2000 {
+            break;
+        }
         let after_p = &rest[open + 2..];
         let next_ch = after_p.chars().next().unwrap_or(' ');
         if !next_ch.is_whitespace() && next_ch != '>' {
@@ -2538,7 +2582,7 @@ pub fn parse_ttml_lines(xml: &str, song_dur: Option<f64>) -> Vec<LyricLine> {
             }
             let decoded = decode_xml_entities(&stripped);
             let clean: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !clean.is_empty() {
+            if !clean.is_empty() && !is_credit_or_notice_line(&clean) {
                 timed_lines.push((begin.max(0.0), end_opt.map(|e| e.max(0.0)), clean));
             }
         }
@@ -2609,6 +2653,7 @@ fn fetch_unison_by_video_id(
     (lines, matched_vid, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_synced_lyrics(
     http: &mut WinHttpClient,
     raw_title: &str,
@@ -2617,10 +2662,19 @@ fn fetch_synced_lyrics(
     duration_secs: f64,
     source_hint: &str,
     video_id: Option<&str>,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> FetchOutcome {
     let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
     let clean_title = truncate_chars(&raw_ct, 160);
     let clean_artist = truncate_chars(&raw_ca, 120);
+
+    if cancelled() {
+        return FetchOutcome {
+            lines: Vec::new(),
+            duration_secs: None,
+            clean: false,
+        };
+    }
 
     // 0. For YouTube / YouTube Music tracks with a known videoId, check Unison's videoId-keyed
     // community synced lyrics first — when matched by exact videoId, timestamps already match that cut!
@@ -2629,11 +2683,11 @@ fn fetch_synced_lyrics(
             fetch_unison_by_video_id(http, vid, &clean_title, &clean_artist, duration_secs);
         if !u_lines.is_empty() {
             let mut lines = u_lines;
-            if !exact_vid {
+            if !exact_vid && !cancelled() {
                 maybe_align_mv_lyrics(
                     http,
                     &mut lines,
-                    (duration_secs >= 15.0).then_some(duration_secs),
+                    None,
                     raw_title,
                     &clean_title,
                     &clean_artist,
@@ -2650,9 +2704,17 @@ fn fetch_synced_lyrics(
         }
     }
 
+    if cancelled() {
+        return FetchOutcome {
+            lines: Vec::new(),
+            duration_secs: None,
+            clean: false,
+        };
+    }
+
     let mut outcome =
-        fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs);
-    if !outcome.lines.is_empty() {
+        fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs, cancelled);
+    if !outcome.lines.is_empty() && !cancelled() {
         maybe_align_mv_lyrics(
             http,
             &mut outcome.lines,
@@ -2674,6 +2736,7 @@ fn fetch_synced_lyrics_raw(
     raw_artist: &str,
     raw_album: &str,
     duration_secs: f64,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> FetchOutcome {
     let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
     let clean_title = truncate_chars(&raw_ct, 160);
@@ -2725,6 +2788,9 @@ fn fetch_synced_lyrics_raw(
         };
 
         if !clean_album.is_empty() {
+            if cancelled() {
+                return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
+            }
             if let Some((lines, dur)) = try_get(http, true) {
                 return FetchOutcome {
                     lines,
@@ -2733,6 +2799,9 @@ fn fetch_synced_lyrics_raw(
                 };
             }
         }
+        if cancelled() {
+            return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
+        }
         if let Some((lines, dur)) = try_get(http, false) {
             return FetchOutcome {
                 lines,
@@ -2740,6 +2809,10 @@ fn fetch_synced_lyrics_raw(
                 clean: true,
             };
         }
+    }
+
+    if cancelled() {
+        return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
     }
 
     // 2. Smart LRCLIB search fallback (handles Spotify, Apple Music, and YouTube Music live/MV performances!)
@@ -2796,30 +2869,38 @@ fn fetch_synced_lyrics_raw(
             };
         }
 
+        if cancelled() {
+            return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
+        }
         let q_pair = format!(
             "/api/search?q={}",
             url_encode_component(&format!("{left} {right}"))
         );
-        let (lines, dur, ok) =
-            pick_best_from_search(http, &q_pair, duration_secs, &left, 16.0, true);
+        let (records, ok) = fetch_search_records(http, &q_pair);
         all_ok &= ok;
-        if !lines.is_empty() {
-            return FetchOutcome {
-                lines,
-                duration_secs: dur,
-                clean: true,
-            };
+        if let Some(recs) = records {
+            let (lines, dur) = pick_best_from_records(&recs, duration_secs, &left, 16.0, true);
+            if !lines.is_empty() {
+                return FetchOutcome {
+                    lines,
+                    duration_secs: dur,
+                    clean: true,
+                };
+            }
+            let (lines_r, dur_r) =
+                pick_best_from_records(&recs, duration_secs, &right, 16.0, true);
+            if !lines_r.is_empty() {
+                return FetchOutcome {
+                    lines: lines_r,
+                    duration_secs: dur_r,
+                    clean: true,
+                };
+            }
         }
-        let (lines_r, dur_r, ok_r) =
-            pick_best_from_search(http, &q_pair, duration_secs, &right, 16.0, true);
-        all_ok &= ok_r;
-        if !lines_r.is_empty() {
-            return FetchOutcome {
-                lines: lines_r,
-                duration_secs: dur_r,
-                clean: true,
-            };
-        }
+    }
+
+    if cancelled() {
+        return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
     }
 
     // 4. Broader combined fallback (when artist tag differs slightly)
@@ -2889,6 +2970,10 @@ fn fetch_synced_lyrics_raw(
         }
     }
 
+    if cancelled() {
+        return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
+    }
+
     // 7. NetEase Cloud Music fallback (C-pop, J-pop, K-pop, V-pop, anime OSTs).
     if duration_secs >= 15.0 && !clean_artist.is_empty() {
         let (lines, ok) = fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs);
@@ -2954,25 +3039,30 @@ fn fetch_netease_lyrics(
     (Vec::new(), all_ok)
 }
 
-fn pick_best_from_search(
+fn fetch_search_records(
     http: &mut WinHttpClient,
     path_and_query: &str,
+) -> (Option<Vec<LrcLibRecord>>, bool) {
+    let Ok((status, body)) = http.get("lrclib.net", path_and_query, "Accept: application/json\r\n")
+    else {
+        return (None, false);
+    };
+    if status != 200 {
+        return (None, status == 404);
+    }
+    match serde_json::from_str::<Vec<LrcLibRecord>>(&body) {
+        Ok(records) => (Some(records), true),
+        Err(_) => (None, true),
+    }
+}
+
+fn pick_best_from_records(
+    records: &[LrcLibRecord],
     duration_secs: f64,
     expected_title: &str,
     max_dur_diff: f64,
     require_title_match: bool,
-) -> (Vec<LyricLine>, Option<f64>, bool) {
-    let Ok((status, body)) = http.get("lrclib.net", path_and_query, "Accept: application/json\r\n")
-    else {
-        return (Vec::new(), None, false);
-    };
-    if status != 200 {
-        return (Vec::new(), None, status == 404);
-    }
-    let Ok(records) = serde_json::from_str::<Vec<LrcLibRecord>>(&body) else {
-        return (Vec::new(), None, true);
-    };
-
+) -> (Vec<LyricLine>, Option<f64>) {
     let song_dur_opt = (duration_secs >= 15.0).then_some(duration_secs);
     let mut best_lines: Vec<LyricLine> = Vec::new();
     let mut best_dur: Option<f64> = None;
@@ -3006,10 +3096,32 @@ fn pick_best_from_search(
                 best_dur = rec.duration;
             }
         } else {
-            return (parsed, rec.duration, true);
+            return (parsed, rec.duration);
         }
     }
-    (best_lines, best_dur, true)
+    (best_lines, best_dur)
+}
+
+fn pick_best_from_search(
+    http: &mut WinHttpClient,
+    path_and_query: &str,
+    duration_secs: f64,
+    expected_title: &str,
+    max_dur_diff: f64,
+    require_title_match: bool,
+) -> (Vec<LyricLine>, Option<f64>, bool) {
+    let (records, ok) = fetch_search_records(http, path_and_query);
+    let Some(records) = records else {
+        return (Vec::new(), None, ok);
+    };
+    let (lines, dur) = pick_best_from_records(
+        &records,
+        duration_secs,
+        expected_title,
+        max_dur_diff,
+        require_title_match,
+    );
+    (lines, dur, true)
 }
 
 #[cfg(target_os = "windows")]
@@ -3046,7 +3158,7 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                 DISK_CACHE_TTL_FOUND_SECS,
                 DISK_CACHE_TTL_NONE_SECS,
             );
-            disk_cache.sweep_to(unix_secs(), DISK_CACHE_MAX_BYTES);
+            let mut initial_sweep_done = false;
             let mut http = WinHttpClient::new();
 
             let notify_ui = |data: TrackLyrics| {
@@ -3060,6 +3172,17 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
             loop {
                 let mut msg = match pending.take() {
                     Some(m) => m,
+                    None if !initial_sweep_done => {
+                        match rx.recv_timeout(std::time::Duration::from_secs(4)) {
+                            Ok(m) => m,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                disk_cache.sweep_to(unix_secs(), DISK_CACHE_MAX_BYTES);
+                                initial_sweep_done = true;
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
                     None => match rx.recv() {
                         Ok(m) => m,
                         Err(_) => break,
@@ -3129,15 +3252,31 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                             duration_secs: None,
                         });
 
-                        let mut outcome = fetch_synced_lyrics(
-                            &mut http,
-                            &title,
-                            &artist,
-                            &album,
-                            duration_secs,
-                            &source_hint,
-                            video_id.as_deref(),
-                        );
+                        let mut was_cancelled = false;
+                        let mut outcome = {
+                            let mut check_cancel = || {
+                                if let Ok(newer) = rx.try_recv() {
+                                    pending = Some(newer);
+                                    was_cancelled = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            fetch_synced_lyrics(
+                                &mut http,
+                                &title,
+                                &artist,
+                                &album,
+                                duration_secs,
+                                &source_hint,
+                                video_id.as_deref(),
+                                &mut check_cancel,
+                            )
+                        };
+                        if was_cancelled {
+                            continue;
+                        }
 
                         // Stale-while-outage fallback: if upstream failed transiently, serve any
                         // expired-but-previously-found lyrics on disk instead of showing NotFound!
@@ -3605,5 +3744,13 @@ mod tests {
         assert_eq!(sung[0].text, "Hello world & friends");
         assert!((sung[1].time_secs - 65.25).abs() < 0.01);
         assert_eq!(sung[1].text, "Second \"line\"");
+
+        // Ensure substring attribute names (e.g. `append=`) never shadow `end=` or `begin=`
+        let xml_tricky = r#"<p append="99:99.0" prebegin="99:00.0" begin="00:10.0" end="00:15.0">Clean line</p>"#;
+        let tricky = parse_ttml_lines(xml_tricky, Some(60.0));
+        let sung2: Vec<&LyricLine> = tricky.iter().filter(|l| !l.text.is_empty()).collect();
+        assert_eq!(sung2.len(), 1);
+        assert!((sung2[0].time_secs - 10.0).abs() < 0.01);
+        assert_eq!(sung2[0].text, "Clean line");
     }
 }
