@@ -4,18 +4,21 @@
 
 # Rustamic (Dynamic Rust)
 
-**A <1 MB, 100% Pure Native Rust Liquid Glass Dynamic Island for Windows 10 & 11**  
-*Real-time GPU Gaussian Blur · Direct2D · DirectWrite · Windows.UI.Composition · Adaptive 60Hz–360Hz+ · EN / VI / 中文*
+**A ~1.2 MB, 100% Pure Native Rust Liquid Glass Dynamic Island for Windows 10 & 11**  
+*Live Synced Lyrics · Real-time GPU Gaussian Blur · Direct2D · DirectWrite · Windows.UI.Composition · Adaptive 60Hz–360Hz+ · EN / VI / 中文*
 
 <p>
   <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.1.0-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.1.0" />
+    <img src="https://img.shields.io/badge/Release-v1.2.1-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.2.1" />
+  </a>
+  <a href="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/AndrewQng/DynamicRust/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-GPL--3.0-ef4444?style=for-the-badge&logo=gnu&logoColor=white" alt="License GPL-3.0" />
   </a>
   <img src="https://img.shields.io/badge/Pure%20Rust-Win32%20%2F%20Direct2D-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Pure Rust" />
-  <img src="https://img.shields.io/badge/Binary-~915%20KB-34d399?style=for-the-badge" alt="915 KB Binary" />
+  <img src="https://img.shields.io/badge/Binary-~1.2%20MB-34d399?style=for-the-badge" alt="1.2 MB Binary" />
   <img src="https://img.shields.io/badge/RAM-~11%20MB-a78bfa?style=for-the-badge" alt="11 MB RAM" />
   <img src="https://img.shields.io/badge/Idle%20CPU-0.0%25-22c55e?style=for-the-badge" alt="0% Idle CPU" />
   <img src="https://img.shields.io/badge/Refresh-60Hz--360Hz%2B-60a5fa?style=for-the-badge" alt="60Hz-360Hz+" />
@@ -27,7 +30,8 @@
   <a href="#-benchmarks">Benchmarks</a> ·
   <a href="#-features">Features</a> ·
   <a href="#-architecture">Architecture</a> ·
-  <a href="#-build-from-source">Build From Source</a>
+  <a href="#-build-from-source">Build From Source</a> ·
+  <a href="#-community-credits">Credits</a>
 </p>
 
 </div>
@@ -50,7 +54,7 @@
 
 Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly burning **60–250 MB of RAM** and **10–25% CPU** in the background while stuttering on high-refresh-rate monitors.
 
-**Rustamic (Dynamic Rust) v1.1.0** is engineered in **100% native Rust** directly on top of **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, and Win32/WinRT** — shipping as a single **~1 MB portable `.exe`** (with subsetted embedded Inter & Plus Jakarta Sans fonts and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
+**Rustamic (Dynamic Rust) v1.2.1** is engineered in **100% native Rust** directly on top of **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, WinHTTP, and Win32/WinRT** — shipping as a single **~1.2 MB portable `.exe`** (with native Live Synced Lyrics, subsetted embedded Inter & Plus Jakarta Sans fonts, and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
 
 ---
 
@@ -58,10 +62,10 @@ Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly bur
 
 Measured live on Windows 11 (x64, 240Hz display):
 
-| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.1.0` (Native GPU)** | Improvement |
+| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.2.1` (Native GPU)** | Improvement |
 | :--- | :---: | :---: | :---: |
-| **Standalone `.exe` Size** | `3.64 MB` *(+ Edge WebView2)* | **`~915 KB` (`0.89 MB`)** *(incl. 2 fonts)* | **~4× smaller** |
-| **Total Real RAM (Working Set)** | `~58.3 MB` *(Host + WebView2)* | **`~11 – 13 MB`** *(1 process)* | **~78% less RAM** |
+| **Standalone `.exe` Size** | `3.64 MB` *(+ Edge WebView2)* | **`~1.2 MB`** *(incl. 2 fonts + lyrics engine)* | **~3× smaller** |
+| **Total Real RAM (Working Set)** | `~58.3 MB` *(Host + WebView2)* | **`~11 – 14 MB`** *(1 process)* | **~76% less RAM** |
 | **Active Music / 240Hz CPU** | `24.9%` | **`~0.22% – 0.56%`** | **~44–100× lower CPU** |
 | **Idle CPU Usage** | `1–4%` | **`0.00%`** *(0-polling kernel sleep)* | **Zero idle drain** |
 | **WebView2 / Browser Processes** | `5–7 processes` | **`0`** | **100% Native** |
@@ -84,11 +88,21 @@ Measured live on Windows 11 (x64, 240Hz display):
 - **Zero Pixelation**: Rendered natively by Windows **DirectWrite** with Per-Monitor DPI Awareness V2 (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`) — no blurry CSS bitmap scaling or subpixel mush.
 - **Full Font Customization**: Pick built-in subsetted variable fonts (`Inter`, `Plus Jakarta Sans`), `Segoe UI Variable Text`, or type **any installed Windows font**, plus adjustable **Font Scale (`85%–135%`)**, **Font Weight (`400–700`)**, and **Rendering Mode (`Crisp` / `Smooth` / `Native`)**.
 
+### 🎶 Native Live Synced Lyrics (Zero Extra Crates)
+- **Tight Beat-Accurate Sync**: Smoothed monotonic lyric playback clock (`playback_rate`-aware with pause-safe SMTC anchoring) and kernel deadline scheduling wake right on each lyric line — eliminating lag and post-pause drift while keeping 0% CPU between lines.
+- **High-Precision Matching & Multi-Source Fallback**: Powered by a pooled Win32 **WinHTTP keep-alive** client (`429 Retry-After` & `502..=504` retries) querying **LRCLIB** + **NetEase Cloud Music** fallback (including bilingual CJK & YRC word-level timestamps):
+  - Smart YouTube MV & pipe-segment parsing (e.g. `Artist | Title | Official Performance`, leading `Artist - `, remaster/radio-edit cleanup) with strict title-only word overlap (`>= 60%`) and duration checks (`<= 25s`) plus instrumental filtering so unavailable tracks cleanly revert to the compact pill instead of showing wrong lyrics.
+  - Automatic speed-edit consensus retiming for `Slowed`, `Slowed + Reverb`, `Sped Up`, `Nightcore`, and `Daycore` tracks, enhanced LRC tag cleanup, and `> 5s` instrumental break clearing.
+  - Persistent atomic disk cache (`%APPDATA%\DynamicRust\lyrics_cache\`, 14-day found / 3-day negative TTL, 5 MB LRU cap, stale-while-outage fallback) for instant repeat-play lyrics.
+- **Flexible Lyric Pill & Expanded Stage**: Collapsed Lyric Pill supports **1 / 2 / 3 visible lines**, **Auto-Fit / Fixed** width, **Left / Center / Right** alignment, optional album-art **Icon**, **Fade / Slide / Wipe / Instant** transitions, **Transition Speed (`0.30x–2.50x`)**, and **Sync Offset (`-2.0s..+2.0s`)**, plus an expanded **3-line Liquid Glass Live Lyrics stage** inside Now Playing with DP balanced line wrapping and smooth ping-pong marquee.
+
 ### 🎵 Liquid Glass Dynamic Island & Media Controls
-- **Album-Art Adaptive Liquid Glass**: Extracts the vibrant dominant color tone from the active track's artwork (12-hue saturation-weighted analysis) and dynamically shifts the entire Liquid Glass capsule — body, top sheen, bottom caustic, fresnel caps, and prismatic specular rim — to match every song.
-- **Gapless Track Transitions**: Built-in 2.2s session grace period + automatic transparent-corner browser placeholder icon filtering eliminates Chrome logo flashes and "Ready for Music" flickers when skipping tracks on YouTube.
+- **Album-Art Adaptive Liquid Glass & Race-Free Artwork Sync**: Extracts the vibrant dominant color tone from each track's artwork (12-hue saturation-weighted analysis) to dynamically tint the entire Liquid Glass capsule. A dedicated `ThumbnailTracker` eliminates Chromium's two-stage stale cover flashes and supports full-resolution `1280×720` YouTube PNG covers up to `8 MB`.
+- **Web Browsing Mode**: Optional toggle in **Rustamic Studio** that automatically filters out noisy short social/web feed clips (Threads, TikTok, Facebook, Instagram, X/Twitter, Reddit, YouTube Shorts, `< 60s` clips, and unattributed HTML5 web videos) while keeping actively playing browser music, artwork, and synced lyrics uninterrupted.
+- **Double-Click to Jump to Playing App / Tab**: Double-click the Island (or click the album art / source badge) to immediately restore and focus the active music app or switch straight to the exact playing browser tab — supporting Chrome, Edge, Cốc Cốc, Brave, Firefox, Opera, Vivaldi, Zen, Arc, Vertical Tabs, and paused Spotify Web tabs.
+- **Single-Instance & True Multi-Monitor Support**: Process-wide Windows Named Mutex enforces strictly one Island instance across multi-monitor setups (auto-revealing the running Island on relaunch), with free drag-anywhere across negative virtual coordinates, mixed-DPI persistence, and strict single-monitor bezel clamping.
+- **Universal Media Integration (WinRT SMTC)**: Automatically connects to **Spotify**, **YouTube / YouTube Music**, **Apple Music**, and **VLC** — with bounded WinRT async timeouts, GPU-decoded album art (`WIC → ID2D1BitmapBrush`, zero retained raw bytes), interactive drag-to-seek timeline, real OS multi-session switcher (`1/2`), middle-click Play/Pause, and hardware media-key fallback.
 - **Instant `0ms` Border-Leave Collapse**: Hover to liquid-morph open; move your cursor outside the Island border and it collapses immediately (while **Settings Studio** stays open until you finish configuring).
-- **Universal Media Integration (WinRT SMTC)**: Automatically connects to **Spotify**, **YouTube / YouTube Music** (Chrome, Edge, Cốc Cốc, Brave, Firefox, Opera, Zen), **Apple Music**, and **VLC** — with GPU-decoded album art (`WIC → ID2D1BitmapBrush`, zero retained raw bytes), interactive drag-to-seek timeline, multi-session switcher, middle-click Play/Pause, and hardware media-key fallback.
 - **Audio Output Device Switcher (CoreAudio)**: Switch between **Speakers**, **Headphones**, **Monitors**, and **Bluetooth** headsets in 1 click directly inside the expanded Liquid Glass Island.
 - **Dynamic Island Notifications**: iPhone-style popups for **Facebook**, **Instagram**, **Threads**, **Messenger**, **Zalo**, **Discord**, and all Windows Toast notifications — includes cached TabStrip UIA background browser tab detection (zero web DOM traversal, skips Electron apps) and 1-click jump straight to the matching app or tab.
 - **Camera & Mic Privacy Dots + Laptop Battery**: Authentic iOS-style green (Camera) and orange (Mic) indicators powered by kernel `RegNotifyChangeKeyValue` + WASAPI capture detection, plus crisp pixel-snapped battery level & charging indicator.
@@ -102,7 +116,7 @@ Click the **⚙** icon inside the expanded Island (or right-click the System Tra
 | :--- | :--- |
 | **Engine & Font** | Live Hz / FPS / Real RAM telemetry · **Trim RAM** button · Target Refresh Rate (`Auto` or `30–500Hz`) · Hit-Test Rate (`Auto` or `30–500Hz`) · RAM Mode (`Ultra-Low` / `Balanced` / `Perf`) · Animation Speed · VSync / Reduce Motion / Live FPS Badge · Font Rendering, Family, Scale & Weight |
 | **Liquid Glass** | 4 GPU Glass Presets (`Liquid`, `Crystal`, `Frosted`, `Smoked`) · Glass Opacity · Specular Rim & Sheen · Soft Drop Shadow · Ambient Album-Art Glass Glow · 8 Accent Colors |
-| **Island Behavior** | Language (`EN` / `VI` / `中文`) · Free Drag-Anywhere & Presets (`Taskbar Left` / `Left` / `Top` / `Right`) · Hover Auto-Open & Delay · Instant `0ms` Collapse · Vector Scale (`85%–125%`) · Clock · Battery · CPU & RAM Telemetry · Camera/Mic Privacy Dots · Notifications & Duration · Fullscreen Auto-Hide · Ghost Mode · Start with Windows · One-Click Reset |
+| **Island Behavior** | Language (`EN` / `VI` / `中文`) · Free Drag-Anywhere & Multi-Monitor Presets (`Taskbar Left` / `Left` / `Top` / `Right`) · Hover Auto-Open & Delay · Instant `0ms` Collapse · Vector Scale (`85%–125%`) · **Live Synced Lyrics** (Toggle, Lines, Width, Align, Icon, Transition, Speed, Sync Offset) · **Web Browsing Mode** · Clock · Battery · CPU & RAM Telemetry · Camera/Mic Privacy Dots · Notifications & Duration · Fullscreen Auto-Hide · Ghost Mode · Start with Windows · One-Click Reset |
 
 ---
 
@@ -112,19 +126,21 @@ Click the **⚙** icon inside the expanded Island (or right-click the System Tra
 flowchart LR
     subgraph OS["Windows 10 / 11 Kernel & APIs"]
         SMTC["WinRT SMTC & Toasts<br/>Event Callbacks + TabStrip UIA"]
+        LYR["Win32 WinHTTP Lyrics<br/>LRCLIB + NetEase + Disk Cache"]
         WASAPI["COM Core Audio<br/>Event-Driven Volume & Devices"]
         SYS["Kernel Events<br/>RegNotify · WinEventHook · Power"]
         RAW["Win32 Raw Input<br/>WM_INPUT (0 Idle Wakeups)"]
     end
 
-    subgraph CORE["Rustamic (Single ~915 KB Native Process)"]
+    subgraph CORE["Rustamic (Single ~1.2 MB Native Process)"]
         BG["Event-Driven Workers<br/>(0.00ms Idle CPU · 256 KB Stacks)"]
         LOOP["Demand-Driven Win32 Loop<br/>(MsgWaitForMultipleObjectsEx + Raw Input)"]
-        UI["Spring Physics & Studio UI<br/>(ui.rs · Cached Text Metrics)"]
+        UI["Spring Physics, Lyrics & Studio UI<br/>(ui.rs · Cached Text Metrics)"]
         GPU["D3D11 · D2D1 · DirectWrite · WIC<br/>Cached Brushes · BitmapBrush · Present1 DirtyRects"]
     end
 
     SMTC --> BG
+    LYR --> BG
     WASAPI --> BG
     SYS --> BG
     RAW --> LOOP
@@ -139,12 +155,12 @@ flowchart LR
 
 No installation, no Node.js, and no WebView2 runtime required:
 
-1. Download **`DynamicRust-v1.1.0-windows-x64.exe`** (or **`Rustamic-1.1.0.0-x64.msix`**) from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**.
+1. Download **`DynamicRust-v1.2.1-windows-x64.exe`** (portable) or **`Rustamic-1.2.1.0-x64.msix`** (MSIX package) from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**.
 2. Double-click to run immediately on **Windows 10 / 11 (x64)**.
-3. Hover the top pill to expand Media Controls, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
+3. Hover the top pill to expand Media Controls, double-click to jump straight to the playing app/tab, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
 
-> **Tip:** Right-click the **Rustamic** icon in your Windows System Tray to quickly **Show/Hide Island**, open **Rustamic Studio**, **Trim RAM Now**, or **Quit**.  
-> Settings are saved automatically at `%APPDATA%\DynamicRust\config.json`.
+> **Tip:** Right-click the **Rustamic** icon in your Windows System Tray to quickly **Show/Hide Island**, open **Rustamic Studio**, or **Quit**.  
+> Settings are saved automatically at `%APPDATA%\DynamicRust\config.json` and cached lyrics at `%APPDATA%\DynamicRust\lyrics_cache\`.
 
 ---
 
@@ -154,15 +170,29 @@ No installation, no Node.js, and no WebView2 runtime required:
 - Windows 10 / 11 (x64)
 - [Rust toolchain](https://rustup.rs/) (stable MSVC)
 
-### Compile Standalone Release `.exe`
+### Test, Lint & Compile Standalone Release `.exe`
 ```powershell
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
 cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
 
 Output binary:
 ```text
-src-tauri/target/release/dynamic-rust.exe  (~1 MB, includes subsetted embedded Inter & Plus Jakarta Sans fonts)
+src-tauri/target/release/dynamic-rust.exe  (~1.2 MB, includes subsetted embedded Inter & Plus Jakarta Sans fonts)
 ```
+
+---
+
+## 🙏 Community Credits
+
+Huge thanks to everyone who reported bugs and suggested features (see full details & screenshots in [CHANGELOG.md](CHANGELOG.md)):
+
+- **inshostline** — 3-monitor duplicate Island report (`v1.2.1`)
+- **dinbatrenxega**, **_baothanhbin_**, **norsche.33** — lyrics matching & ~1s sync delay reports (`v1.2.0`)
+- **t_hoang487** — double-click to jump straight to the playing tab/app suggestion (`v1.1.0`)
+- **quativated** — multi-monitor drag & persistence report (`v1.0.9`)
+- **mduc_28** — system tray menu crash report (`v1.0.8`)
 
 ---
 
