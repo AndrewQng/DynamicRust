@@ -2,6 +2,23 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.2.1] - 2026-12-07
+
+### Fixed
+- **Single-Instance Enforcement & Multi-Monitor Duplicate Island Hotfix**:
+  - Added a process-wide named mutex (`Local\Rustamic_DynamicRust_SingleInstance_v1`) so strictly **one** Rustamic Dynamic Island can ever run at a time across multi-monitor setups, Startup launches, or portable/MSIX installs. Launching Rustamic again now smoothly reveals/expands the existing Island (`WM_APP_REVEAL`) instead of spawning a second window.
+  - Added `close_legacy_duplicate_windows` on startup to cleanly close any leftover pre-mutex Rustamic windows from older versions.
+  - Added `clamp_window_to_monitor` in both `position_window` and `finalize_drag_drop` so the DirectComposition `WS_EX_NOREDIRECTIONBITMAP` canvas stays strictly within its single target monitor (eliminating 2px top-edge / bezel straddling on 2- and 3-monitor setups) and re-applied `extend_dwm_glass_frame` on `WM_DISPLAYCHANGE` and `WM_DPICHANGED`.
+
+### Credits
+- Huge thanks to **inshostline** for reporting the multi-monitor duplicate Island issue on a 3-monitor setup! 🙏
+
+<p>
+  <img src="docs/credits/inshostline-triple-monitor.png" alt="Credit to inshostline for reporting duplicate Island on 3-monitor setup" width="420" />
+</p>
+
+---
+
 ## [v1.2.0] - 2026-12-07
 
 ### Added
