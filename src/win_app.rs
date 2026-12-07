@@ -1267,7 +1267,10 @@ unsafe extern "system" fn wnd_proc(
                     if GetCursorPos(&mut pt).is_ok() {
                         let dx = pt.x - ctx.drag.start_cursor.x;
                         let dy = pt.y - ctx.drag.start_cursor.y;
-                        if !ctx.drag.active && (dx.abs() + dy.abs() > 5) {
+                        if !ctx.drag.active
+                            && !ctx.ui.config.lock_position
+                            && (dx.abs() + dy.abs() > 5)
+                        {
                             ctx.drag.active = true;
                             ctx.ui.hover_open_at = None;
                             // Detach Taskbar owner during free-drag across monitors

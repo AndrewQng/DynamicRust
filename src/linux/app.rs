@@ -1561,7 +1561,10 @@ mod x11_backend {
                         if drag_armed {
                             let dx = m.root_x as i32 - drag_start_root.0;
                             let dy = m.root_y as i32 - drag_start_root.1;
-                            if !drag_active && (dx.abs() + dy.abs() > 5) {
+                            if !drag_active
+                                && !core.ui.config.lock_position
+                                && (dx.abs() + dy.abs() > 5)
+                            {
                                 drag_active = true;
                                 core.ui.hover_open_at = None;
                             }

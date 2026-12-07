@@ -1348,7 +1348,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 4;
+const DISK_CACHE_VERSION: u32 = 5;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -2241,12 +2241,14 @@ fn fetch_sponsorblock_segments(
 }
 
 /// Aligns studio-timed synced lyrics to a Music Video timeline using SponsorBlock non-music
-/// intro / mid-song skit segments, with a strict mathematical guard against double-shifting
-/// lyrics that were already timed for the MV.
+/// intro / mid-song skit segments, with strict mathematical guards against double-shifting
+/// lyrics that were already MV-timed OR over-shifting when a contributor marks the song's
+/// own musical instrumental intro (already included inside `matched_dur`).
 pub fn apply_sponsorblock_mv_shift(
     lines: &mut Vec<LyricLine>,
     segments: &[OfftopicSegment],
     duration_secs: f64,
+    matched_dur: Option<f64>,
 ) -> bool {
     if lines.is_empty() || segments.is_empty() || duration_secs < 45.0 {
         return false;
@@ -2283,16 +2285,44 @@ pub fn apply_sponsorblock_mv_shift(
     }
 
     // Keep only non-outro intro / mid-song non-music segments
-    let interior: Vec<(f64, f64)> = merged
+    let mut interior: Vec<(f64, f64)> = merged
         .into_iter()
         .filter(|&(s, e)| s < music_end - 2.0 && e - s >= 1.5)
         .collect();
     if interior.is_empty() {
         return false;
     }
-    let total_skip: f64 = interior.iter().map(|&(s, e)| e - s).sum();
+    let mut total_skip: f64 = interior.iter().map(|&(s, e)| e - s).sum();
     if !(1.5..=120.0).contains(&total_skip) {
         return false;
+    }
+
+    // Duration-delta clamp: when a SponsorBlock intro segment (`[0, seg_end]`) skips all the way
+    // through the song's normal musical instrumental intro to the first vocal (common on Live
+    // Sessions / Acoustic videos), `total_skip` exceeds `music_end - matched_dur`. Clamp the
+    // leading intro to the true extra non-music duration so lyrics are never shifted 10-20s late!
+    if let Some(md) = matched_dur.filter(|&d| d >= 45.0) {
+        let extra_dur = music_end - md;
+        if total_skip > extra_dur + 3.5 {
+            if extra_dur < 1.5 {
+                return false;
+            }
+            if let Some((seg_start, seg_end)) = interior.first_mut() {
+                if *seg_start <= 2.5 {
+                    let overshoot = total_skip - extra_dur;
+                    let trimmed_end = (*seg_end - overshoot).max(*seg_start);
+                    if trimmed_end - *seg_start >= 1.5 {
+                        *seg_end = trimmed_end;
+                    } else {
+                        interior.remove(0);
+                    }
+                    total_skip = interior.iter().map(|&(s, e)| e - s).sum();
+                    if !(1.5..=120.0).contains(&total_skip) {
+                        return false;
+                    }
+                }
+            }
+        }
     }
 
     // Double-shift safety guard: if adding `total_skip` pushes the last sung line past the end
@@ -2382,7 +2412,7 @@ fn maybe_align_mv_lyrics(
     };
     let segs = fetch_sponsorblock_segments(http, &vid, duration_secs);
     if !segs.is_empty() {
-        let _ = apply_sponsorblock_mv_shift(lines, &segs, duration_secs);
+        let _ = apply_sponsorblock_mv_shift(lines, &segs, duration_secs, matched_dur);
     }
 }
 
@@ -3238,7 +3268,12 @@ mod tests {
                 text: "Câu cuối".into(),
             },
         ];
-        assert!(apply_sponsorblock_mv_shift(&mut studio_lines, &segs, 274.0));
+        assert!(apply_sponsorblock_mv_shift(
+            &mut studio_lines,
+            &segs,
+            274.0,
+            Some(256.8)
+        ));
         assert!((studio_lines[0].time_secs - 25.28).abs() < 0.01);
         assert!((studio_lines[1].time_secs - 265.79).abs() < 0.01);
 
@@ -3246,7 +3281,8 @@ mod tests {
         assert!(!apply_sponsorblock_mv_shift(
             &mut studio_lines,
             &segs,
-            274.0
+            274.0,
+            Some(256.8)
         ));
         assert!((studio_lines[0].time_secs - 25.28).abs() < 0.01);
 
@@ -3280,7 +3316,8 @@ mod tests {
         assert!(apply_sponsorblock_mv_shift(
             &mut skit_lines,
             &skit_segs,
-            243.0
+            243.0,
+            Some(210.0)
         ));
         assert_eq!(skit_lines.len(), 4);
         assert!((skit_lines[0].time_secs - 18.0).abs() < 0.01);
@@ -3288,5 +3325,48 @@ mod tests {
         assert!((skit_lines[1].time_secs - 120.0).abs() < 0.01);
         assert!((skit_lines[2].time_secs - 148.0).abs() < 0.01);
         assert!((skit_lines[3].time_secs - 238.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_sponsorblock_clamps_instrumental_intro_overshoot() {
+        // Real Live Session case (211s video vs 201s Solo Version LRC starting at 15.65s):
+        // SponsorBlock marks [0, 25] covering both the 10s live intro AND the 15s guitar intro.
+        // Clamping to extra_dur (211 - 201 = 10s) aligns the first vocal to 25.65s instead of 40.65s!
+        let segs = vec![OfftopicSegment {
+            start: 0.0,
+            end: 25.0,
+            video_duration: 211.0,
+        }];
+        let mut lines = vec![
+            LyricLine {
+                time_secs: 15.65,
+                text: "Nỗi buồn là giọt sương đang rơi trên mắt em và anh".into(),
+            },
+            LyricLine {
+                time_secs: 175.58,
+                text: "Như vậy thôi".into(),
+            },
+        ];
+        assert!(apply_sponsorblock_mv_shift(
+            &mut lines,
+            &segs,
+            211.0,
+            Some(201.0)
+        ));
+        assert!((lines[0].time_secs - 25.65).abs() < 0.01);
+        assert!((lines[1].time_secs - 185.58).abs() < 0.01);
+
+        // When video duration equals studio track duration (no extra intro), never shift!
+        let mut same_dur = vec![LyricLine {
+            time_secs: 15.65,
+            text: "Opening line".into(),
+        }];
+        assert!(!apply_sponsorblock_mv_shift(
+            &mut same_dur,
+            &segs,
+            201.0,
+            Some(201.0)
+        ));
+        assert!((same_dur[0].time_secs - 15.65).abs() < 0.01);
     }
 }
