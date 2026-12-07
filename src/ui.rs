@@ -1253,14 +1253,14 @@ impl UiState {
         let alpha = (1.0 - (-14.0 * dt.clamp(0.001, 0.05)).exp()).clamp(0.05, 1.0);
         for i in 0..4 {
             let target = if !self.media.is_playing {
-                0.28
+                0.30
             } else if self.config.visualizer_style == "classic" || self.viz_live_seen <= 0.01 {
-                0.28 + 0.72 * ((self.eq_phase * freqs[i] + offsets[i]).sin() * 0.5 + 0.5)
+                0.30 + 0.70 * ((self.eq_phase * freqs[i] + offsets[i]).sin() * 0.5 + 0.5)
             } else {
                 // Blend smoothly between live FFT energy and classic sine during transitions
                 let sine_lvl =
-                    0.28 + 0.72 * ((self.eq_phase * freqs[i] + offsets[i]).sin() * 0.5 + 0.5);
-                let live_lvl = (0.24 + live_targets[i].clamp(0.0, 1.0) * 0.76).clamp(0.24, 1.0);
+                    0.30 + 0.70 * ((self.eq_phase * freqs[i] + offsets[i]).sin() * 0.5 + 0.5);
+                let live_lvl = (0.28 + live_targets[i].clamp(0.0, 1.0) * 0.72).clamp(0.28, 1.0);
                 sine_lvl + (live_lvl - sine_lvl) * self.viz_live_seen
             };
             self.viz_smooth[i] += (target - self.viz_smooth[i]) * alpha;
@@ -7688,24 +7688,24 @@ fn draw_visualizer_scaled(
         r.fill_circle(cx, mid_y, core, accent.with_alpha(if playing { 0.98 } else { 0.60 }));
         return;
     }
-    // Consistent 4-bar geometry across Live WASAPI FFT and Classic modes (zero 4<->5 bar jitter!)
-    let max_h = 13.0 * scale;
+    // Centered Apple-style 4-bar waveform (tall, symmetric, zero 4<->5 bar jitter!)
+    let max_h = 15.5 * scale;
     let bar_w = 2.4 * scale;
     let step = 4.5 * scale;
     for (i, &lvl) in bars.iter().enumerate() {
         let level = if playing {
-            lvl.clamp(0.24, 1.0)
+            lvl.clamp(0.28, 1.0)
         } else {
-            0.28
+            0.30
         };
         let bh = max_h * level;
         r.fill_rounded_rect(
             x + i as f32 * step,
-            mid_y + max_h * 0.5 - bh,
+            mid_y - bh * 0.5,
             bar_w,
             bh,
             bar_w * 0.5,
-            accent.with_alpha(if playing { 0.95 } else { 0.65 }),
+            accent.with_alpha(if playing { 0.96 } else { 0.65 }),
         );
     }
 }

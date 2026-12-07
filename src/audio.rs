@@ -613,20 +613,19 @@ fn compute_5band_spectrum(samples: &[f32; 64]) -> ([f32; 5], f32) {
         len <<= 1;
     }
 
-    let mag = |bin: usize| -> f32 { (re[bin] * re[bin] + im[bin] * im[bin]).sqrt() / 16.0 };
-    // At ~12 kHz decimated rate (64-pt FFT = 187.5 Hz/bin):
-    // Band 0: sub/bass (187-375Hz), Band 1: warm low-mid (560-940Hz),
-    // Band 2: vocals/guitar (1.1-2.1kHz), Band 3: presence (2.2-3.6kHz), Band 4: air (3.8-5.6kHz)
+    let mag = |bin: usize| -> f32 { (re[bin] * re[bin] + im[bin] * im[bin]).sqrt() / 10.0 };
+    // Pink-noise spectral tilt compensation (+3 dB/oct + boxcar roll-off compensation)
+    // so mid, vocal & treble bands dance at the same expressive height as bass!
     let raw = [
-        (mag(1) * 1.05 + mag(2) * 0.95) * 0.5,
-        (mag(3) + mag(4) + mag(5)) / 3.0 * 1.15,
-        (mag(6) + mag(7) + mag(8) + mag(9) + mag(10)) / 5.0 * 1.35,
-        (mag(11) + mag(12) + mag(14) + mag(16) + mag(18)) / 5.0 * 1.55,
-        (mag(20) + mag(22) + mag(25) + mag(28) + mag(30)) / 5.0 * 1.75,
+        (mag(1) + mag(2)) * 0.55,
+        (mag(3) + mag(4) + mag(5)) / 3.0 * 1.9,
+        (mag(6) + mag(7) + mag(8) + mag(9) + mag(10)) / 5.0 * 3.4,
+        (mag(11) + mag(12) + mag(14) + mag(16) + mag(18)) / 5.0 * 5.2,
+        (mag(20) + mag(22) + mag(25) + mag(28) + mag(30)) / 5.0 * 7.2,
     ];
     let mut bands = [0.0f32; 5];
     for (i, &v) in raw.iter().enumerate() {
-        bands[i] = ((v * 3.8).ln_1p() / 1.35).clamp(0.0, 1.0);
+        bands[i] = ((v * 3.6).ln_1p() / 1.15).clamp(0.0, 1.0);
     }
     let beat = (bands[0] * 0.58 + bands[1] * 0.42).clamp(0.0, 1.0);
     (bands, beat)
@@ -642,6 +641,7 @@ fn run_wasapi_loopback_fft(
     }
 
     let mut smooth = [0.0f32; 5];
+    let mut band_peak = [0.22f32; 5];
     let mut smooth_beat = 0.0f32;
     let mut agc_peak = 0.12f32;
     let mut ring = [0.0f32; 64];
@@ -650,6 +650,7 @@ fn run_wasapi_loopback_fft(
     loop {
         if !active.load(Ordering::Relaxed) {
             smooth = [0.0; 5];
+            band_peak = [0.22; 5];
             smooth_beat = 0.0;
             agc_peak = 0.12;
             for slot in bands_out.iter() {
@@ -762,11 +763,17 @@ fn run_wasapi_loopback_fft(
                 }
                 let (raw_bands, raw_beat) = compute_5band_spectrum(&norm_ring);
                 for i in 0..5 {
-                    let target = raw_bands[i];
-                    smooth[i] = if target > smooth[i] {
-                        smooth[i] + (target - smooth[i]) * 0.42
+                    // Per-band auto-leveling so bass, vocals, and treble all bounce with full dynamic range!
+                    if raw_bands[i] > band_peak[i] {
+                        band_peak[i] += (raw_bands[i] - band_peak[i]) * 0.22;
                     } else {
-                        smooth[i] + (target - smooth[i]) * 0.16
+                        band_peak[i] = (band_peak[i] * 0.994).max(0.14);
+                    }
+                    let target = (raw_bands[i] / band_peak[i]).powf(0.78).clamp(0.0, 1.0);
+                    smooth[i] = if target > smooth[i] {
+                        smooth[i] + (target - smooth[i]) * 0.46
+                    } else {
+                        smooth[i] + (target - smooth[i]) * 0.18
                     };
                     bands_out[i].store(smooth[i].to_bits(), Ordering::Relaxed);
                 }
