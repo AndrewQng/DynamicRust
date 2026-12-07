@@ -23,10 +23,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
     IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    TreeScope_Descendants, TreeScope_Element, UIA_ControlTypePropertyId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId,
-    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_SelectionItemPatternId,
+    IUIAutomationRangeValuePattern, IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, TreeScope_Descendants, TreeScope_Element,
+    UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
+    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_SelectionItemPatternId,
     UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1856,6 +1857,330 @@ pub fn start_notification_service(
     }
 }
 
+/// Timeline snapshot read from the Windows Apple Music app (`AppleMusic.exe` WinUI 3) via
+/// native Win32 UI Automation (`CurrentTime`, `Duration`, and `LCDScrubber` / `Scrubber`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AppleMusicTimeline {
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub progress_ratio: Option<f64>,
+}
+
+fn parse_clock_secs(raw: &str) -> Option<f64> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches(['-', '\u{2212}', '+'])
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.as_slice() {
+        [m, s] => {
+            let mins: u64 = m.trim().parse().ok()?;
+            let secs: u64 = s.trim().parse().ok()?;
+            if secs >= 60 {
+                return None;
+            }
+            Some((mins * 60 + secs) as f64)
+        }
+        [h, m, s] => {
+            let hrs: u64 = h.trim().parse().ok()?;
+            let mins: u64 = m.trim().parse().ok()?;
+            let secs: u64 = s.trim().parse().ok()?;
+            if mins >= 60 || secs >= 60 {
+                return None;
+            }
+            Some((hrs * 3600 + mins * 60 + secs) as f64)
+        }
+        _ => None,
+    }
+}
+
+fn combine_current_and_duration(
+    current_raw: Option<&str>,
+    dur_raw: Option<&str>,
+) -> Option<(f64, f64)> {
+    let cur = parse_clock_secs(current_raw?)?;
+    let total = if let Some(raw_d) = dur_raw {
+        let t = raw_d.trim();
+        if let Some(d_val) = parse_clock_secs(t) {
+            if t.starts_with('-') || t.starts_with('\u{2212}') {
+                // Apple Music's `Duration` label displays remaining time with a leading minus sign.
+                cur + d_val
+            } else if d_val >= cur {
+                d_val
+            } else {
+                cur + d_val
+            }
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    Some((cur, total))
+}
+
+#[derive(Default)]
+struct AppleMusicUiaReader {
+    uia: Option<IUIAutomation>,
+    cached_hwnd: isize,
+    current_time_el: Option<IUIAutomationElement>,
+    duration_el: Option<IUIAutomationElement>,
+    scrubber_el: Option<IUIAutomationElement>,
+    last_discover_at: Option<Instant>,
+}
+
+impl AppleMusicUiaReader {
+    fn clear_elements(&mut self) {
+        self.cached_hwnd = 0;
+        self.current_time_el = None;
+        self.duration_el = None;
+        self.scrubber_el = None;
+    }
+
+    fn ensure_uia(&mut self) -> Option<&IUIAutomation> {
+        if self.uia.is_none() {
+            self.uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+        }
+        self.uia.as_ref()
+    }
+
+    fn find_apple_music_window() -> Option<(HWND, bool)> {
+        struct SearchCtx {
+            best: Option<(HWND, bool)>,
+        }
+        unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut SearchCtx);
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let Some(stem) = window_exe_name(hwnd) else {
+                return BOOL(1);
+            };
+            if stem != "applemusic" {
+                return BOOL(1);
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            let title = if len > 0 && len < 256 {
+                let mut buf = vec![0u16; (len + 1) as usize];
+                let n = GetWindowTextW(hwnd, &mut buf) as usize;
+                String::from_utf16_lossy(&buf[..n])
+            } else {
+                String::new()
+            };
+            let is_mini = title.replace(' ', "").eq_ignore_ascii_case("miniplayer");
+            if is_mini {
+                ctx.best = Some((hwnd, true));
+                return BOOL(0);
+            }
+            if ctx.best.is_none() {
+                ctx.best = Some((hwnd, false));
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = SearchCtx { best: None };
+        unsafe {
+            let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut SearchCtx as isize));
+        }
+        ctx.best
+    }
+
+    unsafe fn find_by_automation_id(
+        uia: &IUIAutomation,
+        scope_el: &IUIAutomationElement,
+        id: &str,
+    ) -> Option<IUIAutomationElement> {
+        let cond = uia
+            .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(id))
+            .ok()?;
+        scope_el.FindFirst(TreeScope_Descendants, &cond).ok()
+    }
+
+    fn ensure_elements(&mut self) -> bool {
+        let Some((hwnd, is_mini)) = Self::find_apple_music_window() else {
+            self.clear_elements();
+            return false;
+        };
+        let raw_hwnd = hwnd.0 as isize;
+        let has_any = self.current_time_el.is_some() || self.scrubber_el.is_some();
+        if self.cached_hwnd == raw_hwnd && has_any {
+            return true;
+        }
+        if self.cached_hwnd == raw_hwnd
+            && self
+                .last_discover_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(2500))
+        {
+            return false;
+        }
+        self.clear_elements();
+        self.cached_hwnd = raw_hwnd;
+        self.last_discover_at = Some(Instant::now());
+
+        let Some(uia) = self.ensure_uia().cloned() else {
+            return false;
+        };
+        unsafe {
+            let Ok(root) = uia.ElementFromHandle(hwnd) else {
+                return false;
+            };
+            // Narrow main-window searches to TransportBar -> LCD so we only scan ~15 nodes.
+            let container = if is_mini {
+                root
+            } else if let Some(tb) = Self::find_by_automation_id(&uia, &root, "TransportBar") {
+                Self::find_by_automation_id(&uia, &tb, "LCD").unwrap_or(tb)
+            } else {
+                Self::find_by_automation_id(&uia, &root, "LCD").unwrap_or(root)
+            };
+
+            self.current_time_el = Self::find_by_automation_id(&uia, &container, "CurrentTime");
+            self.duration_el = Self::find_by_automation_id(&uia, &container, "Duration");
+            self.scrubber_el = if is_mini {
+                Self::find_by_automation_id(&uia, &container, "Scrubber")
+                    .or_else(|| Self::find_by_automation_id(&uia, &container, "LCDScrubber"))
+            } else {
+                Self::find_by_automation_id(&uia, &container, "LCDScrubber")
+                    .or_else(|| Self::find_by_automation_id(&uia, &container, "Scrubber"))
+            };
+        }
+        self.current_time_el.is_some() || self.scrubber_el.is_some()
+    }
+
+    fn read_timeline(&mut self) -> Option<AppleMusicTimeline> {
+        if !self.ensure_elements() {
+            return None;
+        }
+        let mut stale = false;
+        let cur_text = self.current_time_el.as_ref().and_then(|el| unsafe {
+            match el.CurrentName() {
+                Ok(b) => Some(b.to_string()),
+                Err(_) => {
+                    stale = true;
+                    None
+                }
+            }
+        });
+        let dur_text = self.duration_el.as_ref().and_then(|el| unsafe {
+            match el.CurrentName() {
+                Ok(b) => Some(b.to_string()),
+                Err(_) => {
+                    stale = true;
+                    None
+                }
+            }
+        });
+
+        let mut sc_pos: Option<f64> = None;
+        let mut sc_dur: Option<f64> = None;
+        let mut sc_ratio: Option<f64> = None;
+        if let Some(ref sc_el) = self.scrubber_el {
+            unsafe {
+                match sc_el
+                    .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+                {
+                    Ok(pat) => {
+                        if let (Ok(val), Ok(max)) = (pat.CurrentValue(), pat.CurrentMaximum()) {
+                            if val.is_finite() && max.is_finite() && max > 0.0 {
+                                if max >= 10.0 {
+                                    sc_pos = Some(val.clamp(0.0, max));
+                                    sc_dur = Some(max);
+                                } else {
+                                    sc_ratio = Some((val / max).clamp(0.0, 1.0));
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => stale = true,
+                }
+            }
+        }
+
+        if stale {
+            self.clear_elements();
+        }
+
+        if let Some((cur, total)) =
+            combine_current_and_duration(cur_text.as_deref(), dur_text.as_deref())
+        {
+            let duration_secs = if total > 0.0 {
+                total
+            } else {
+                sc_dur.unwrap_or(0.0)
+            };
+            return Some(AppleMusicTimeline {
+                position_secs: cur,
+                duration_secs,
+                progress_ratio: sc_ratio,
+            });
+        }
+
+        if let Some(pos) = sc_pos {
+            return Some(AppleMusicTimeline {
+                position_secs: pos,
+                duration_secs: sc_dur.unwrap_or(0.0),
+                progress_ratio: sc_ratio,
+            });
+        }
+
+        sc_ratio.map(|ratio| AppleMusicTimeline {
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            progress_ratio: Some(ratio),
+        })
+    }
+
+    fn seek(&mut self, secs: f64, duration_hint: f64) -> bool {
+        if !self.ensure_elements() {
+            return false;
+        }
+        let Some(ref sc_el) = self.scrubber_el else {
+            return false;
+        };
+        unsafe {
+            let Ok(pat) = sc_el
+                .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+            else {
+                self.clear_elements();
+                return false;
+            };
+            let Ok(max) = pat.CurrentMaximum() else {
+                return false;
+            };
+            if !max.is_finite() || max <= 0.0 {
+                return false;
+            }
+            let target = if max >= 10.0 {
+                secs.clamp(0.0, max)
+            } else if duration_hint > 0.0 {
+                (secs / duration_hint).clamp(0.0, 1.0) * max
+            } else {
+                return false;
+            };
+            pat.SetValue(target).is_ok()
+        }
+    }
+}
+
+thread_local! {
+    static APPLE_MUSIC_UIA: std::cell::RefCell<AppleMusicUiaReader> =
+        std::cell::RefCell::new(AppleMusicUiaReader::default());
+}
+
+/// Reads the live playback position & duration of the Windows Apple Music desktop app via cached
+/// Win32 UI Automation elements (`<1 ms` after initial attach; returns `None` when minimized).
+pub fn read_apple_music_uia_timeline() -> Option<AppleMusicTimeline> {
+    APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().read_timeline())
+}
+
+/// Scrubs the Windows Apple Music desktop app's `LCDScrubber` / `Scrubber` via UI Automation when
+/// WinRT SMTC `TryChangePlaybackPositionAsync` is ignored by Apple Music.
+pub fn seek_apple_music_uia(secs: f64, duration_hint: f64) -> bool {
+    APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().seek(secs, duration_hint))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1954,6 +2279,29 @@ mod tests {
         assert_eq!(
             extract_youtube_video_id_from_url("https://open.spotify.com/track/6BnPsHZv1jPbPAsQsm0s5b"),
             None
+        );
+    }
+
+    #[test]
+    fn parses_apple_music_uia_clock_and_remaining_duration() {
+        assert_eq!(parse_clock_secs("0:05"), Some(5.0));
+        assert_eq!(parse_clock_secs("1:23"), Some(83.0));
+        assert_eq!(parse_clock_secs("1:02:15"), Some(3735.0));
+        assert_eq!(parse_clock_secs("-2:15"), Some(135.0));
+        assert_eq!(parse_clock_secs("\u{2212}2:15"), Some(135.0));
+        assert_eq!(parse_clock_secs("bad"), None);
+
+        assert_eq!(
+            combine_current_and_duration(Some("1:23"), Some("-2:15")),
+            Some((83.0, 218.0))
+        );
+        assert_eq!(
+            combine_current_and_duration(Some("0:42"), Some("\u{2212}3:00")),
+            Some((42.0, 222.0))
+        );
+        assert_eq!(
+            combine_current_and_duration(Some("1:00"), Some("3:40")),
+            Some((60.0, 220.0))
         );
     }
 }

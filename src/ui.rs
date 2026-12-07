@@ -451,7 +451,6 @@ impl UiState {
     pub fn has_expanded_lyrics(&self) -> bool {
         if !self.config.show_lyrics
             || !self.media.has_session
-            || self.media.is_apple_music
             || self.media.title.trim().is_empty()
         {
             return false;
@@ -463,6 +462,13 @@ impl UiState {
     }
 
     pub fn on_lyrics_update(&mut self, lyrics: TrackLyrics) {
+        if self.media.duration_secs <= 0.0 {
+            if let Some(dur) = lyrics.duration_secs {
+                if dur > 0.0 {
+                    self.media.duration_secs = dur.round();
+                }
+            }
+        }
         self.lyrics = lyrics;
         self.sync_active_lyric(Instant::now(), 0.0);
         self.dirty = true;

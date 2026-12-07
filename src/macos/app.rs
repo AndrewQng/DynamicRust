@@ -518,7 +518,6 @@ impl MacApp {
     fn sync_lyrics_request(&mut self) {
         let want = self.ui.config.show_lyrics
             && self.ui.media.has_session
-            && !self.ui.media.is_apple_music
             && !self.ui.media.title.trim().is_empty();
         if want {
             let source_hint = self
