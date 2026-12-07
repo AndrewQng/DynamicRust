@@ -1600,6 +1600,7 @@ fn spawn_media_thread(
                             || guard.duration_secs != next_info.duration_secs
                             || (guard.effective_rate() - next_info.effective_rate()).abs() > 0.005
                             || guard.thumbnail_id != next_info.thumbnail_id
+                            || guard.browser_tab_hint != next_info.browser_tab_hint
                             || guard.session_index != next_info.session_index
                             || guard.session_count != next_info.session_count;
 

@@ -45,6 +45,9 @@ pub struct TrackLyrics {
     pub duration_secs: Option<f64>,
 }
 
+/// Base audio-to-lyric timing offset (0.0s aligns directly with the OS media playback clock).
+pub const BASE_LYRIC_DELAY_SECS: f64 = 0.0;
+
 impl TrackLyrics {
     /// Returns `(line_index, text)` for the lyric active at `pos_secs`, plus the timestamp
     /// of the next upcoming lyric line (for 0%-CPU kernel sleeping between sentences!).
@@ -57,8 +60,7 @@ impl TrackLyrics {
         if self.lines.is_empty() {
             return (None, None);
         }
-        // Compensate ~350ms browser/WASAPI audio output pipeline latency + user fine-tune offset
-        let audio_delay = 0.35 + user_offset_secs;
+        let audio_delay = BASE_LYRIC_DELAY_SECS + user_offset_secs;
         let t = (pos_secs - audio_delay).max(0.0);
         let idx = self.lines.partition_point(|l| l.time_secs <= t);
         let cur = if idx > 0 {
@@ -84,10 +86,13 @@ impl TrackLyrics {
 enum LyricsMsg {
     Fetch {
         track_key: String,
+        cache_key: String,
         title: String,
         artist: String,
         album: String,
         duration_secs: f64,
+        source_hint: String,
+        video_id: Option<String>,
     },
     Clear,
 }
@@ -98,24 +103,49 @@ pub struct LyricsController {
     last_requested_key: String,
 }
 
+fn is_valid_yt_video_id(s: &str) -> bool {
+    s.len() == 11
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 impl LyricsController {
-    pub fn request(&mut self, title: &str, artist: &str, album: &str, duration_secs: f64) {
+    pub fn request(
+        &mut self,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_secs: f64,
+        source_hint: &str,
+        video_id: Option<&str>,
+    ) {
         let t = title.trim();
         if t.is_empty() {
             self.clear();
             return;
         }
-        let key = format!("{}|{}", t, artist.trim());
-        if key == self.last_requested_key {
+        let a = artist.trim();
+        let track_key = format!("{t}|{a}");
+        let dur_bucket = if duration_secs >= 15.0 {
+            (duration_secs / 4.0).round() as u32
+        } else {
+            0
+        };
+        let vid_clean = video_id.map(str::trim).filter(|v| is_valid_yt_video_id(v));
+        let cache_key = format!("{track_key}|{dur_bucket}|{}", vid_clean.unwrap_or(""));
+        if cache_key == self.last_requested_key {
             return;
         }
-        self.last_requested_key = key.clone();
+        self.last_requested_key = cache_key.clone();
         let _ = self.tx.send(LyricsMsg::Fetch {
-            track_key: key,
+            track_key,
+            cache_key,
             title: t.to_string(),
-            artist: artist.trim().to_string(),
+            artist: a.to_string(),
             album: album.trim().to_string(),
             duration_secs,
+            source_hint: source_hint.trim().to_string(),
+            video_id: vid_clean.map(str::to_string),
         });
     }
 
@@ -1318,7 +1348,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 3;
+const DISK_CACHE_VERSION: u32 = 4;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -1603,12 +1633,41 @@ impl WinHttpClient {
         path_and_query: &str,
         extra_headers: &str,
     ) -> Result<(u32, String), ()> {
+        self.request_method(host, false, path_and_query, extra_headers, &[], 512 * 1024)
+    }
+
+    fn post(
+        &mut self,
+        host: &'static str,
+        path_and_query: &str,
+        extra_headers: &str,
+        body: &[u8],
+    ) -> Result<(u32, String), ()> {
+        self.request_method(host, true, path_and_query, extra_headers, body, 768 * 1024)
+    }
+
+    fn request_method(
+        &mut self,
+        host: &'static str,
+        is_post: bool,
+        path_and_query: &str,
+        extra_headers: &str,
+        req_body: &[u8],
+        max_body_bytes: usize,
+    ) -> Result<(u32, String), ()> {
         // Retry once with a fresh connection handle on stale socket, and up to 2 short waits on 429/502-504
         for attempt in 0..3 {
             let Some(conn) = self.conn_for(host) else {
                 return Err(());
             };
-            match Self::send_on_conn(conn, path_and_query, extra_headers) {
+            match Self::send_on_conn(
+                conn,
+                is_post,
+                path_and_query,
+                extra_headers,
+                req_body,
+                max_body_bytes,
+            ) {
                 Ok((status, body, retry_after_secs)) => {
                     let retryable = status == 429 || matches!(status, 502..=504);
                     if retryable && attempt < 2 {
@@ -1633,14 +1692,18 @@ impl WinHttpClient {
 
     fn send_on_conn(
         conn: *mut c_void,
+        is_post: bool,
         path_and_query: &str,
         extra_headers: &str,
+        req_body: &[u8],
+        max_body_bytes: usize,
     ) -> Result<(u32, String, Option<u64>), ()> {
         unsafe {
             let wide_path = to_wide(path_and_query);
+            let method = if is_post { w!("POST") } else { w!("GET") };
             let req = WinHttpOpenRequest(
                 conn,
-                w!("GET"),
+                method,
                 PCWSTR(wide_path.as_ptr()),
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -1657,7 +1720,12 @@ impl WinHttpClient {
             } else {
                 Some(headers_wide.as_slice())
             };
-            let sent = WinHttpSendRequest(req, headers_opt, None, 0, 0, 0).is_ok()
+            let (opt_ptr, opt_len) = if req_body.is_empty() {
+                (None, 0u32)
+            } else {
+                (Some(req_body.as_ptr() as *const c_void), req_body.len() as u32)
+            };
+            let sent = WinHttpSendRequest(req, headers_opt, opt_ptr, opt_len, opt_len, 0).is_ok()
                 && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
             if !sent {
                 let _ = WinHttpCloseHandle(req);
@@ -1693,14 +1761,12 @@ impl WinHttpClient {
             };
 
             let mut body: Vec<u8> = Vec::with_capacity(4096);
-            // Strictly cap response at 512 KB for safety against oversized/malformed responses
-            const MAX_BODY_BYTES: usize = 512 * 1024;
-            while body.len() < MAX_BODY_BYTES {
+            while body.len() < max_body_bytes {
                 let mut avail: u32 = 0;
                 if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
                     break;
                 }
-                let remaining = MAX_BODY_BYTES - body.len();
+                let remaining = max_body_bytes - body.len();
                 let chunk_len = (avail as usize).min(16 * 1024).min(remaining);
                 if chunk_len == 0 {
                     break;
@@ -1755,6 +1821,27 @@ impl WinHttpClient {
         path_and_query: &str,
         extra_headers: &str,
     ) -> Result<(u32, String), ()> {
+        self.request_method(host, false, path_and_query, extra_headers, &[])
+    }
+
+    fn post(
+        &mut self,
+        host: &'static str,
+        path_and_query: &str,
+        extra_headers: &str,
+        body: &[u8],
+    ) -> Result<(u32, String), ()> {
+        self.request_method(host, true, path_and_query, extra_headers, body)
+    }
+
+    fn request_method(
+        &mut self,
+        host: &'static str,
+        is_post: bool,
+        path_and_query: &str,
+        extra_headers: &str,
+        req_body: &[u8],
+    ) -> Result<(u32, String), ()> {
         let url = format!("https://{host}{path_and_query}");
         for attempt in 0..3 {
             let mut cmd = std::process::Command::new("curl");
@@ -1764,12 +1851,18 @@ impl WinHttpClient {
                 "--connect-timeout",
                 "3",
                 "--max-time",
-                "4",
+                "5",
                 "-A",
-                "Rustamic/1.2 (https://github.com/AndrewQng/DynamicRust)",
+                "Rustamic/1.3 (https://github.com/AndrewQng/DynamicRust)",
                 "-w",
                 "\n%{http_code}",
             ]);
+            if is_post {
+                cmd.arg("-X").arg("POST");
+                if let Ok(body_str) = std::str::from_utf8(req_body) {
+                    cmd.arg("--data-raw").arg(body_str);
+                }
+            }
             for line in extra_headers.lines() {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
@@ -1832,7 +1925,498 @@ struct FetchOutcome {
     clean: bool,
 }
 
+// ------------------------------------------------------------------- MV Intro / Non-Music Offset Sync
+// Pure-Rust FIPS 180-4 SHA-256 (0 extra crates) + privacy-preserving k-anonymity SponsorBlock
+// lookup so Official MVs with non-music intros or mid-song skits automatically align with studio LRC.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OfftopicSegment {
+    pub start: f64,
+    pub end: f64,
+    pub video_duration: f64,
+}
+
+/// Computes the first 4 lowercase hex characters of SHA-256(input) using zero external crates.
+pub fn sha256_prefix_hex4(input: &str) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bytes = input.as_bytes();
+    let bit_len = (bytes.len() as u64) * 8;
+    let mut msg = Vec::with_capacity((bytes.len() + 9).div_ceil(64) * 64);
+    msg.extend_from_slice(bytes);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, b) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*b);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let b0 = (h[0] >> 24) as u8;
+    let b1 = (h[0] >> 16) as u8;
+    format!("{b0:02x}{b1:02x}")
+}
+
+fn title_looks_like_mv(raw_title: &str) -> bool {
+    let low = fold_fullwidth(raw_title).to_lowercase();
+    if low.contains("official mv")
+        || low.contains("official music video")
+        || low.contains("music video")
+        || low.contains("official video")
+        || low.contains("videoclip")
+        || low.contains("m/v")
+    {
+        return true;
+    }
+    low.split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == "mv")
+}
+
+fn parse_mmss_duration(s: &str) -> Option<f64> {
+    let trimmed = s.trim();
+    let mut parts = trimmed.split(':');
+    let p1: u64 = parts.next()?.parse().ok()?;
+    let p2: u64 = parts.next()?.parse().ok()?;
+    if let Some(p3_s) = parts.next() {
+        if parts.next().is_some() {
+            return None;
+        }
+        let p3: u64 = p3_s.parse().ok()?;
+        if p2 >= 60 || p3 >= 60 {
+            return None;
+        }
+        return Some((p1 * 3600 + p2 * 60 + p3) as f64);
+    }
+    if p2 >= 60 {
+        return None;
+    }
+    Some((p1 * 60 + p2) as f64)
+}
+
+fn collect_ytm_video_candidates(val: &Value, depth: u8, out: &mut Vec<(String, String, f64)>) {
+    if depth > 16 || out.len() >= 24 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if let Some(item) = map.get("musicResponsiveListItemRenderer") {
+                if let Some(cols) = item.get("flexColumns").and_then(Value::as_array) {
+                    let first_run = cols
+                        .first()
+                        .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0"));
+                    let vid = first_run
+                        .and_then(|r| r.pointer("/navigationEndpoint/watchEndpoint/videoId"))
+                        .and_then(Value::as_str);
+                    let title = first_run
+                        .and_then(|r| r.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let dur = cols
+                        .get(1)
+                        .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs"))
+                        .and_then(Value::as_array)
+                        .and_then(|runs| {
+                            runs.iter()
+                                .rev()
+                                .filter_map(|r| r.get("text").and_then(Value::as_str))
+                                .find_map(parse_mmss_duration)
+                        });
+                    if let (Some(v), Some(d)) = (vid, dur) {
+                        if is_valid_yt_video_id(v) {
+                            out.push((v.to_string(), title.to_string(), d));
+                        }
+                    }
+                }
+            }
+            if let Some(card) = map.get("musicCardShelfRenderer") {
+                let vid = card
+                    .pointer("/title/runs/0/navigationEndpoint/watchEndpoint/videoId")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        card.pointer("/onTap/watchEndpoint/videoId")
+                            .and_then(Value::as_str)
+                    });
+                let title = card
+                    .pointer("/title/runs/0/text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let dur = card
+                    .pointer("/subtitle/runs")
+                    .and_then(Value::as_array)
+                    .and_then(|runs| {
+                        runs.iter()
+                            .rev()
+                            .filter_map(|r| r.get("text").and_then(Value::as_str))
+                            .find_map(parse_mmss_duration)
+                    });
+                if let (Some(v), Some(d)) = (vid, dur) {
+                    if is_valid_yt_video_id(v) {
+                        out.push((v.to_string(), title.to_string(), d));
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_ytm_video_candidates(child, depth + 1, out);
+            }
+        }
+        Value::Array(arr) => {
+            for child in arr {
+                collect_ytm_video_candidates(child, depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolves the exact 11-char YouTube video ID for a background YouTube / YouTube Music MV tab
+/// by matching title + duration against the public music search endpoint (0 auth/cookies).
+fn resolve_youtube_video_id(
+    http: &mut WinHttpClient,
+    raw_title: &str,
+    clean_title: &str,
+    clean_artist: &str,
+    duration_secs: f64,
+) -> Option<String> {
+    if duration_secs < 45.0 {
+        return None;
+    }
+    let query = if title_looks_like_mv(raw_title) || raw_title.contains('|') {
+        format!("{} {}", truncate_chars(raw_title, 100), clean_artist)
+    } else {
+        format!("{clean_title} {clean_artist} MV")
+    };
+    let payload = serde_json::json!({
+        "context": {
+            "client": {
+                "clientName": "WEB_REMIX",
+                "clientVersion": "1.20241120.01.00",
+                "hl": "en",
+                "gl": "US"
+            }
+        },
+        "query": query.trim(),
+        "params": "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D"
+    });
+    let body_bytes = serde_json::to_vec(&payload).ok()?;
+    let headers = "Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n";
+    let Ok((200, body)) = http.post("music.youtube.com", "/youtubei/v1/search", headers, &body_bytes)
+    else {
+        return None;
+    };
+    let val = serde_json::from_str::<Value>(&body).ok()?;
+    let mut cands = Vec::new();
+    collect_ytm_video_candidates(&val, 0, &mut cands);
+
+    let mut best: Option<(String, f64)> = None;
+    for (vid, item_title, item_dur) in cands {
+        let diff = (item_dur - duration_secs).abs();
+        if diff > 4.0 {
+            continue;
+        }
+        let title_ok = track_title_matches(&item_title, clean_title, clean_artist)
+            || track_title_matches(&item_title, raw_title, clean_artist);
+        if !title_ok {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| diff < b.1) {
+            best = Some((vid, diff));
+        }
+    }
+    best.map(|(vid, _)| vid)
+}
+
+#[derive(Debug, Deserialize)]
+struct SbVideo {
+    #[serde(rename = "videoID")]
+    video_id: String,
+    #[serde(default)]
+    segments: Vec<SbSegment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SbSegment {
+    segment: [f64; 2],
+    #[serde(rename = "actionType", default)]
+    action_type: String,
+    #[serde(rename = "videoDuration", default)]
+    video_duration: f64,
+}
+
+/// Privacy-preserving SponsorBlock k-anonymity query (sends only the 4-hex SHA-256 prefix of `video_id`).
+fn fetch_sponsorblock_segments(
+    http: &mut WinHttpClient,
+    video_id: &str,
+    duration_secs: f64,
+) -> Vec<OfftopicSegment> {
+    if !is_valid_yt_video_id(video_id) {
+        return Vec::new();
+    }
+    let prefix = sha256_prefix_hex4(video_id);
+    let path = format!(
+        "/api/skipSegments/{prefix}?categories=%5B%22music_offtopic%22%2C%22intro%22%5D&actionType=skip"
+    );
+    let Ok((200, body)) = http.get("sponsor.ajay.app", &path, "Accept: application/json\r\n") else {
+        return Vec::new();
+    };
+    let Ok(videos) = serde_json::from_str::<Vec<SbVideo>>(&body) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for v in videos {
+        if v.video_id != video_id {
+            continue;
+        }
+        for s in v.segments {
+            if s.action_type != "skip" || s.segment[1] <= s.segment[0] + 0.5 {
+                continue;
+            }
+            let fits_dur = s.video_duration <= 0.0
+                || duration_secs <= 0.0
+                || (s.video_duration - duration_secs).abs() <= 4.0;
+            if fits_dur {
+                out.push(OfftopicSegment {
+                    start: s.segment[0].max(0.0),
+                    end: s.segment[1],
+                    video_duration: s.video_duration,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Aligns studio-timed synced lyrics to a Music Video timeline using SponsorBlock non-music
+/// intro / mid-song skit segments, with a strict mathematical guard against double-shifting
+/// lyrics that were already timed for the MV.
+pub fn apply_sponsorblock_mv_shift(
+    lines: &mut Vec<LyricLine>,
+    segments: &[OfftopicSegment],
+    duration_secs: f64,
+) -> bool {
+    if lines.is_empty() || segments.is_empty() || duration_secs < 45.0 {
+        return false;
+    }
+
+    // Sort and merge overlapping skip segments
+    let mut sorted: Vec<(f64, f64)> = segments
+        .iter()
+        .filter(|s| s.end > s.start + 0.5 && s.start < duration_secs)
+        .map(|s| (s.start.max(0.0), s.end.min(duration_secs)))
+        .collect();
+    if sorted.is_empty() {
+        return false;
+    }
+    sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(sorted.len());
+    for (s, e) in sorted {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 + 0.3 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    // Separate any trailing non-music outro segment so we know the real end of the song audio
+    let mut music_end = duration_secs;
+    if let Some(&(s, e)) = merged.last() {
+        if e >= duration_secs - 3.0 && s >= duration_secs * 0.65 {
+            music_end = s;
+            merged.pop();
+        }
+    }
+
+    // Keep only non-outro intro / mid-song non-music segments
+    let interior: Vec<(f64, f64)> = merged
+        .into_iter()
+        .filter(|&(s, e)| s < music_end - 2.0 && e - s >= 1.5)
+        .collect();
+    if interior.is_empty() {
+        return false;
+    }
+    let total_skip: f64 = interior.iter().map(|&(s, e)| e - s).sum();
+    if !(1.5..=120.0).contains(&total_skip) {
+        return false;
+    }
+
+    // Double-shift safety guard: if adding `total_skip` pushes the last sung line past the end
+    // of the song's music section (+4.5s tolerance), the LRC is ALREADY MV-timed!
+    let Some(last_sung_ts) = lines
+        .iter()
+        .filter(|l| !l.text.is_empty())
+        .map(|l| l.time_secs)
+        .reduce(f64::max)
+    else {
+        return false;
+    };
+    if last_sung_ts + total_skip > music_end + 4.5 {
+        return false;
+    }
+
+    let mut clear_markers: Vec<f64> = Vec::new();
+    for &(seg_start, _) in &interior {
+        if seg_start > 2.5 {
+            clear_markers.push(seg_start);
+        }
+    }
+
+    for line in lines.iter_mut() {
+        let mut t = line.time_secs;
+        for &(seg_start, seg_end) in &interior {
+            if seg_start <= t + 0.5 {
+                t += seg_end - seg_start;
+            }
+        }
+        line.time_secs = t.max(0.0);
+    }
+
+    for cm in clear_markers {
+        lines.push(LyricLine {
+            time_secs: cm,
+            text: String::new(),
+        });
+    }
+    lines.sort_by(|a, b| {
+        a.time_secs
+            .partial_cmp(&b.time_secs)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_align_mv_lyrics(
+    http: &mut WinHttpClient,
+    lines: &mut Vec<LyricLine>,
+    matched_dur: Option<f64>,
+    raw_title: &str,
+    clean_title: &str,
+    clean_artist: &str,
+    duration_secs: f64,
+    source_hint: &str,
+    video_id: Option<&str>,
+) {
+    if lines.is_empty() || duration_secs < 45.0 {
+        return;
+    }
+    let hint_low = source_hint.to_ascii_lowercase();
+    let looks_youtube =
+        video_id.is_some() || hint_low.contains("youtube") || title_looks_like_mv(raw_title);
+    if !looks_youtube {
+        return;
+    }
+
+    let last_sung_ts = lines
+        .iter()
+        .filter(|l| !l.text.is_empty())
+        .map(|l| l.time_secs)
+        .reduce(f64::max)
+        .unwrap_or(0.0);
+    let has_gap_clue = matched_dur.is_some_and(|d| d + 4.0 < duration_secs)
+        || last_sung_ts + 10.0 < duration_secs;
+    if video_id.is_none() && !title_looks_like_mv(raw_title) && !has_gap_clue {
+        return;
+    }
+
+    let resolved_vid = video_id.map(str::to_string).or_else(|| {
+        resolve_youtube_video_id(http, raw_title, clean_title, clean_artist, duration_secs)
+    });
+    let Some(vid) = resolved_vid else {
+        return;
+    };
+    let segs = fetch_sponsorblock_segments(http, &vid, duration_secs);
+    if !segs.is_empty() {
+        let _ = apply_sponsorblock_mv_shift(lines, &segs, duration_secs);
+    }
+}
+
 fn fetch_synced_lyrics(
+    http: &mut WinHttpClient,
+    raw_title: &str,
+    raw_artist: &str,
+    raw_album: &str,
+    duration_secs: f64,
+    source_hint: &str,
+    video_id: Option<&str>,
+) -> FetchOutcome {
+    let mut outcome =
+        fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs);
+    if !outcome.lines.is_empty() {
+        let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
+        let clean_title = truncate_chars(&raw_ct, 160);
+        let clean_artist = truncate_chars(&raw_ca, 120);
+        maybe_align_mv_lyrics(
+            http,
+            &mut outcome.lines,
+            outcome.duration_secs,
+            raw_title,
+            &clean_title,
+            &clean_artist,
+            duration_secs,
+            source_hint,
+            video_id,
+        );
+    }
+    outcome
+}
+
+fn fetch_synced_lyrics_raw(
     http: &mut WinHttpClient,
     raw_title: &str,
     raw_artist: &str,
@@ -2240,13 +2824,16 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                     }
                     LyricsMsg::Fetch {
                         track_key,
+                        cache_key,
                         title,
                         artist,
                         album,
                         duration_secs,
+                        source_hint,
+                        video_id,
                     } => {
                         // 1. Hot in-memory LRU cache (12 tracks)
-                        if let Some((cached_lines, cached_dur)) = cache.get(&track_key) {
+                        if let Some((cached_lines, cached_dur)) = cache.get(&cache_key) {
                             notify_ui(TrackLyrics {
                                 track_key,
                                 status: if cached_lines.is_empty() {
@@ -2262,14 +2849,14 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
 
                         // 2. Persistent disk cache (<1ms hit on replay or app restart!)
                         if let Some((disk_lines, disk_dur)) =
-                            disk_cache.load(&track_key, unix_secs())
+                            disk_cache.load(&cache_key, unix_secs())
                         {
                             if cache_order.len() >= 12 {
                                 let oldest = cache_order.remove(0);
                                 cache.remove(&oldest);
                             }
-                            cache_order.push(track_key.clone());
-                            cache.insert(track_key.clone(), (disk_lines.clone(), disk_dur));
+                            cache_order.push(cache_key.clone());
+                            cache.insert(cache_key.clone(), (disk_lines.clone(), disk_dur));
                             notify_ui(TrackLyrics {
                                 track_key,
                                 status: if disk_lines.is_empty() {
@@ -2296,13 +2883,15 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                             &artist,
                             &album,
                             duration_secs,
+                            &source_hint,
+                            video_id.as_deref(),
                         );
 
                         // Stale-while-outage fallback: if upstream failed transiently, serve any
                         // expired-but-previously-found lyrics on disk instead of showing NotFound!
                         if outcome.lines.is_empty() && !outcome.clean {
                             if let Some((stale_lines, stale_dur)) =
-                                disk_cache.load_stale_found(&track_key)
+                                disk_cache.load_stale_found(&cache_key)
                             {
                                 outcome.lines = stale_lines;
                                 outcome.duration_secs = stale_dur;
@@ -2313,7 +2902,7 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                         // track duration was known (prevents caching offline/timeout failures!).
                         if outcome.clean && duration_secs >= 15.0 {
                             disk_cache.store(
-                                &track_key,
+                                &cache_key,
                                 &outcome.lines,
                                 outcome.duration_secs,
                                 unix_secs(),
@@ -2326,9 +2915,9 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                                 let oldest = cache_order.remove(0);
                                 cache.remove(&oldest);
                             }
-                            cache_order.push(track_key.clone());
+                            cache_order.push(cache_key.clone());
                             cache.insert(
-                                track_key.clone(),
+                                cache_key.clone(),
                                 (outcome.lines.clone(), outcome.duration_secs),
                             );
                         }
@@ -2618,5 +3207,86 @@ mod tests {
     #[test]
     fn test_url_encode_vietnamese() {
         assert_eq!(url_encode_component("Hà Nội"), "H%C3%A0%20N%E1%BB%99i");
+    }
+
+    #[test]
+    fn test_sha256_prefix_and_sponsorblock_mv_shift() {
+        // NIST SHA-256("abc") = ba7816bf...
+        assert_eq!(sha256_prefix_hex4("abc"), "ba78");
+        assert_eq!(sha256_prefix_hex4("WgYQhO5D9uk").len(), 4);
+
+        // Real Official MV case: 274s MV with 11.79s non-music intro + 5.56s outro vs studio LRC
+        let segs = vec![
+            OfftopicSegment {
+                start: 0.0,
+                end: 11.79,
+                video_duration: 274.121,
+            },
+            OfftopicSegment {
+                start: 268.557,
+                end: 274.121,
+                video_duration: 274.121,
+            },
+        ];
+        let mut studio_lines = vec![
+            LyricLine {
+                time_secs: 13.49,
+                text: "Em hãy cứ lang thang dưới những tán cây".into(),
+            },
+            LyricLine {
+                time_secs: 254.0,
+                text: "Câu cuối".into(),
+            },
+        ];
+        assert!(apply_sponsorblock_mv_shift(&mut studio_lines, &segs, 274.0));
+        assert!((studio_lines[0].time_secs - 25.28).abs() < 0.01);
+        assert!((studio_lines[1].time_secs - 265.79).abs() < 0.01);
+
+        // Double-shift guard: already MV-timed lines must NOT be shifted a second time!
+        assert!(!apply_sponsorblock_mv_shift(
+            &mut studio_lines,
+            &segs,
+            274.0
+        ));
+        assert!((studio_lines[0].time_secs - 25.28).abs() < 0.01);
+
+        // Mid-song dialogue skit: lines after skit shift by intro + skit, and clear marker added at skit start
+        let skit_segs = vec![
+            OfftopicSegment {
+                start: 0.0,
+                end: 8.0,
+                video_duration: 243.0,
+            },
+            OfftopicSegment {
+                start: 120.0,
+                end: 145.0,
+                video_duration: 243.0,
+            },
+        ];
+        let mut skit_lines = vec![
+            LyricLine {
+                time_secs: 10.0,
+                text: "Verse 1".into(),
+            },
+            LyricLine {
+                time_secs: 115.0,
+                text: "Verse 2".into(),
+            },
+            LyricLine {
+                time_secs: 205.0,
+                text: "Final line".into(),
+            },
+        ];
+        assert!(apply_sponsorblock_mv_shift(
+            &mut skit_lines,
+            &skit_segs,
+            243.0
+        ));
+        assert_eq!(skit_lines.len(), 4);
+        assert!((skit_lines[0].time_secs - 18.0).abs() < 0.01);
+        assert_eq!(skit_lines[1].text, "");
+        assert!((skit_lines[1].time_secs - 120.0).abs() < 0.01);
+        assert!((skit_lines[2].time_secs - 148.0).abs() < 0.01);
+        assert!((skit_lines[3].time_secs - 238.0).abs() < 0.01);
     }
 }

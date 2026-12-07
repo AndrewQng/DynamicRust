@@ -641,6 +641,7 @@ fn run_media_loop(
                     hwnd: 0,
                     tab_index: None,
                     tab_title: active.tab_title.clone(),
+                    video_id: None,
                 })
             } else {
                 None

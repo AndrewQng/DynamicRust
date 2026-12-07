@@ -23,10 +23,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
     IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, TreeScope_Descendants,
-    TreeScope_Element, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_InvokePatternId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    TreeScope_Descendants, TreeScope_Element, UIA_ControlTypePropertyId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId,
     UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_SelectionItemPatternId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
@@ -758,6 +759,128 @@ pub struct BrowserTabHint {
     pub hwnd: isize,
     pub tab_index: Option<usize>,
     pub tab_title: String,
+    /// Optional 11-char YouTube / YouTube Music video ID read from the active browser address bar
+    /// (used for privacy-preserving SponsorBlock intro-offset alignment on Official MVs).
+    pub video_id: Option<String>,
+}
+
+/// Extracts an 11-character YouTube / YouTube Music video ID from a browser address-bar URL
+/// (e.g. `music.youtube.com/watch?v=WgYQhO5D9uk&list=...`, `youtube.com/watch?v=...`, `youtu.be/...`).
+pub fn extract_youtube_video_id_from_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let is_yt = low.contains("youtube.com/")
+        || low.contains("youtu.be/")
+        || low.starts_with("youtube.com/")
+        || low.starts_with("music.youtube.com/")
+        || low.starts_with("youtu.be/");
+    if !is_yt {
+        return None;
+    }
+    let is_valid_id = |s: &str| {
+        s.len() == 11
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+
+    // Query parameter `v=XXXXXXXXXXX` (after `?` or `&`)
+    if let Some(q_idx) = trimmed.find('?') {
+        let query = &trimmed[q_idx + 1..];
+        let query = query.split('#').next().unwrap_or(query);
+        for pair in query.split('&') {
+            if let Some(val) = pair.strip_prefix("v=").or_else(|| pair.strip_prefix("V=")) {
+                if is_valid_id(val) {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+
+    // Path-based forms: `youtu.be/ID`, `/shorts/ID`, `/embed/ID`, `/live/ID`
+    for marker in ["youtu.be/", "/shorts/", "/embed/", "/live/"] {
+        if let Some(pos) = low.find(marker) {
+            let rest = &trimmed[pos + marker.len()..];
+            let cand = rest.split(['?', '&', '/', '#']).next().unwrap_or("");
+            if is_valid_id(cand) {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Reads the YouTube video ID from a browser window's active address bar via UIA (strictly skips
+/// web page `Document` DOM, bounded depth <= 10 / visited <= 96). Returns `None` if the active
+/// tab is not YouTube or does not match this track.
+unsafe fn read_active_browser_youtube_video_id(
+    scanner: &UiaTabScanner,
+    root_el: &IUIAutomationElement,
+    hwnd: HWND,
+    title_lower: &str,
+    clean_title_lower: &str,
+) -> Option<String> {
+    let mut wbuf = [0u16; 256];
+    let n = GetWindowTextW(hwnd, &mut wbuf);
+    if n <= 0 {
+        return None;
+    }
+    let wtitle_lower = String::from_utf16_lossy(&wbuf[..n as usize]).to_lowercase();
+    if !wtitle_lower.contains("youtube") {
+        return None;
+    }
+    let title_ok = (title_lower.chars().count() >= 2 && wtitle_lower.contains(title_lower))
+        || (clean_title_lower.chars().count() >= 2 && wtitle_lower.contains(clean_title_lower));
+    if !title_ok {
+        return None;
+    }
+
+    let walker = scanner.no_doc_walker.as_ref()?;
+    let mut stack: Vec<(IUIAutomationElement, u8)> = Vec::with_capacity(24);
+    stack.push((root_el.clone(), 0));
+    let mut visited = 0u32;
+
+    while let Some((el, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 96 {
+            break;
+        }
+        if depth > 0 {
+            if let Ok(ct) = el.CurrentControlType() {
+                if ct == UIA_EditControlTypeId {
+                    if let Ok(vp) =
+                        el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    {
+                        if let Ok(val) = vp.CurrentValue() {
+                            if let Some(vid) = extract_youtube_video_id_from_url(&val.to_string()) {
+                                return Some(vid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if depth >= 10 {
+            continue;
+        }
+        let Ok(mut child) = walker.GetFirstChildElement(&el) else {
+            continue;
+        };
+        let mut siblings = 0u32;
+        loop {
+            siblings += 1;
+            if siblings <= 16 {
+                stack.push((child.clone(), depth + 1));
+            }
+            match walker.GetNextSiblingElement(&child) {
+                Ok(next) => child = next,
+                Err(_) => break,
+            }
+        }
+    }
+    None
 }
 
 /// Lists all UIA `TabItem` elements for a browser window, handling BOTH classic horizontal tabs
@@ -1019,12 +1142,33 @@ pub fn inspect_browser_media_tab(
                         hwnd: hwnd.0 as isize,
                         tab_index: Some(i as usize),
                         tab_title: strip_browser_suffix(&name_str),
+                        video_id: None,
                     };
                     if is_am && is_audio_playing && is_playing {
                         active_am_hint = Some(hint.clone());
                     }
                     if sc >= 20 && best_tab.as_ref().map(|b| sc > b.1).unwrap_or(true) {
                         best_tab = Some((is_am, sc, hint));
+                    }
+                }
+            }
+
+            // If our winning tab is YouTube / YouTube Music and currently visible in its window,
+            // grab the exact 11-char video ID from the browser address bar (<1ms, 0 DOM walk!).
+            if let Some((tab_is_am, tab_sc, ref mut hint)) = best_tab {
+                if !tab_is_am
+                    && tab_sc >= 45
+                    && hint.tab_title.to_lowercase().contains("youtube")
+                {
+                    let target_hwnd = HWND(hint.hwnd as *mut _);
+                    if let Ok(root_el) = scanner.uia.ElementFromHandle(target_hwnd) {
+                        hint.video_id = read_active_browser_youtube_video_id(
+                            &scanner,
+                            &root_el,
+                            target_hwnd,
+                            &title_lower,
+                            &clean_title_lower,
+                        );
                     }
                 }
             }
@@ -1788,6 +1932,28 @@ mod tests {
         assert!(
             spotify_sc > yt_sc,
             "expected spotify ({spotify_sc}) > youtube ({yt_sc})"
+        );
+    }
+
+    #[test]
+    fn extracts_youtube_video_id_from_browser_urls() {
+        assert_eq!(
+            extract_youtube_video_id_from_url(
+                "https://music.youtube.com/watch?v=WgYQhO5D9uk&list=RDAMVMX5KvHXWPYm4"
+            ),
+            Some("WgYQhO5D9uk".to_string())
+        );
+        assert_eq!(
+            extract_youtube_video_id_from_url("youtube.com/watch?list=PL123&v=dQw4w9WgXcQ#t=10"),
+            Some("dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(
+            extract_youtube_video_id_from_url("https://youtu.be/WgYQhO5D9uk?si=abc"),
+            Some("WgYQhO5D9uk".to_string())
+        );
+        assert_eq!(
+            extract_youtube_video_id_from_url("https://open.spotify.com/track/6BnPsHZv1jPbPAsQsm0s5b"),
+            None
         );
     }
 }

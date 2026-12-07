@@ -937,11 +937,27 @@ fn sync_lyrics_request(ctx: &mut AppContext) {
         && !ctx.ui.media.is_apple_music
         && !ctx.ui.media.title.trim().is_empty()
     {
+        let source_hint = ctx
+            .ui
+            .media
+            .browser_tab_hint
+            .as_ref()
+            .map(|h| h.tab_title.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ctx.ui.media.app_name);
+        let video_id = ctx
+            .ui
+            .media
+            .browser_tab_hint
+            .as_ref()
+            .and_then(|h| h.video_id.as_deref());
         ctx.lyrics_ctrl.request(
             &ctx.ui.media.title,
             &ctx.ui.media.artist,
             &ctx.ui.media.album,
             ctx.ui.media.duration_secs,
+            source_hint,
+            video_id,
         );
     } else {
         ctx.lyrics_ctrl.clear();
