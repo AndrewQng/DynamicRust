@@ -477,6 +477,12 @@ fn ms_until_next_minute() -> u32 {
 
 fn sync_timers(ctx: &mut AppContext) {
     sync_taskbar_owner(ctx);
+    let want_sys = ctx.ui.wants_live_sys_stats();
+    let prev_sys = ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed);
+    if want_sys && !prev_sys {
+        ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+        ctx.sys_ctrl.trigger_refresh();
+    }
     unsafe {
         // 1. Minute-aligned clock timer (only active when show_clock is enabled!)
         if ctx.ui.config.show_clock {
@@ -1399,6 +1405,7 @@ unsafe extern "system" fn wnd_proc(
             with_ctx(|ctx| {
                 let eff = ctx.ui.on_wheel(delta);
                 apply_effects(ctx, eff);
+                sync_timers(ctx);
             });
             LRESULT(0)
         }
@@ -1505,6 +1512,7 @@ unsafe extern "system" fn wnd_proc(
             with_ctx(|ctx| {
                 if let Ok(s) = ctx.sys_ctrl.latest.lock() {
                     ctx.ui.stats = s.clone();
+                    ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                     ctx.ui.dirty = true;
                 }
             });
@@ -2107,6 +2115,13 @@ pub fn run() {
                     let prev_cap = ctx.ui.capsule_rect;
                     let effects = ctx.ui.tick(dt);
                     apply_effects(ctx, effects);
+                    let want_sys = ctx.ui.wants_live_sys_stats();
+                    if ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed) != want_sys
+                        && want_sys
+                    {
+                        ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+                        ctx.sys_ctrl.trigger_refresh();
+                    }
 
                     // Re-verify click-through if the capsule resized under a stationary cursor
                     let cur_cap = ctx.ui.capsule_rect;

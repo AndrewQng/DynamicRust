@@ -50,6 +50,7 @@ pub enum ExpandedPanel {
     Media,
     Focus,
     Shelf,
+    Perf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -510,6 +511,11 @@ impl UiState {
         }
     }
 
+    pub fn wants_live_sys_stats(&self) -> bool {
+        self.config.show_sys_stats
+            || (self.show_now_playing() && self.expanded_panel == ExpandedPanel::Perf)
+    }
+
     pub fn wants_live_spectrum(&self) -> bool {
         self.media.has_session
             && self.media.is_playing
@@ -738,7 +744,7 @@ impl UiState {
         } else if self.show_now_playing() {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
-                ExpandedPanel::Focus => 186.0 * scale,
+                ExpandedPanel::Focus | ExpandedPanel::Perf => 186.0 * scale,
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
                         164.0 * scale
@@ -1806,12 +1812,14 @@ impl UiState {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
             } else if delta != 0 {
-                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf!
+                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf <-> Perf!
                 self.expanded_panel = match (self.expanded_panel, delta < 0) {
                     (ExpandedPanel::Media, true) => ExpandedPanel::Focus,
                     (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
-                    (ExpandedPanel::Shelf, true) => ExpandedPanel::Media,
-                    (ExpandedPanel::Media, false) => ExpandedPanel::Shelf,
+                    (ExpandedPanel::Shelf, true) => ExpandedPanel::Perf,
+                    (ExpandedPanel::Perf, true) => ExpandedPanel::Media,
+                    (ExpandedPanel::Media, false) => ExpandedPanel::Perf,
+                    (ExpandedPanel::Perf, false) => ExpandedPanel::Shelf,
                     (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
                     (ExpandedPanel::Focus, false) => ExpandedPanel::Media,
                 };
@@ -3323,7 +3331,7 @@ impl UiState {
             if let Some(ref f_txt) = m.focus_str {
                 let bh = (18.0 * s).min(ch - 8.0).max(14.0);
                 let by = mid_y - bh * 0.5;
-                r.fill_rounded_rect(rx, by, m.focus_w, bh, bh * 0.5, accent.with_alpha(0.24));
+                r.fill_rounded_rect(rx, by, m.focus_w, bh, bh * 0.5, Rgba::new(1.0, 1.0, 1.0, 0.14));
                 r.draw_rounded_rect(
                     rx,
                     by,
@@ -3331,7 +3339,7 @@ impl UiState {
                     bh,
                     bh * 0.5,
                     1.0,
-                    accent.with_alpha(0.65),
+                    Rgba::new(1.0, 1.0, 1.0, 0.34),
                 );
                 r.draw_text(
                     f_txt,
@@ -3922,16 +3930,18 @@ impl UiState {
     ) {
         let s = self.config.scale.clamp(0.85, 1.0);
         let pad_x = 16.0 * s;
+        let pad_r = pad_x + 10.0 * s; // Extra right gutter for the vertical page-indicator dots
         let pad_y = 14.0 * s;
         let art_sz = (60.0 * s).round();
         let art_x = cx + pad_x;
         let art_y = cy + pad_y;
         let art_r = 14.0 * s;
         let tr = i18n::tr(Lang::from_code(&self.config.language));
+        let neutral_glass = Rgba::new(0.86, 0.90, 0.96, 1.0);
 
         // Top-right Liquid Glass utility buttons: Lock Position | Audio Output | Studio Gear
         let gear_rect = RectF {
-            x: cx + cw - pad_x - 27.0,
+            x: cx + cw - pad_r - 27.0,
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
@@ -4028,30 +4038,32 @@ impl UiState {
             action: WidgetAction::OpenStudio,
         });
 
-        // Subtle 3-dot page switcher at bottom center (scroll wheel or click to flip Media / Focus / Shelf!)
+        // Vertical 4-dot page rail on the right edge (matches vertical scroll wheel direction!)
         let draw_page_dots = |r: &mut NativeRenderer,
                               widgets: &mut Vec<HitItem>,
                               active_panel: ExpandedPanel| {
-            let dot_y = cy + ch - 8.5 * s;
+            let dot_x = cx + cw - 9.5 * s;
             let panels = [
                 ExpandedPanel::Media,
                 ExpandedPanel::Focus,
                 ExpandedPanel::Shelf,
+                ExpandedPanel::Perf,
             ];
-            let spacing = 14.0;
-            let start_x = cx + cw * 0.5 - spacing;
+            let spacing = 12.5;
+            let total_h = (panels.len() as f32 - 1.0) * spacing;
+            let start_y = cy + (ch - total_h) * 0.5;
             for (i, panel) in panels.iter().enumerate() {
-                let dx = start_x + i as f32 * spacing;
+                let dy = start_y + i as f32 * spacing;
                 let is_cur = *panel == active_panel;
                 if is_cur {
-                    r.fill_rounded_rect(dx - 5.0, dot_y - 2.0, 10.0, 4.0, 2.0, accent);
+                    r.fill_rounded_rect(dot_x - 1.9, dy - 5.5, 3.8, 11.0, 1.9, accent);
                 } else {
-                    r.fill_circle(dx, dot_y, 2.2, Rgba::new(1.0, 1.0, 1.0, 0.34));
+                    r.fill_circle(dot_x, dy, 2.2, Rgba::new(1.0, 1.0, 1.0, 0.34));
                 }
                 widgets.push(HitItem {
                     rect: RectF {
-                        x: dx - 6.5,
-                        y: dot_y - 6.0,
+                        x: dot_x - 6.5,
+                        y: dy - 6.0,
                         w: 13.0,
                         h: 12.0,
                     },
@@ -4060,13 +4072,13 @@ impl UiState {
             }
         };
 
-        // Alternate expanded pages (scrolled via mouse wheel): Focus Pomodoro Timer or File Drop Shelf!
-        // Drawn cleanly WITHOUT album art underneath so there is ZERO overlap!
+        // Alternate expanded pages (scrolled vertically via mouse wheel): Focus, Shelf, System Monitor!
+        // Drawn cleanly WITHOUT album art underneath and with neutral Liquid Glass surfaces!
         if self.expanded_panel == ExpandedPanel::Focus {
             let hdr_txt = tr.focus_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(68.0, 180.0);
-            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, true, accent);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
             r.draw_text(
                 &hdr_txt,
                 art_x,
@@ -4083,15 +4095,15 @@ impl UiState {
 
             let panel_x = cx + pad_x;
             let panel_y = cy + 48.0 * s;
-            let panel_w = (cw - pad_x * 2.0).max(120.0);
-            let panel_h = (ch - 66.0 * s).max(96.0);
+            let panel_w = (cw - pad_x - pad_r).max(120.0);
+            let panel_h = (ch - 62.0 * s).max(96.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
                 panel_w,
                 panel_h,
                 16.0 * s,
-                accent,
+                neutral_glass,
                 self.config.specular_intensity,
             );
             // Preset duration pills: 25m / 5m / 15m
@@ -4242,7 +4254,7 @@ impl UiState {
             let hdr_txt = tr.shelf_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(68.0, 180.0);
-            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, true, accent);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
             r.draw_text(
                 &hdr_txt,
                 art_x,
@@ -4295,15 +4307,15 @@ impl UiState {
 
             let panel_x = cx + pad_x;
             let panel_y = cy + 48.0 * s;
-            let panel_w = (cw - pad_x * 2.0).max(120.0);
-            let panel_h = (ch - 66.0 * s).max(96.0);
+            let panel_w = (cw - pad_x - pad_r).max(120.0);
+            let panel_h = (ch - 62.0 * s).max(96.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
                 panel_w,
                 panel_h,
                 16.0 * s,
-                accent,
+                neutral_glass,
                 self.config.specular_intensity,
             );
 
@@ -4429,6 +4441,220 @@ impl UiState {
             return;
         }
 
+        if self.expanded_panel == ExpandedPanel::Perf {
+            let hdr_txt = tr.perf_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(80.0, 200.0);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 48.0 * s;
+            let panel_w = (cw - pad_x - pad_r).max(120.0);
+            let panel_h = (ch - 62.0 * s).max(96.0);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+
+            let bar_x = panel_x + 14.0;
+            let bar_w = (panel_w - 28.0).max(80.0);
+
+            // Row 1: CPU Load
+            let cpu = self.stats.cpu_percent.min(100);
+            let cpu_y = panel_y + 12.0;
+            r.draw_text(
+                "CPU",
+                bar_x,
+                cpu_y,
+                48.0,
+                16.0,
+                family,
+                11.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.72),
+                TextAlign::Left,
+                crisp,
+            );
+            let cpu_detail = format!("{cpu}%  \u{00B7}  {} {}", self.hardware.cpu_cores, tr.perf_cores);
+            r.draw_text(
+                &cpu_detail,
+                bar_x + 52.0,
+                cpu_y,
+                bar_w - 52.0,
+                16.0,
+                family,
+                11.5 * fscale,
+                700,
+                if cpu >= 85 {
+                    Rgba::u8(248, 113, 113, 0.98)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.96)
+                },
+                TextAlign::Right,
+                crisp,
+            );
+            r.fill_rounded_rect(bar_x, cpu_y + 19.0, bar_w, 5.5, 2.75, Rgba::new(1.0, 1.0, 1.0, 0.16));
+            let cpu_fill = (bar_w * (cpu as f32 / 100.0)).max(if cpu > 0 { 4.0 } else { 0.0 });
+            if cpu_fill > 0.5 {
+                r.fill_rounded_rect(
+                    bar_x,
+                    cpu_y + 19.0,
+                    cpu_fill,
+                    5.5,
+                    2.75,
+                    if cpu >= 85 {
+                        Rgba::u8(248, 113, 113, 0.95)
+                    } else {
+                        accent
+                    },
+                );
+            }
+
+            // Row 2: System RAM
+            let ram = self.stats.ram_percent.min(100);
+            let ram_y = panel_y + 48.0;
+            r.draw_text(
+                "RAM",
+                bar_x,
+                ram_y,
+                48.0,
+                16.0,
+                family,
+                11.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.72),
+                TextAlign::Left,
+                crisp,
+            );
+            let total_gb = if self.stats.ram_total_gb > 0.1 {
+                self.stats.ram_total_gb
+            } else {
+                self.hardware.total_ram_gb
+            };
+            let ram_detail = format!("{ram}%  \u{00B7}  {:.1} / {:.1} GB", self.stats.ram_used_gb, total_gb);
+            r.draw_text(
+                &ram_detail,
+                bar_x + 52.0,
+                ram_y,
+                bar_w - 52.0,
+                16.0,
+                family,
+                11.5 * fscale,
+                700,
+                if ram >= 88 {
+                    Rgba::u8(248, 113, 113, 0.98)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.96)
+                },
+                TextAlign::Right,
+                crisp,
+            );
+            r.fill_rounded_rect(bar_x, ram_y + 19.0, bar_w, 5.5, 2.75, Rgba::new(1.0, 1.0, 1.0, 0.16));
+            let ram_fill = (bar_w * (ram as f32 / 100.0)).max(if ram > 0 { 4.0 } else { 0.0 });
+            if ram_fill > 0.5 {
+                r.fill_rounded_rect(
+                    bar_x,
+                    ram_y + 19.0,
+                    ram_fill,
+                    5.5,
+                    2.75,
+                    if ram >= 88 {
+                        Rgba::u8(248, 113, 113, 0.95)
+                    } else {
+                        accent
+                    },
+                );
+            }
+
+            // Row 3: App footprint, display Hz / battery & Trim RAM action pill
+            let foot_y = panel_y + panel_h - 32.0;
+            let foot_txt = if self.stats.has_battery {
+                format!(
+                    "{}: {:.1} MB  \u{00B7}  {}Hz  \u{00B7}  {}%",
+                    tr.app_name,
+                    self.hardware.app_ram_mb,
+                    self.hardware.detected_refresh_hz,
+                    self.stats.battery_percent
+                )
+            } else {
+                format!(
+                    "{}: {:.1} MB  \u{00B7}  {}Hz",
+                    tr.app_name,
+                    self.hardware.app_ram_mb,
+                    self.hardware.detected_refresh_hz
+                )
+            };
+            r.draw_text(
+                &foot_txt,
+                bar_x,
+                foot_y,
+                (bar_w - 92.0).max(80.0),
+                24.0,
+                family,
+                11.0 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.72),
+                TextAlign::Left,
+                crisp,
+            );
+
+            let trim_rect = RectF {
+                x: panel_x + panel_w - 96.0,
+                y: foot_y,
+                w: 82.0,
+                h: 24.0,
+            };
+            let trim_hov = trim_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                trim_rect.x,
+                trim_rect.y,
+                trim_rect.w,
+                trim_rect.h,
+                12.0,
+                trim_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                tr.trim_ram,
+                trim_rect.x,
+                trim_rect.y,
+                trim_rect.w,
+                trim_rect.h,
+                family,
+                11.0 * fscale,
+                600,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: trim_rect,
+                action: WidgetAction::TrimRam,
+            });
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Perf);
+            return;
+        }
+
         // Media page: Album artwork + source badge + metadata + controls
         let art_rect = RectF {
             x: art_x,
@@ -4465,7 +4691,7 @@ impl UiState {
 
         // Metadata column
         let meta_x = art_x + art_sz + 13.0;
-        let meta_w = (cw - pad_x * 2.0 - art_sz - 13.0).max(120.0);
+        let meta_w = (cw - pad_x - pad_r - art_sz - 13.0).max(120.0);
 
         let source_txt = if self.media.has_session {
             if self.media.app_name.is_empty() {
@@ -4658,7 +4884,7 @@ impl UiState {
         if show_lyr {
             let stage_x = cx + pad_x;
             let stage_y = cy + 82.0 * s;
-            let stage_w = (cw - pad_x * 2.0).max(80.0);
+            let stage_w = (cw - pad_x - pad_r).max(80.0);
             let stage_h = 84.0 * s;
             let panel_tint = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
             r.draw_liquid_glass_panel(
@@ -4842,7 +5068,7 @@ impl UiState {
         let track_rect = RectF {
             x: cx + pad_x + 42.0,
             y: seek_y,
-            w: (cw - pad_x * 2.0 - 84.0).max(40.0),
+            w: (cw - pad_x - pad_r - 84.0).max(40.0),
             h: 20.0,
         };
         let pct = if eff_dur > 0.0 {
@@ -4874,7 +5100,7 @@ impl UiState {
         }
         r.draw_text(
             &dur_txt,
-            cx + cw - pad_x - 36.0,
+            cx + cw - pad_r - 36.0,
             seek_y,
             36.0,
             20.0,
@@ -4976,7 +5202,7 @@ impl UiState {
 
         // Inline Volume (Liquid Glass mute button)
         let vol_btn = RectF {
-            x: cx + cw - pad_x - 134.0,
+            x: cx + cw - pad_r - 134.0,
             y: ctrl_y - 13.5,
             w: 27.0,
             h: 27.0,
@@ -5150,9 +5376,8 @@ impl UiState {
                 }
             }
             r.pop_rect_clip();
-        } else {
-            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Media);
         }
+        draw_page_dots(r, &mut self.widgets, ExpandedPanel::Media);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5249,7 +5474,7 @@ impl UiState {
                     lr.h,
                     10.0,
                     if active {
-                        accent.with_alpha(0.38)
+                        Rgba::new(1.0, 1.0, 1.0, 0.24)
                     } else {
                         Rgba::new(1.0, 1.0, 1.0, 0.14)
                     },
@@ -5264,7 +5489,11 @@ impl UiState {
                 family,
                 10.5 * fscale,
                 if active { 700 } else { 600 },
-                Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.78 }),
+                if active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.78)
+                },
                 TextAlign::Center,
                 crisp,
             );
@@ -5668,7 +5897,7 @@ impl UiState {
                         pr.h,
                         12.0,
                         if active {
-                            accent.with_alpha(0.28)
+                            Rgba::new(1.0, 1.0, 1.0, 0.24)
                         } else {
                             Rgba::new(1.0, 1.0, 1.0, if hov { 0.16 } else { 0.08 })
                         },
@@ -5681,7 +5910,7 @@ impl UiState {
                         12.0,
                         1.0,
                         if active {
-                            accent.with_alpha(0.85)
+                            Rgba::new(1.0, 1.0, 1.0, 0.52)
                         } else {
                             Rgba::new(1.0, 1.0, 1.0, 0.16)
                         },
@@ -5694,8 +5923,12 @@ impl UiState {
                         pr.h,
                         family,
                         12.0 * fscale,
-                        600,
-                        Rgba::new(1.0, 1.0, 1.0, 0.96),
+                        if active { 700 } else { 600 },
+                        if active {
+                            accent
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.90)
+                        },
                         TextAlign::Center,
                         crisp,
                     );
@@ -6745,7 +6978,7 @@ impl UiState {
             auto_btn.h,
             12.0,
             if is_auto {
-                accent.with_alpha(0.32)
+                Rgba::new(1.0, 1.0, 1.0, 0.24)
             } else {
                 Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
             },
@@ -6758,7 +6991,7 @@ impl UiState {
                 auto_btn.h,
                 12.0,
                 1.0,
-                accent.with_alpha(0.6),
+                Rgba::new(1.0, 1.0, 1.0, 0.48),
             );
         }
         r.draw_text(
@@ -6769,8 +7002,12 @@ impl UiState {
             auto_btn.h,
             family,
             11.0 * fscale,
-            600,
-            Rgba::new(1.0, 1.0, 1.0, if is_auto { 1.0 } else { 0.8 }),
+            if is_auto { 700 } else { 600 },
+            if is_auto {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.80)
+            },
             TextAlign::Center,
             crisp,
         );
@@ -6878,7 +7115,7 @@ impl UiState {
                 pr.h,
                 12.0,
                 if *active {
-                    accent.with_alpha(0.32)
+                    Rgba::new(1.0, 1.0, 1.0, 0.24)
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
                 },
@@ -6891,7 +7128,7 @@ impl UiState {
                     pr.h,
                     12.0,
                     1.0,
-                    accent.with_alpha(0.6),
+                    Rgba::new(1.0, 1.0, 1.0, 0.48),
                 );
             }
             r.draw_text(
@@ -6902,8 +7139,12 @@ impl UiState {
                 pr.h,
                 family,
                 11.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, if *active { 1.0 } else { 0.82 }),
+                if *active { 700 } else { 600 },
+                if *active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.82)
+                },
                 TextAlign::Center,
                 crisp,
             );
@@ -6998,7 +7239,7 @@ impl UiState {
                 pr.h,
                 12.0,
                 if active {
-                    accent.with_alpha(0.32)
+                    Rgba::new(1.0, 1.0, 1.0, 0.24)
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
                 },
@@ -7011,7 +7252,7 @@ impl UiState {
                     pr.h,
                     12.0,
                     1.0,
-                    accent.with_alpha(0.6),
+                    Rgba::new(1.0, 1.0, 1.0, 0.48),
                 );
             }
             r.draw_text(
@@ -7022,8 +7263,12 @@ impl UiState {
                 pr.h,
                 font_id,
                 11.5 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.86 }),
+                if active { 700 } else { 600 },
+                if active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.86)
+                },
                 TextAlign::Center,
                 crisp,
             );
@@ -8428,17 +8673,22 @@ mod tests {
             Some(UiEffect::AdjustVolume(4))
         ));
 
-        // Expanded Island -> wheel down cycles Media -> Focus -> Shelf -> Media
+        // Expanded Island -> wheel down cycles Media -> Focus -> Shelf -> Perf -> Media
         ui.expanded = true;
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+        assert!(!ui.wants_live_sys_stats());
         assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Focus);
         assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
         assert!(ui.on_wheel(-120).is_empty());
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Perf);
+        assert!(ui.wants_live_sys_stats());
+        assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+        assert!(!ui.wants_live_sys_stats());
         // Wheel up cycles backwards
         assert!(ui.on_wheel(120).is_empty());
-        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Perf);
     }
 }

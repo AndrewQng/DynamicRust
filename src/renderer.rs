@@ -1542,23 +1542,19 @@ impl NativeRenderer {
             hovered,
             active,
             primary,
-            accent_rgb: if primary || active { accent.rgb_key() } else { 0 },
+            accent_rgb: 0,
         };
 
         if !self.btn_brushes.contains_key(&key) {
             if self.btn_brushes.len() > 32 {
                 self.btn_brushes.clear();
             }
+            let _ = accent;
             let (top_col, mid_col, bot_col, rim_top, rim_bot) = if primary {
                 let h: f32 = if hovered { 0.09 } else { 0.0 };
                 (
                     Rgba::new(1.0, 1.0, 1.0, (0.38f32 + h).min(0.55)),
-                    Rgba::new(
-                        0.75 + accent.r * 0.25,
-                        0.75 + accent.g * 0.25,
-                        0.75 + accent.b * 0.25,
-                        0.22 + h * 0.6,
-                    ),
+                    Rgba::new(1.0, 1.0, 1.0, 0.22 + h * 0.6),
                     Rgba::new(1.0, 1.0, 1.0, 0.14 + h * 0.5),
                     Rgba::new(1.0, 1.0, 1.0, if hovered { 0.82 } else { 0.68 }),
                     Rgba::new(1.0, 1.0, 1.0, 0.22),
@@ -1566,11 +1562,11 @@ impl NativeRenderer {
             } else if active {
                 let h = if hovered { 0.08 } else { 0.0 };
                 (
-                    accent.with_alpha(0.38 + h),
-                    accent.with_alpha(0.24 + h),
-                    accent.with_alpha(0.16 + h),
-                    accent.with_alpha(0.88),
-                    Rgba::new(1.0, 1.0, 1.0, 0.28),
+                    Rgba::new(1.0, 1.0, 1.0, 0.30 + h),
+                    Rgba::new(1.0, 1.0, 1.0, 0.18 + h * 0.7),
+                    Rgba::new(1.0, 1.0, 1.0, 0.11 + h * 0.5),
+                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.68 } else { 0.56 }),
+                    Rgba::new(1.0, 1.0, 1.0, 0.20),
                 )
             } else {
                 let h = if hovered { 0.11 } else { 0.0 };
@@ -1643,19 +1639,20 @@ impl NativeRenderer {
             hovered,
             active,
             primary: false,
-            accent_rgb: if active { accent.rgb_key() } else { 0 },
+            accent_rgb: 0,
         };
 
         if !self.btn_brushes.contains_key(&key) {
             if self.btn_brushes.len() > 32 {
                 self.btn_brushes.clear();
             }
+            let _ = accent;
             let (top_col, bot_col, rim_top, rim_bot) = if active {
                 let hv = if hovered { 0.08 } else { 0.0 };
                 (
-                    accent.with_alpha(0.32 + hv),
-                    accent.with_alpha(0.14 + hv),
-                    accent.with_alpha(0.72),
+                    Rgba::new(1.0, 1.0, 1.0, 0.28 + hv),
+                    Rgba::new(1.0, 1.0, 1.0, 0.13 + hv * 0.6),
+                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.66 } else { 0.54 }),
                     Rgba::new(1.0, 1.0, 1.0, 0.18),
                 )
             } else {

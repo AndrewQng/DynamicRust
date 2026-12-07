@@ -250,6 +250,7 @@ impl CoreRuntime {
                 AppEvent::StatsUpdated => {
                     if let Ok(st) = self.sys_ctrl.latest.lock() {
                         self.ui.stats = st.clone();
+                        self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                         self.ui.dirty = true;
                     }
                 }
@@ -488,6 +489,12 @@ impl CoreRuntime {
                 perf::trim_process_working_set();
             }
             self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+        }
+
+        let want_sys = self.ui.wants_live_sys_stats();
+        if self.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed) != want_sys && want_sys {
+            self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+            self.sys_ctrl.trigger_refresh();
         }
 
         let mut rendered = false;

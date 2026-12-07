@@ -779,24 +779,20 @@ impl NativeRenderer {
         let Some(path) = PathBuilder::from_circle(cx, cy, r) else {
             return;
         };
+        let _ = accent;
         let (top_c, bot_c, rim_c) = if primary {
             let h: f32 = if hovered { 0.09 } else { 0.0 };
             (
                 Rgba::new(1.0, 1.0, 1.0, (0.38_f32 + h).min(0.55)),
-                Rgba::new(
-                    0.75 + accent.r * 0.25,
-                    0.75 + accent.g * 0.25,
-                    0.75 + accent.b * 0.25,
-                    0.18 + h * 0.5,
-                ),
+                Rgba::new(1.0, 1.0, 1.0, 0.18 + h * 0.5),
                 Rgba::new(1.0, 1.0, 1.0, if hovered { 0.80 } else { 0.62 }),
             )
         } else if active {
             let h = if hovered { 0.08 } else { 0.0 };
             (
-                accent.with_alpha(0.38 + h),
-                accent.with_alpha(0.16 + h),
-                accent.with_alpha(0.84),
+                Rgba::new(1.0, 1.0, 1.0, 0.30 + h),
+                Rgba::new(1.0, 1.0, 1.0, 0.12 + h * 0.5),
+                Rgba::new(1.0, 1.0, 1.0, if hovered { 0.66 } else { 0.54 }),
             )
         } else {
             let h = if hovered { 0.11 } else { 0.0 };
@@ -845,12 +841,13 @@ impl NativeRenderer {
         let Some(path) = Self::rounded_rect_path(x, y, w, h, rad) else {
             return;
         };
+        let _ = accent;
         let (top_c, bot_c, rim_c) = if active {
             let hv = if hovered { 0.08 } else { 0.0 };
             (
-                accent.with_alpha(0.32 + hv),
-                accent.with_alpha(0.14 + hv),
-                accent.with_alpha(0.72),
+                Rgba::new(1.0, 1.0, 1.0, 0.28 + hv),
+                Rgba::new(1.0, 1.0, 1.0, 0.13 + hv * 0.6),
+                Rgba::new(1.0, 1.0, 1.0, if hovered { 0.66 } else { 0.54 }),
             )
         } else {
             let hv = if hovered { 0.10 } else { 0.0 };
