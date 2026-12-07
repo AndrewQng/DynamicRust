@@ -132,8 +132,11 @@ pub struct Strings {
     pub reset_sub: &'static str,
     pub reset_btn: &'static str,
 
+    #[allow(dead_code)]
     pub tray_toggle: &'static str,
+    #[allow(dead_code)]
     pub tray_studio: &'static str,
+    #[allow(dead_code)]
     pub tray_quit: &'static str,
 }
 

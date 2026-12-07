@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="src-tauri/icons/icon.png" alt="Dynamic Rust Logo" width="88" height="88" />
+<img src="icons/icon.png" alt="Dynamic Rust Logo" width="88" height="88" />
 
 # Rustamic (Dynamic Rust)
 
@@ -172,14 +172,14 @@ No installation, no Node.js, and no WebView2 runtime required:
 
 ### Test, Lint & Compile Standalone Release `.exe`
 ```powershell
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo clippy --all-targets --manifest-path src-tauri/Cargo.toml -- -D warnings
-cargo build --release --manifest-path src-tauri/Cargo.toml
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
 ```
 
 Output binary:
 ```text
-src-tauri/target/release/dynamic-rust.exe  (~1.2 MB, includes subsetted embedded Inter & Plus Jakarta Sans fonts)
+target/release/dynamic-rust.exe  (~1.2 MB, includes subsetted embedded Inter & Plus Jakarta Sans fonts)
 ```
 
 ---

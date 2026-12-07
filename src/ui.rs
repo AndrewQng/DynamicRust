@@ -139,6 +139,7 @@ pub enum UiEffect {
     ToggleMute,
     RefreshAudioDevices,
     SetAudioOutputDevice(String),
+    #[allow(dead_code)]
     ApplyGhostMode(bool),
     ApplyStartWithWindows(bool),
     ActivateNotification {
@@ -6146,19 +6147,29 @@ fn draw_battery_icon(
 }
 
 fn format_clock_now(is24h: bool) -> String {
-    unsafe {
+    #[cfg(target_os = "windows")]
+    let (h, m) = unsafe {
         use windows::Win32::Foundation::SYSTEMTIME;
         use windows::Win32::System::SystemInformation::GetLocalTime;
         let st: SYSTEMTIME = GetLocalTime();
-        let h = st.wHour;
-        let m = st.wMinute;
-        if is24h {
-            format!("{h:02}:{m:02}")
-        } else {
-            let suffix = if h >= 12 { "PM" } else { "AM" };
-            let h12 = if h.is_multiple_of(12) { 12 } else { h % 12 };
-            format!("{h12}:{m:02} {suffix}")
-        }
+        (st.wHour, st.wMinute)
+    };
+    #[cfg(target_os = "linux")]
+    let (h, m) = unsafe {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut tm);
+        (tm.tm_hour.clamp(0, 23) as u16, tm.tm_min.clamp(0, 59) as u16)
+    };
+    if is24h {
+        format!("{h:02}:{m:02}")
+    } else {
+        let suffix = if h >= 12 { "PM" } else { "AM" };
+        let h12 = if h.is_multiple_of(12) { 12 } else { h % 12 };
+        format!("{h12}:{m:02} {suffix}")
     }
 }
 

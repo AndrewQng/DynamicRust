@@ -1,0 +1,46 @@
+// Rustamic (Dynamic Rust)
+// Copyright (C) 2026 AndrewNg (AndrewQng) <https://github.com/AndrewQng/DynamicRust>
+// SPDX-License-Identifier: GPL-3.0-only
+
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+#[cfg_attr(target_os = "linux", path = "linux/audio.rs")]
+mod audio;
+#[cfg(target_os = "windows")]
+mod backdrop;
+mod config;
+mod i18n;
+mod lyrics;
+#[cfg_attr(target_os = "linux", path = "linux/media.rs")]
+mod media;
+#[cfg_attr(target_os = "linux", path = "linux/notifications.rs")]
+mod notifications;
+#[cfg_attr(target_os = "linux", path = "linux/perf.rs")]
+mod perf;
+#[cfg_attr(target_os = "linux", path = "linux/renderer.rs")]
+mod renderer;
+#[cfg_attr(target_os = "linux", path = "linux/system.rs")]
+mod system;
+#[cfg_attr(target_os = "linux", path = "linux/tray.rs")]
+mod tray;
+mod ui;
+
+#[cfg(target_os = "windows")]
+mod win_app;
+
+#[cfg(target_os = "linux")]
+#[path = "linux/app.rs"]
+mod linux_app;
+
+#[cfg(target_os = "windows")]
+fn main() {
+    win_app::run();
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    linux_app::run();
+}

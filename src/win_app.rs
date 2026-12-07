@@ -1,36 +1,18 @@
-// Rustamic (Dynamic Rust)
-// Copyright (C) 2026 AndrewNg (AndrewQng) <https://github.com/AndrewQng/DynamicRust>
-// SPDX-License-Identifier: GPL-3.0-only
-
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
-mod audio;
-mod backdrop;
-mod config;
-mod i18n;
-mod lyrics;
-mod media;
-mod notifications;
-mod perf;
-mod renderer;
-mod system;
-mod tray;
-mod ui;
-
-use audio::{AudioDevice, VolumeState};
-use config::AppConfig;
-use lyrics::LyricsController;
-use media::{MediaCommand, MediaController};
-use notifications::{NotifWake, NotificationController};
-use perf::{HighResTimer, PerfState};
-use renderer::NativeRenderer;
+﻿use crate::{audio, config, i18n, lyrics, media, notifications, perf, system, tray};
+use crate::audio::{AudioDevice, VolumeState};
+use crate::config::AppConfig;
+use crate::lyrics::LyricsController;
+use crate::media::{MediaCommand, MediaController};
+use crate::notifications::{NotifWake, NotificationController};
+use crate::perf::{HighResTimer, PerfState};
+use crate::renderer::NativeRenderer;
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
-use system::SystemController;
-use tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
-use ui::{UiEffect, UiState, CANVAS_H, CANVAS_W};
+use crate::system::SystemController;
+use crate::tray::{TrayIcon, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
+use crate::ui::{UiEffect, UiState, CANVAS_H, CANVAS_W};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT,
@@ -361,7 +343,7 @@ fn sync_timers(ctx: &mut AppContext) {
         }
 
         // 5. Hybrid in-game / elevated-app hover watchdog (handles games & Admin windows that block
-        // WM_INPUT via UIPI or exclusive Raw Input — 120ms when idle -> 0.00% CPU, 16ms when active!)
+        // WM_INPUT via UIPI or exclusive Raw Input â€” 120ms when idle -> 0.00% CPU, 16ms when active!)
         let want_guard_ms = if ctx.visible && !ctx.hidden_by_fullscreen {
             if ctx.hover_guard_ms == 16 { 16 } else { 120 }
         } else {
@@ -1258,7 +1240,7 @@ unsafe extern "system" fn wnd_proc(
         WM_TIMER => {
             with_ctx(|ctx| {
                 if wparam.0 == TIMER_CLOCK_ID {
-                    // Re-arm for exact next minute boundary (:00) — only 1 wake/min!
+                    // Re-arm for exact next minute boundary (:00) â€” only 1 wake/min!
                     let _ = SetTimer(ctx.hwnd, TIMER_CLOCK_ID, ms_until_next_minute(), None);
                     ctx.ui.dirty = true;
                 } else if wparam.0 == TIMER_STUDIO_HW_ID {
@@ -1469,7 +1451,7 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn main() {
+pub fn run() {
     let class_name = w!("DynamicRustNativeIsland");
 
     // Enforce a strict single instance across all monitors & launch paths (portable, MSIX, Startup).
@@ -1579,7 +1561,7 @@ fn main() {
         )
     };
 
-    // Start background native services (NON-BLOCKING startup — zero duplicate sync Core Audio calls!)
+    // Start background native services (NON-BLOCKING startup â€” zero duplicate sync Core Audio calls!)
     let hwnd_raw = hwnd.0 as isize;
     let media_ctrl =
         media::start_media_service(hwnd_raw, WM_APP_MEDIA, initial_cfg.web_browsing_mode);

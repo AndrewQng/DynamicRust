@@ -1,19 +1,24 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(target_os = "windows")]
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(target_os = "windows")]
 use windows::core::{w, PCWSTR};
+#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+#[cfg(target_os = "windows")]
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
     WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
 };
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +142,7 @@ struct LrcLibRecord {
     instrumental: bool,
 }
 
+#[cfg(target_os = "windows")]
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -747,72 +753,112 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     parse_lrc_with_duration(lrc, None)
 }
 
+/// Splits a single raw LRC line into separate segments whenever a valid `[mm:ss.xx]` (or
+/// `[h:mm:ss.xx]`) timestamp appears AFTER lyric text on the same line (handles broken LRCLIB
+/// uploads missing `\n` newlines), while preserving leading multi-timestamp chorus lines like
+/// `[00:12.00][01:45.00] Chorus text`.
+fn split_inline_lrc_segments(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut seg_start = 0usize;
+    let mut has_text_in_seg = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            if let Some(rel_close) = line[i + 1..].find(']') {
+                let close = i + 1 + rel_close;
+                if parse_lrc_timestamp(&line[i + 1..close]).is_some() {
+                    if has_text_in_seg && i > seg_start {
+                        out.push(line[seg_start..i].trim());
+                        seg_start = i;
+                        has_text_in_seg = false;
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        if !bytes[i].is_ascii_whitespace() {
+            has_text_in_seg = true;
+        }
+        i += 1;
+    }
+    let tail = line[seg_start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLine> {
     let mut entries: Vec<(f64, Option<f64>, String)> = Vec::new();
     let mut offset_secs: f64 = 0.0;
 
     for raw_line in lrc.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('{') {
+        let trimmed_raw = raw_line.trim();
+        if trimmed_raw.is_empty() || trimmed_raw.starts_with('{') {
             // Skip blank lines and NetEase JSON credit headers (`{"t":0,"c":[...]}`)
             continue;
         }
-        // Check [offset:±ms]
-        if let Some(rest) = line.strip_prefix("[offset:") {
-            if let Some(end) = rest.find(']') {
-                if let Ok(ms) = rest[..end].trim().parse::<f64>() {
-                    offset_secs = ms / 1000.0;
+        for line in split_inline_lrc_segments(trimmed_raw) {
+            // Check [offset:±ms]
+            if let Some(rest) = line.strip_prefix("[offset:") {
+                if let Some(end) = rest.find(']') {
+                    if let Ok(ms) = rest[..end].trim().parse::<f64>() {
+                        offset_secs = ms / 1000.0;
+                    }
+                }
+                continue;
+            }
+
+            let mut timestamps = Vec::new();
+            let mut cursor = line;
+            while cursor.starts_with('[') {
+                let Some(close_idx) = cursor.find(']') else {
+                    break;
+                };
+                let tag = &cursor[1..close_idx];
+                if let Some(ts) = parse_lrc_timestamp(tag) {
+                    timestamps.push(ts);
+                    cursor = &cursor[close_idx + 1..];
+                } else {
+                    // Non-timestamp metadata tag like [ar:...], [ti:...] -> skip segment
+                    timestamps.clear();
+                    break;
                 }
             }
-            continue;
-        }
 
-        let mut timestamps = Vec::new();
-        let mut cursor = line;
-        while cursor.starts_with('[') {
-            let Some(close_idx) = cursor.find(']') else {
-                break;
-            };
-            let tag = &cursor[1..close_idx];
-            if let Some(ts) = parse_lrc_timestamp(tag) {
-                timestamps.push(ts);
-                cursor = &cursor[close_idx + 1..];
-            } else {
-                // Non-timestamp metadata tag like [ar:...], [ti:...] -> skip line
-                timestamps.clear();
-                break;
+            if timestamps.is_empty() {
+                continue;
             }
-        }
 
-        if timestamps.is_empty() {
-            continue;
-        }
-
-        let (cleaned, last_word_ts) = strip_enhanced_lrc_tags(cursor.trim());
-        if !cleaned.is_empty() && is_credit_or_notice_line(&cleaned) {
-            continue;
-        }
-        // Treat pure-symbol / music-note placeholders (e.g. "[00:00.00] ♪", "♫", "...", "---")
-        // as empty instrumental markers so the pill shows the full song title instead of a bare "♪"!
-        let text = if cleaned.chars().any(|c| c.is_alphanumeric()) {
-            cleaned
-        } else {
-            String::new()
-        };
-        let multi = timestamps.len() > 1;
-        for ts in timestamps {
-            if entries.len() >= 2000 {
-                break;
+            let (cleaned, last_word_ts) = strip_enhanced_lrc_tags(cursor.trim());
+            if !cleaned.is_empty() && is_credit_or_notice_line(&cleaned) {
+                continue;
             }
-            let start = (ts - offset_secs).max(0.0);
-            // If Enhanced LRC provided word end timestamps on a single-stamp line, keep a slight
-            // tail (+0.6s) as the sung line's approximate end for instrumental gap clearing.
-            let end_opt = if !multi {
-                last_word_ts.map(|w| (w - offset_secs + 0.6).max(start))
+            // Treat pure-symbol / music-note placeholders (e.g. "[00:00.00] ♪", "♫", "...", "---")
+            // as empty instrumental markers so the pill shows the full song title instead of a bare "♪"!
+            let text = if cleaned.chars().any(|c| c.is_alphanumeric()) {
+                cleaned
             } else {
-                None
+                String::new()
             };
-            entries.push((start, end_opt, text.clone()));
+            let multi = timestamps.len() > 1;
+            for ts in timestamps {
+                if entries.len() >= 2000 {
+                    break;
+                }
+                let start = (ts - offset_secs).max(0.0);
+                // If Enhanced LRC provided word end timestamps on a single-stamp line, keep a slight
+                // tail (+0.6s) as the sung line's approximate end for instrumental gap clearing.
+                let end_opt = if !multi {
+                    last_word_ts.map(|w| (w - offset_secs + 0.6).max(start))
+                } else {
+                    None
+                };
+                entries.push((start, end_opt, text.clone()));
+            }
         }
     }
 
@@ -1272,7 +1318,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 2;
+const DISK_CACHE_VERSION: u32 = 3;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -1306,10 +1352,27 @@ fn fnv1a_64(s: &str) -> u64 {
 
 impl LyricsDiskCache {
     fn default_dir() -> PathBuf {
-        let base = std::env::var("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("DynamicRust").join("lyrics_cache")
+        #[cfg(target_os = "windows")]
+        {
+            let base = std::env::var("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from("."));
+            base.join("DynamicRust").join("lyrics_cache")
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let base = std::env::var("XDG_CACHE_HOME")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var("HOME")
+                        .ok()
+                        .map(|h| PathBuf::from(h).join(".cache"))
+                })
+                .unwrap_or_else(|| PathBuf::from("/tmp"));
+            base.join("rustamic").join("lyrics_cache")
+        }
     }
 
     fn new(dir: PathBuf, ttl_found: u64, ttl_none: u64) -> Self {
@@ -1470,11 +1533,13 @@ impl LyricsDiskCache {
 // Reuses one WinHTTP session + per-host HTTPS keep-alive connections across fallback queries
 // (eliminates redundant TCP/TLS handshakes while keeping ZERO third-party HTTP/TLS crates!).
 
+#[cfg(target_os = "windows")]
 struct WinHttpClient {
     session: *mut c_void,
     conns: HashMap<&'static str, *mut c_void>,
 }
 
+#[cfg(target_os = "windows")]
 impl WinHttpClient {
     fn new() -> Self {
         let session = unsafe {
@@ -1652,6 +1717,7 @@ impl WinHttpClient {
     }
 }
 
+#[cfg(target_os = "windows")]
 impl Drop for WinHttpClient {
     fn drop(&mut self) {
         unsafe {
@@ -1664,6 +1730,68 @@ impl Drop for WinHttpClient {
                 let _ = WinHttpCloseHandle(self.session);
             }
         }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct WinHttpClient;
+
+#[cfg(not(target_os = "windows"))]
+impl WinHttpClient {
+    fn new() -> Self {
+        Self
+    }
+
+    fn get(
+        &mut self,
+        host: &'static str,
+        path_and_query: &str,
+        extra_headers: &str,
+    ) -> Result<(u32, String), ()> {
+        let url = format!("https://{host}{path_and_query}");
+        for attempt in 0..3 {
+            let mut cmd = std::process::Command::new("curl");
+            cmd.args([
+                "-sS",
+                "--compressed",
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "4",
+                "-A",
+                "Rustamic/1.2 (https://github.com/AndrewQng/DynamicRust)",
+                "-w",
+                "\n%{http_code}",
+            ]);
+            for line in extra_headers.lines() {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    cmd.arg("-H").arg(trimmed);
+                }
+            }
+            cmd.arg(&url);
+            let output = match cmd.output() {
+                Ok(out) if out.status.success() => out,
+                _ => {
+                    if attempt >= 1 {
+                        return Err(());
+                    }
+                    continue;
+                }
+            };
+            let raw = String::from_utf8_lossy(&output.stdout);
+            let Some((body, code_str)) = raw.rsplit_once('\n') else {
+                return Err(());
+            };
+            let status: u32 = code_str.trim().parse().unwrap_or(0);
+            let retryable = status == 429 || matches!(status, 502..=504);
+            if retryable && attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                continue;
+            }
+            return Ok((status, body.to_string()));
+        }
+        Err(())
     }
 }
 
@@ -2041,7 +2169,24 @@ fn pick_best_from_search(
     (best_lines, best_dur, true)
 }
 
+#[cfg(target_os = "windows")]
 pub fn start_lyrics_service(hwnd_raw: isize, msg_id: u32) -> LyricsController {
+    start_lyrics_service_inner(Arc::new(move || unsafe {
+        let _ = PostMessageW(
+            HWND(hwnd_raw as *mut _),
+            msg_id,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }))
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn start_lyrics_service(wake: Arc<dyn Fn() + Send + Sync>) -> LyricsController {
+    start_lyrics_service_inner(wake)
+}
+
+fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsController {
     let latest = Arc::new(Mutex::new(TrackLyrics::default()));
     let (tx, rx) = mpsc::channel::<LyricsMsg>();
     let latest_bg = latest.clone();
@@ -2065,14 +2210,7 @@ pub fn start_lyrics_service(hwnd_raw: isize, msg_id: u32) -> LyricsController {
                 if let Ok(mut guard) = latest_bg.lock() {
                     *guard = data;
                 }
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(hwnd_raw as *mut _),
-                        msg_id,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+                wake_ui();
             };
 
             let mut pending: Option<LyricsMsg> = None;
@@ -2243,6 +2381,31 @@ mod tests {
         assert_eq!(lines[3].text, "");
         assert!((lines[4].time_secs - 62.0).abs() < 0.01);
         assert_eq!(lines[4].text, "Điệp khúc lặp lại");
+    }
+
+    #[test]
+    fn test_parse_inline_missing_newline_lrc_timestamps() {
+        // Real LRCLIB failure mode: multiple timed lines concatenated onto one line without `\n`
+        let lrc = "[00:38.20] Không còn nhớ gì nữa [00:41.86] Và ta nhớ về một chiều mưa [00:46.11] Mình đã ôm lấy nhau [00:47.44] Vì sao lại thế\n[01:10.00][02:10.00] Điệp khúc lặp lại";
+        let lines = parse_lrc(lrc);
+        let texts: Vec<&str> = lines
+            .iter()
+            .filter(|l| !l.text.is_empty())
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Không còn nhớ gì nữa",
+                "Và ta nhớ về một chiều mưa",
+                "Mình đã ôm lấy nhau",
+                "Vì sao lại thế",
+                "Điệp khúc lặp lại",
+                "Điệp khúc lặp lại",
+            ]
+        );
+        // Ensure zero raw `[mm:ss.xx]` timestamps leak into lyric lines
+        assert!(lines.iter().all(|l| !l.text.contains('[')));
     }
 
     #[test]

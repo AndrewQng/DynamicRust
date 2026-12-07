@@ -12,8 +12,8 @@
 - [ ] Refactor / chore / docs
 
 ## Verification
-- [ ] `cargo test --manifest-path src-tauri/Cargo.toml` passes
-- [ ] `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` passes with 0 warnings
+- [ ] `cargo test` passes
+- [ ] `cargo clippy --all-targets -- -D warnings` passes with 0 warnings
 - [ ] Manually tested on Windows (no visual regressions, low idle CPU/RAM)
 
 ## Screenshots / Notes (if UI-facing)
