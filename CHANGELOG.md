@@ -2,6 +2,44 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.2.0] - 2026-12-07
+
+### Added
+- **Web Browsing Mode (`Settings Studio -> Lyrics & Media`)**: Optional toggle (English, Tiếng Việt, 中文) that automatically ignores noisy short social/web feed clips (Threads, TikTok, Facebook, Instagram, X/Twitter, Reddit, YouTube Shorts, `< 60s` clips, and unattributed HTML5 web videos) while preserving actively playing browser music, album art, and synced lyrics seamlessly via `PlayingMusicGuard`.
+- **Upgraded Native Lyrics Engine** (zero new Cargo crates, pure Win32 WinHTTP):
+  - Pooled WinHTTP keep-alive client with bounded retries on HTTP `429` (`Retry-After`) and `502..=504`.
+  - Persistent atomic disk cache (`%APPDATA%\DynamicRust\lyrics_cache\`, 14-day found / 3-day negative TTL, 5 MB LRU cap, plus stale-while-outage fallback).
+  - Speed-edit detection & consensus duration retiming for `Slowed`, `Slowed + Reverb`, `Sped Up`, `Nightcore`, and `Daycore` tracks.
+  - NetEase Cloud Music fallback with bilingual CJK base-title matching and YRC word-level timestamp parsing.
+  - Enhanced LRC inline `<mm:ss.xx>` / `[bg: ...]` cleanup, `h:mm:ss.xx` timestamps, credit/notice line filtering, and `> 5s` instrumental break clearing.
+- **GitHub Actions CI & Community Templates**: Automated `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo build --release` workflow plus issue/PR/release templates.
+
+### Fixed
+- **Lyric Sync Delay (~1s Lag) & Pause Drift**:
+  - Replaced coarse position stepping with a smoothed monotonic lyric playback clock (`estimate_pos_at`) using live SMTC `playback_rate` and rate-aware `next_deadline_us()` wake scheduling.
+  - Cleared the SMTC convergence anchor while paused or seeking so lyrics never drift out of sync after pausing and resuming.
+- **Wrong Lyrics Matching on YouTube & Music Titles**:
+  - Added smart YouTube pipe-segment & MV title parsing (e.g., `TRÚC NHÂN ft. RHYMASTIC | VỀ ĐI EM | OFFICIAL PERFORMANCE` → `"VỀ ĐI EM"`, leading `Artist - ` stripping, invisible Unicode removal, remaster/radio-edit cleanup).
+  - Enforced strict `track_title_matches` verification against `track_name` only (`>= 60%` mutual word overlap and `<= 25s` duration check) plus LRCLIB `instrumental: true` filtering so unavailable songs hide lyrics cleanly instead of showing a wrong song by the same artist.
+- **Chromium Two-Stage Album Art Race & High-Res YouTube Covers**:
+  - Added `ThumbnailTracker` to immediately clear the previous track's GPU texture on track change, reject stale previous-track bitmap hashes across unrelated tracks, retry over a 4.5s wall-clock window, and always re-hash on `MediaPropertiesChanged` Event 2.
+  - Raised the thumbnail stream limit from `1.5 MB` to `8 MB` (fixing 1280×720 lossless PNG YouTube covers that were previously dropped) and switched to direct `DataReaderLoadOperation` waiting with `1200ms` timeouts.
+- **SMTC Session Stability & Tab Navigation**:
+  - Added bounded timeouts (`await_op`) to all WinRT SMTC async operations so closing/scrolling browser video tabs can never stall `media-smtc`.
+  - Kept session switching strictly backed by real OS SMTC sessions (`GetSessions()`), preventing closed browser tabs from lingering as ghost slots while preserving multi-session `1/2` switching across paused browsers (e.g. Chrome ↔ Edge).
+  - Improved Vertical Tabs discovery and paused Spotify Web vs. YouTube tab scoring when clicking the source badge or double-clicking the Island.
+
+### Credits
+- Huge thanks to **dinbatrenxega**, **_baothanhbin_**, and **norsche.33** for reporting the lyric matching and ~1s sync delay issues and helping make Rustamic's lyrics engine rock-solid! 🙏
+
+<p>
+  <img src="docs/credits/dinbatrenxega-wrong-lyrics.png" alt="Credit to dinbatrenxega for reporting wrong lyrics matching" width="380" />
+  <img src="docs/credits/baothanhbin-lyrics-delay.png" alt="Credit to _baothanhbin_ for reporting 1s lyric sync delay" width="380" />
+  <img src="docs/credits/norsche33-wrong-song-lyrics.png" alt="Credit to norsche.33 for reporting wrong song lyrics on YouTube MV" width="380" />
+</p>
+
+---
+
 ## [v1.1.0] - 2026-12-07
 
 ### Added
