@@ -8,9 +8,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos, GetSystemMetrics,
-    LoadIconW, LoadImageW, PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, SM_CXSMICON,
-    SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_NULL,
+    GetWindowLongW, LoadIconW, LoadImageW, PostMessageW, SetForegroundWindow, SetWindowLongW,
+    TrackPopupMenu, GWL_EXSTYLE, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
+    MF_STRING, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL, WS_EX_NOACTIVATE,
 };
 
 pub const CMD_TOGGLE_VISIBLE: u32 = 1001;
@@ -19,19 +20,21 @@ pub const CMD_QUIT: u32 = 1004;
 
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
-/// Shows the system tray context menu OUTSIDE any `APP_CTX` RefCell borrow.
-/// `TrackPopupMenu` runs a blocking Win32 modal loop that re-enters `wnd_proc` on
-/// `WM_INPUT`, `WM_TIMER`, `EVENT_SYSTEM_FOREGROUND`, and outside clicks — holding a
-/// `RefCell` borrow across it causes an instant `BorrowMutError` abort!
-pub fn show_context_menu(hwnd: HWND, lang: Lang) {
+/// Shows the system tray context menu OUTSIDE any `APP_CTX` RefCell borrow and returns the
+/// selected command ID (`0` if dismissed).
+///
+/// Temporarily strips `WS_EX_NOACTIVATE` before `SetForegroundWindow(hwnd)` so Windows 11's
+/// System Tray Overflow XAML flyout never steals focus back and cancels `TrackPopupMenu`.
+pub fn show_context_menu(hwnd: HWND, lang: Lang, anchor: Option<POINT>) -> u32 {
     if MENU_OPEN.swap(true, Ordering::AcqRel) {
-        return;
+        return 0;
     }
     let s = i18n::tr(lang);
     let to_w = |txt: &str| -> Vec<u16> { txt.encode_utf16().chain(std::iter::once(0)).collect() };
     let w_toggle = to_w(s.tray_toggle);
     let w_studio = to_w(s.tray_studio);
     let w_quit = to_w(s.tray_quit);
+    let mut selected_cmd: u32 = 0;
     unsafe {
         if let Ok(menu) = CreatePopupMenu() {
             let _ = AppendMenuW(
@@ -49,24 +52,43 @@ pub fn show_context_menu(hwnd: HWND, lang: Lang) {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, PCWSTR(w_quit.as_ptr()));
 
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
+            let pt = anchor.unwrap_or_else(|| {
+                let mut cur = POINT::default();
+                let _ = GetCursorPos(&mut cur);
+                cur
+            });
+
+            let prev_ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let stripped_noactivate = (prev_ex & (WS_EX_NOACTIVATE.0 as i32)) != 0;
+            if stripped_noactivate {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, prev_ex & !(WS_EX_NOACTIVATE.0 as i32));
+            }
+
             let _ = SetForegroundWindow(hwnd);
-            let _ = TrackPopupMenu(
+            let res = TrackPopupMenu(
                 menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
                 pt.x,
                 pt.y,
                 0,
                 hwnd,
                 None,
             );
+            if res.0 > 0 {
+                selected_cmd = res.0 as u32;
+            }
+
+            if stripped_noactivate {
+                let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, cur_ex | (WS_EX_NOACTIVATE.0 as i32));
+            }
             // Microsoft KB135788: force task switch / clean dismiss on next tray interaction
             let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
         }
     }
     MENU_OPEN.store(false, Ordering::Release);
+    selected_cmd
 }
 
 pub struct TrayIcon {

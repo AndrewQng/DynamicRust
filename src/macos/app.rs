@@ -845,7 +845,7 @@ impl MacApp {
 
         let lx = (pt.x - self.win_origin.0) as f32;
         let ly = CANVAS_H - (pt.y - self.win_origin.1) as f32;
-        let cap = self.ui.capsule_rect;
+        let cap = self.ui.hover_hit_rect();
         let pad = 3.0;
         let inside = lx >= cap.x - pad
             && lx <= cap.x + cap.w + pad

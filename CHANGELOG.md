@@ -2,6 +2,42 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Auto-Hide at Top Screen Edge & Magnetic Auto-Snap** (#18):
+  - Added optional **Auto-Hide at Top Edge** (`autoHideEdge`) in **Rustamic Studio → Island Behavior** (EN / VI / 中文): when idle at the top edge, the pill smoothly tucks into a slim translucent top-edge handle (sleeping at 0.00% CPU) and glides down immediately on edge hover, Volume/System HUDs, or notifications across Windows, Linux, and macOS.
+  - Added **Magnetic Auto-Snap** (`magneticSnap`, enabled by default; hold `Shift` while dragging to bypass) so dragging the Island magnetically snaps to **Top-Center**, **Top-Left**, **Top-Right**, **Taskbar-Left**, bottom work-area, and screen edges.
+- **Cross-Platform Performance Overhaul & Direct `swash` Font Pipeline** (#14):
+  - Replaced `cosmic-text` / `fontconfig` / `rayon` on Linux & macOS with direct `swash` + `mmap` font loading, dirty-rect tracking, capsule backdrop caching, and zero-swizzle RGBA premul `CGImage` on macOS, cutting Linux idle RAM from ~54 MB down to ~10 MB and active CPU by >10×.
+  - Batched the wavy progress bar into a single `draw_polyline` geometry, eliminated duplicate WIC artwork decoding, cached text widths, clipped Direct2D `Clear` to dirty union, and added safe `device_lost` composition target recovery.
+
+### Fixed
+- **Compact Pill Number Jitter on Expand/Collapse & Live Updates** (#15):
+  - Locked tabular-safe minimum widths (`88:88`, `100%`, `99% · 99%`, `240Hz`) and integer-snapped group offsets inside a fixed compact pill height band with smooth expand/collapse cross-fade, eliminating relative sub-pixel shaking of clock, battery, and CPU/RAM readouts.
+- **Chrome `Alt+Tab` 1–2s Intermittent Delay** (#16):
+  - Added tight `IUIAutomation2` connection/transaction timeouts (`250ms` / `400ms`), removed full-window `root_el` `FindAll(TreeScope_Descendants)` web DOM fallbacks in favor of strict `no_doc_walker` Chrome-chrome-only traversal, skipped cross-process UIA polling on the actively focused browser window, and moved `EVENT_SYSTEM_FOREGROUND` handling off the WinEvent hook with zero unnecessary `SetWindowPos` calls when top-docked.
+- **Pill Stuck in Oversized Empty State After File Drop** (#17):
+  - Raised the minimum `ExpandedPanel::Shelf` height (`>= 156 * scale`) and scaled the expanded-panel render threshold (`90 * scale`) so dropping a first file at `0.85x–0.90x` scale never falls through to the idle status line inside an oversized empty container, and armed a graceful auto-collapse + immediate cursor hover re-evaluation after `WM_DROPFILES`.
+- **Windows 11 System Tray Overflow Right-Click Menu Reliability**:
+  - Deferred tray menu opening via `PostMessageW` (handling both `WM_RBUTTONUP` and `WM_CONTEXTMENU`), temporarily stripped `WS_EX_NOACTIVATE` before `SetForegroundWindow`, and switched to `TPM_RETURNCMD` so right-clicking Rustamic inside the Windows 11 System Tray Overflow flyout reliably displays the menu every time.
+
+### Credits
+- Huge thanks to **@Imaginalities** for the massive cross-platform optimization & bug-fix overhaul (#14)! 🙏
+- Huge thanks to **hoangf._.cun** for reporting compact pill number jitter (#15)! 🙏
+- Huge thanks to **adsk043** for reporting the Chrome `Alt+Tab` delay (#16)! 🙏
+- Huge thanks to **alt.dxdiag** for reporting the oversized empty pill after file drop (#17)! 🙏
+- Huge thanks to **odd.ynd** for suggesting Auto-Hide at Top Edge and Magnetic Auto-Snap (#18)! 🙏
+
+<p>
+  <img src="docs/credits/hoangf._.cun-number-jitter.png" alt="Credit to hoangf._.cun for reporting compact pill number jitter" width="320" />
+  <img src="docs/credits/adsk043-chrome-alttab-delay.png" alt="Credit to adsk043 for reporting Chrome Alt+Tab delay" width="320" />
+  <img src="docs/credits/alt.dxdiag-file-drop-stuck.png" alt="Credit to alt.dxdiag for reporting file drop stuck oversized state" width="320" />
+  <img src="docs/credits/odd.ynd-autohide-autosnap.png" alt="Credit to odd.ynd for suggesting auto-hide and auto-snap" width="320" />
+</p>
+
+---
+
 ## [v1.5.0] - 2026-12-07
 
 ### Added

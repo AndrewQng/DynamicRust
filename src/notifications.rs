@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::VARIANT;
+use windows::core::{Interface, VARIANT};
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
@@ -21,14 +21,15 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
-    IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationRangeValuePattern, IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, TreeScope_Descendants, TreeScope_Element,
-    UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_SelectionItemPatternId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+    IUIAutomationCondition, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    TreeScope_Descendants, TreeScope_Element, UIA_AutomationIdPropertyId,
+    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_RangeValuePatternId, UIA_SelectionItemPatternId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
@@ -412,7 +413,15 @@ impl UiaTabScanner {
     fn new() -> Option<Self> {
         unsafe {
             let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                    .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                    .ok()?;
+            // Bound cross-process UIA RPC timeouts tightly so a busy browser UI thread
+            // (e.g. Chrome during Alt+Tab / tab switch) can NEVER stall for 1–20 seconds!
+            if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+                let _ = uia2.SetConnectionTimeout(250);
+                let _ = uia2.SetTransactionTimeout(400);
+            }
             let tab_item_val = VARIANT::from(UIA_TabItemControlTypeId.0);
             let tab_item_cond = uia
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, &tab_item_val)
@@ -596,9 +605,16 @@ fn scan_all_social_tabs(
 
     // Background tabs path via cached TabStrip + FindAllBuildCache (0 web DOM traversal!)
     if scan_background_uia {
+        let fg = unsafe { GetForegroundWindow() };
         if let Some(s) = scanner.as_mut() {
             s.prune_closed_windows(browser_wins);
             for &hwnd in browser_wins {
+                // Skip cross-process UIA on the actively focused browser window so we never
+                // contend with Chrome's UI thread during Alt+Tab or active typing (its active
+                // title was already inspected above via zero-IPC GetWindowTextW).
+                if hwnd == fg {
+                    continue;
+                }
                 s.scan_window_tabs(hwnd, &mut seen_brand_in_win, &mut found);
             }
         }
@@ -619,16 +635,9 @@ fn try_select_browser_tab(hwnd: HWND, brand_hint: &str) -> bool {
         let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) else {
             return false;
         };
-        let search_root = scanner.find_tab_strip_element(&root_el).unwrap_or(root_el);
-        let tabs_res = if let Some(ref req) = scanner.name_cache_req {
-            search_root.FindAllBuildCache(TreeScope_Descendants, &scanner.tab_item_cond, req)
-        } else {
-            search_root.FindAll(TreeScope_Descendants, &scanner.tab_item_cond)
-        };
-        let Ok(tabs) = tabs_res else {
+        let Some((tabs, use_cached)) = find_browser_tab_items(&scanner, &root_el) else {
             return false;
         };
-        let use_cached = scanner.name_cache_req.is_some();
         let len = tabs.Length().unwrap_or(0);
         for i in 0..len {
             let Ok(tab_el) = tabs.GetElement(i) else {
@@ -885,7 +894,8 @@ unsafe fn read_active_browser_youtube_video_id(
 }
 
 /// Lists all UIA `TabItem` elements for a browser window, handling BOTH classic horizontal tabs
-/// AND Chrome/Edge/Brave/Zen Vertical Tabs (where a collapsed top `Tab` strip may contain 0 items!).
+/// AND Chrome/Edge/Brave/Zen Vertical Tabs — strictly skipping `UIA_DocumentControlTypeId` so we
+/// NEVER trigger a full-DOM UIA crawl inside Chrome/Chromium!
 unsafe fn find_browser_tab_items(
     scanner: &UiaTabScanner,
     root_el: &IUIAutomationElement,
@@ -904,17 +914,51 @@ unsafe fn find_browser_tab_items(
         }
     };
 
-    if let Some(tab_strip) = scanner.find_tab_strip_element(root_el) {
-        if let Some((arr, cached)) = query(&tab_strip) {
-            if arr.Length().unwrap_or(0) > 0 {
-                return Some((arr, cached));
+    // Walk browser chrome ONLY via `no_doc_walker` (never enters web page Document DOM!),
+    // inspecting up to 4 TabControl containers so both horizontal and vertical sidebar tab strips work.
+    let walker = scanner.no_doc_walker.as_ref()?;
+    let mut stack: Vec<(IUIAutomationElement, u8)> = Vec::with_capacity(16);
+    stack.push((root_el.clone(), 0));
+    let mut visited = 0u32;
+    let mut tab_controls_checked = 0u8;
+
+    while let Some((el, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 112 {
+            break;
+        }
+        if depth > 0 {
+            if let Ok(ct) = el.CurrentControlType() {
+                if ct == UIA_TabControlTypeId {
+                    tab_controls_checked += 1;
+                    if let Some((arr, cached)) = query(&el) {
+                        if arr.Length().unwrap_or(0) > 0 {
+                            return Some((arr, cached));
+                        }
+                    }
+                    if tab_controls_checked >= 4 {
+                        break;
+                    }
+                    continue;
+                }
             }
         }
-    }
-    // Fallback for Vertical Tabs (collapsed top TabControl has 0 items, real TabItems live in sidebar!)
-    if let Some((arr, cached)) = query(root_el) {
-        if arr.Length().unwrap_or(0) > 0 {
-            return Some((arr, cached));
+        if depth >= 10 {
+            continue;
+        }
+        let Ok(mut child) = walker.GetFirstChildElement(&el) else {
+            continue;
+        };
+        let mut siblings = 0u32;
+        loop {
+            siblings += 1;
+            if siblings <= 16 {
+                stack.push((child.clone(), depth + 1));
+            }
+            match walker.GetNextSiblingElement(&child) {
+                Ok(next) => child = next,
+                Err(_) => break,
+            }
         }
     }
     None
@@ -1768,11 +1812,7 @@ pub fn start_notification_service(
                 // 2. Background & Active Browser Tab Watcher using cached TabStrip + FindAllBuildCache
                 // (ZERO web DOM traversal, ZERO Electron UIA traffic, adaptive backoff when idle!)
                 collect_browser_windows(&mut browser_wins, &mut browser_hwnd_cache);
-                let uia_interval = if browser_wins.is_empty() {
-                    Duration::from_secs(6)
-                } else {
-                    Duration::from_millis(3500)
-                };
+                let uia_interval = Duration::from_secs(8);
 
                 if !tabs_seeded || last_uia_scan.elapsed() >= uia_interval {
                     last_uia_scan = Instant::now();
@@ -1950,7 +1990,20 @@ impl AppleMusicUiaReader {
 
     fn ensure_uia(&mut self) -> Option<&IUIAutomation> {
         if self.uia.is_none() {
-            self.uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+            let uia: Option<IUIAutomation> = unsafe {
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                    .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                    .ok()
+            };
+            if let Some(ref u) = uia {
+                if let Ok(u2) = u.cast::<IUIAutomation2>() {
+                    unsafe {
+                        let _ = u2.SetConnectionTimeout(250);
+                        let _ = u2.SetTransactionTimeout(400);
+                    }
+                }
+            }
+            self.uia = uia;
         }
         self.uia.as_ref()
     }
