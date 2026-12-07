@@ -2,6 +2,33 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.3.0] - 2026-12-07
+
+### Added
+- **100% Pure Rust Native Linux Port (Wayland & X11)**:
+  - Flattened crate layout to repository root with all Linux-only dependencies cleanly isolated under `[target.'cfg(target_os = "linux")'.dependencies]` (Windows binary size & dependencies remain completely unchanged).
+  - Added full Linux backend (`src/linux/`) using `tiny-skia`, `cosmic-text`, `image`, `wayland-client` (`zwlr_layer_shell_v1` + KDE `org_kde_kwin_blur`), `x11rb` (X11/XWayland fallback + `XShape` + `RandR`), `zbus` (MPRIS2 media & SNI system tray), PipeWire/PulseAudio (`wpctl`/`pactl`) volume & device switching, `/proc` + `/sys` telemetry, and `flock` single-instance lock.
+  - Added automated Linux CI checks (`ubuntu-latest`) and release packaging (`Rustamic-vX.Y.Z-linux-x86_64.tar.gz`) alongside Windows portable `.exe` and Microsoft Store `.msix`.
+
+### Fixed
+- **Windows 11 Taskbar Z-Order Behind Start Menu & Compact `36px` Taskbar Fit**:
+  - Attached the same-monitor Windows Taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) as Win32 owner (`GWLP_HWNDPARENT`) for the top-level `WS_POPUP` Island while bottom-docked (`expand_up`), keeping the unclipped Island strictly above the Taskbar even when Windows 11 promotes `Shell_TrayWnd` to `ZBID_IMMERSIVE_MOGO` (band 6) on pressing the `Win` key.
+  - Added `SWP_NOOWNERZORDER`, `EVENT_SYSTEM_MENUPOPUPEND` hook, self-cancelling burst re-seating, clean owner detach during drag / fullscreen auto-hide / modal tray menu / exit, and `"TaskbarCreated"` re-attachment.
+  - Reduced bottom canvas padding (`BOTTOM_PAD = 5.0`) and tightened the `Taskbar Left` idle & 1-line lyrics pill height to `36px` so it sits symmetrically centered (`6px` top & bottom margins, zero overhang) inside the 48px Windows 11 Taskbar.
+- **0%-CPU Idle Fix When Live FPS Overlay Is Enabled**:
+  - Fixed `show_fps_overlay: true` previously forcing continuous full-refresh-rate (144–240Hz) rendering even while static/idle. The FPS badge now passively measures real animation FPS, schedules a single one-shot reset to `0Hz` after animations settle, and sleeps at 0.00% CPU while idle.
+- **Inline Missing-Newline LRC Timestamp Parsing**:
+  - Added `split_inline_lrc_segments` in `src/lyrics.rs` (and bumped `DISK_CACHE_VERSION = 3`) so malformed LRCLIB tracks containing multiple `[mm:ss.xx]` timestamps on a single line without newlines split cleanly into individual synced lyric lines.
+
+### Credits
+- Huge thanks to **buh_buh.dark** for reporting the Windows 11 Taskbar Z-order occlusion bug when pressing the `Win` key! 🙏
+
+<p>
+  <img src="docs/credits/buh_buh.dark-taskbar-zorder.jpg" alt="Credit to buh_buh.dark for reporting Taskbar Z-order issue" width="420" />
+</p>
+
+---
+
 ## [v1.2.1] - 2026-12-07
 
 ### Fixed

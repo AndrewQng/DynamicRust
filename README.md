@@ -4,12 +4,12 @@
 
 # Rustamic (Dynamic Rust)
 
-**A ~1.2 MB, 100% Pure Native Rust Liquid Glass Dynamic Island for Windows 10 & 11**  
-*Live Synced Lyrics · Real-time GPU Gaussian Blur · Direct2D · DirectWrite · Windows.UI.Composition · Adaptive 60Hz–360Hz+ · EN / VI / 中文*
+**A ~1.2 MB, 100% Pure Native Rust Liquid Glass Dynamic Island for Windows 10/11 & Linux**  
+*Live Synced Lyrics · Real-time GPU Gaussian Blur · Direct2D · DirectWrite · Windows.UI.Composition · Wayland/X11 · Adaptive 60Hz–360Hz+ · EN / VI / 中文*
 
 <p>
   <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.2.1-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.2.1" />
+    <img src="https://img.shields.io/badge/Release-v1.3.0-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.3.0" />
   </a>
   <a href="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/AndrewQng/DynamicRust/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI Status" />
@@ -54,7 +54,7 @@
 
 Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly burning **60–250 MB of RAM** and **10–25% CPU** in the background while stuttering on high-refresh-rate monitors.
 
-**Rustamic (Dynamic Rust) v1.2.1** is engineered in **100% native Rust** directly on top of **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, WinHTTP, and Win32/WinRT** — shipping as a single **~1.2 MB portable `.exe`** (with native Live Synced Lyrics, subsetted embedded Inter & Plus Jakarta Sans fonts, and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
+**Rustamic (Dynamic Rust) v1.3.0** is engineered in **100% native Rust** directly on top of **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, WinHTTP, and Win32/WinRT** on Windows — plus a **100% Pure Rust Wayland/X11 + MPRIS2 + tiny-skia backend** for Linux — shipping on Windows as a single **~1.2 MB portable `.exe`** (with native Live Synced Lyrics, subsetted embedded Inter & Plus Jakarta Sans fonts, and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
 
 ---
 
@@ -62,7 +62,7 @@ Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly bur
 
 Measured live on Windows 11 (x64, 240Hz display):
 
-| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.2.1` (Native GPU)** | Improvement |
+| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.3.0` (Native GPU)** | Improvement |
 | :--- | :---: | :---: | :---: |
 | **Standalone `.exe` Size** | `3.64 MB` *(+ Edge WebView2)* | **`~1.2 MB`** *(incl. 2 fonts + lyrics engine)* | **~3× smaller** |
 | **Total Real RAM (Working Set)** | `~58.3 MB` *(Host + WebView2)* | **`~11 – 14 MB`** *(1 process)* | **~76% less RAM** |
@@ -155,9 +155,9 @@ flowchart LR
 
 No installation, no Node.js, and no WebView2 runtime required:
 
-1. Download **`DynamicRust-v1.2.1-windows-x64.exe`** (portable) or **`Rustamic-1.2.1.0-x64.msix`** (MSIX package) from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**.
-2. Double-click to run immediately on **Windows 10 / 11 (x64)**.
-3. Hover the top pill to expand Media Controls, double-click to jump straight to the playing app/tab, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
+1. **Windows 10 / 11 (x64)**: Download **`DynamicRust-v1.3.0-windows-x64.exe`** (portable) or **`Rustamic-1.3.0.0-x64.msix`** (MSIX / Microsoft Store package) from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**.
+2. **Linux (x86_64 — Wayland & X11)**: Download **`Rustamic-v1.3.0-linux-x86_64.tar.gz`**, extract, and run `./rustamic`.
+3. Hover the pill to expand Media Controls, double-click to jump straight to the playing app/tab, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
 
 > **Tip:** Right-click the **Rustamic** icon in your Windows System Tray to quickly **Show/Hide Island**, open **Rustamic Studio**, or **Quit**.  
 > Settings are saved automatically at `%APPDATA%\DynamicRust\config.json` and cached lyrics at `%APPDATA%\DynamicRust\lyrics_cache\`.
@@ -188,6 +188,7 @@ target/release/dynamic-rust.exe  (~1.2 MB, includes subsetted embedded Inter & P
 
 Huge thanks to everyone who reported bugs and suggested features (see full details & screenshots in [CHANGELOG.md](CHANGELOG.md)):
 
+- **buh_buh.dark** — Windows 11 Taskbar Z-order occlusion report (`v1.3.0`)
 - **inshostline** — 3-monitor duplicate Island report (`v1.2.1`)
 - **dinbatrenxega**, **_baothanhbin_**, **norsche.33** — lyrics matching & ~1s sync delay reports (`v1.2.0`)
 - **t_hoang487** — double-click to jump straight to the playing tab/app suggestion (`v1.1.0`)
