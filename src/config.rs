@@ -47,7 +47,7 @@ pub struct AppConfig {
     pub lyrics_align: String,         // "left" | "center" | "right"
     pub lyrics_transition: String,    // "fade" | "slide" | "wipe" | "none" (1-line compact mode only)
     pub lyrics_transition_speed: f32, // 0.3..2.5 (1.0 = normal ~320ms, <1 slower, >1 snappier)
-    pub lyrics_offset_secs: f32,      // -2.0..2.0s manual sync fine-tune (+delays lyrics, -advances)
+    pub lyrics_offset_secs: f32,      // -60.0..60.0s manual sync fine-tune (+delays lyrics, -advances)
     pub show_volume_hud: bool,
     pub ambient_glow: bool,
     pub enable_island: bool,

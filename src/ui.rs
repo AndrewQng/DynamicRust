@@ -1555,7 +1555,7 @@ impl UiState {
                 self.config.lyrics_transition_speed = ((val * 20.0).round() / 20.0).clamp(0.3, 2.5);
             }
             SliderId::LyricsOffset => {
-                self.config.lyrics_offset_secs = ((val * 10.0).round() / 10.0).clamp(-2.0, 2.0);
+                self.config.lyrics_offset_secs = ((val * 10.0).round() / 10.0).clamp(-5.0, 5.0);
                 self.sync_active_lyric(Instant::now(), 0.0);
             }
             SliderId::FontScale => {
@@ -1654,7 +1654,8 @@ impl UiState {
             }
             FieldId::LyricsOffset => {
                 if let Ok(v) = raw.parse::<f32>() {
-                    self.config.lyrics_offset_secs = ((v * 10.0).round() / 10.0).clamp(-2.0, 2.0);
+                    self.config.lyrics_offset_secs =
+                        ((v * 10.0).round() / 10.0).clamp(-60.0, 60.0);
                     self.sync_active_lyric(Instant::now(), 0.0);
                 } else {
                     changed = false;
@@ -1925,7 +1926,8 @@ impl UiState {
                 find_next_ne(idx + 1, 0),
             )
         } else {
-            let total_delay = 0.35 + self.config.lyrics_offset_secs as f64;
+            let total_delay =
+                crate::lyrics::BASE_LYRIC_DELAY_SECS + self.config.lyrics_offset_secs as f64;
             let next_start = lines
                 .partition_point(|l| l.time_secs <= (self.display_pos_secs - total_delay).max(0.0));
             let intro_label = if !self.lyric_cur_text.is_empty() {
@@ -5051,8 +5053,8 @@ impl UiState {
                         base_w,
                         crisp,
                     );
-                    // Lyric sync offset fine-tuner (-2.0s .. +2.0s)
-                    let loff = self.config.lyrics_offset_secs.clamp(-2.0, 2.0);
+                    // Lyric sync offset fine-tuner (slider -5.0s .. +5.0s, direct input -60s .. +60s)
+                    let loff = self.config.lyrics_offset_secs.clamp(-60.0, 60.0);
                     let loff_sub = i18n::lyrics_offset_sub(lang, loff);
                     y = self.draw_slider_num_row(
                         r,
@@ -5065,8 +5067,8 @@ impl UiState {
                         &loff_sub,
                         SliderId::LyricsOffset,
                         loff,
-                        -2.0,
-                        2.0,
+                        -5.0,
+                        5.0,
                         FieldId::LyricsOffset,
                         "s",
                         accent,

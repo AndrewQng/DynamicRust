@@ -34,6 +34,7 @@ pub struct BrowserTabHint {
     pub hwnd: isize,
     pub tab_index: Option<usize>,
     pub tab_title: String,
+    pub video_id: Option<String>,
 }
 
 pub fn activate_notification_target(_target_hwnd: isize, app_match_hint: &str) {

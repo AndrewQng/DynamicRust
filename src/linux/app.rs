@@ -292,11 +292,27 @@ impl CoreRuntime {
             && !self.ui.media.is_apple_music
             && !self.ui.media.title.trim().is_empty();
         if want {
+            let source_hint = self
+                .ui
+                .media
+                .browser_tab_hint
+                .as_ref()
+                .map(|h| h.tab_title.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&self.ui.media.app_name);
+            let video_id = self
+                .ui
+                .media
+                .browser_tab_hint
+                .as_ref()
+                .and_then(|h| h.video_id.as_deref());
             self.lyrics_ctrl.request(
                 &self.ui.media.title,
                 &self.ui.media.artist,
                 &self.ui.media.album,
                 self.ui.media.duration_secs,
+                source_hint,
+                video_id,
             );
         } else {
             self.lyrics_ctrl.clear();
