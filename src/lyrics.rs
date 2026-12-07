@@ -1359,7 +1359,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 7;
+const DISK_CACHE_VERSION: u32 = 8;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -2043,6 +2043,8 @@ fn title_looks_like_mv(raw_title: &str) -> bool {
         || low.contains("official music video")
         || low.contains("music video")
         || low.contains("official video")
+        || low.contains("official lyric")
+        || low.contains("lyric video")
         || low.contains("videoclip")
         || low.contains("m/v")
     {
@@ -2149,7 +2151,7 @@ fn collect_ytm_video_candidates(val: &Value, depth: u8, out: &mut Vec<(String, S
 }
 
 /// Resolves the exact 11-char YouTube video ID for a background YouTube / YouTube Music MV tab
-/// by matching title + duration against the public music search endpoint (0 auth/cookies).
+/// by matching title + duration against the public music video search endpoint (0 auth/cookies).
 fn resolve_youtube_video_id(
     http: &mut WinHttpClient,
     raw_title: &str,
@@ -2160,49 +2162,62 @@ fn resolve_youtube_video_id(
     if duration_secs < 45.0 {
         return None;
     }
-    let query = if title_looks_like_mv(raw_title) || raw_title.contains('|') {
-        format!("{} {}", truncate_chars(raw_title, 100), clean_artist)
-    } else {
-        format!("{clean_title} {clean_artist} MV")
-    };
-    let payload = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20241120.01.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        },
-        "query": query.trim(),
-        "params": "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D"
-    });
-    let body_bytes = serde_json::to_vec(&payload).ok()?;
-    let headers = "Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n";
-    let Ok((200, body)) = http.post("music.youtube.com", "/youtubei/v1/search", headers, &body_bytes)
-    else {
-        return None;
-    };
-    let val = serde_json::from_str::<Value>(&body).ok()?;
-    let mut cands = Vec::new();
-    collect_ytm_video_candidates(&val, 0, &mut cands);
+    let search_once = |http: &mut WinHttpClient, q: &str| -> Option<String> {
+        let q_trim = q.trim();
+        if q_trim.is_empty() {
+            return None;
+        }
+        let payload = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20241120.01.00",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            },
+            "query": q_trim,
+            "params": "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D"
+        });
+        let body_bytes = serde_json::to_vec(&payload).ok()?;
+        let headers = "Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n";
+        let Ok((200, body)) = http.post("music.youtube.com", "/youtubei/v1/search", headers, &body_bytes)
+        else {
+            return None;
+        };
+        let val = serde_json::from_str::<Value>(&body).ok()?;
+        let mut cands = Vec::new();
+        collect_ytm_video_candidates(&val, 0, &mut cands);
 
-    let mut best: Option<(String, f64)> = None;
-    for (vid, item_title, item_dur) in cands {
-        let diff = (item_dur - duration_secs).abs();
-        if diff > 4.0 {
-            continue;
+        let mut best: Option<(String, f64)> = None;
+        for (vid, item_title, item_dur) in cands {
+            let diff = (item_dur - duration_secs).abs();
+            if diff > 4.0 {
+                continue;
+            }
+            let title_ok = track_title_matches(&item_title, clean_title, clean_artist)
+                || track_title_matches(&item_title, raw_title, clean_artist);
+            if !title_ok {
+                continue;
+            }
+            if best.as_ref().is_none_or(|b| diff < b.1) {
+                best = Some((vid, diff));
+            }
         }
-        let title_ok = track_title_matches(&item_title, clean_title, clean_artist)
-            || track_title_matches(&item_title, raw_title, clean_artist);
-        if !title_ok {
-            continue;
-        }
-        if best.as_ref().is_none_or(|b| diff < b.1) {
-            best = Some((vid, diff));
-        }
+        best.map(|(vid, _)| vid)
+    };
+
+    // Prefer clean "{title} {artist}" under the Videos filter first (works for Official MV,
+    // Official Lyric Video, and Piano/Live cuts without pipe/bracket noise); fall back once to raw_title.
+    let primary_q = format!("{clean_title} {clean_artist}");
+    if let Some(vid) = search_once(http, &primary_q) {
+        return Some(vid);
     }
-    best.map(|(vid, _)| vid)
+    let raw_q = format!("{} {}", truncate_chars(raw_title, 100), clean_artist);
+    if raw_q.trim() != primary_q.trim() {
+        return search_once(http, &raw_q);
+    }
+    None
 }
 
 #[derive(Debug, Deserialize)]
@@ -2342,8 +2357,7 @@ pub fn apply_sponsorblock_mv_shift(
                     .reduce(f64::max)
                     .unwrap_or(0.0);
                 let unshifted_mv_upload = lines.len() >= 2
-                    && total_skip <= 18.0
-                    && last_any_ts >= music_end * 0.65
+                    && last_any_ts >= music_end * 0.55
                     && last_any_ts + total_skip <= music_end - 4.0;
                 if !unshifted_mv_upload {
                     return false;
@@ -2427,8 +2441,20 @@ fn maybe_align_mv_lyrics(
         return;
     }
     let hint_low = source_hint.to_ascii_lowercase();
-    let looks_youtube =
-        video_id.is_some() || hint_low.contains("youtube") || title_looks_like_mv(raw_title);
+    let is_browser_source = hint_low.contains("chrome")
+        || hint_low.contains("edge")
+        || hint_low.contains("brave")
+        || hint_low.contains("firefox")
+        || hint_low.contains("opera")
+        || hint_low.contains("vivaldi")
+        || hint_low.contains("cốc cốc")
+        || hint_low.contains("coccoc")
+        || hint_low.contains("zen")
+        || hint_low.contains("arc");
+    let looks_youtube = video_id.is_some()
+        || hint_low.contains("youtube")
+        || title_looks_like_mv(raw_title)
+        || is_browser_source;
     if !looks_youtube {
         return;
     }
@@ -3810,5 +3836,49 @@ mod tests {
             Some(302.0)
         ));
         assert!((unshifted[0].time_secs - 29.545).abs() < 0.02);
+
+        // Long cinematic MV intro (360s MV with 54.58s intro [0, 54.578] + outro [347, 360.221],
+        // LRCLIB record tagged with duration=361s but unshifted studio timestamps 20.30..283.17s)
+        let long_segs = vec![
+            OfftopicSegment {
+                start: 0.0,
+                end: 54.578,
+                video_duration: 360.221,
+            },
+            OfftopicSegment {
+                start: 347.0,
+                end: 360.221,
+                video_duration: 360.221,
+            },
+        ];
+        let mut long_mv = vec![
+            LyricLine {
+                time_secs: 20.30,
+                text: "Anh như thấy quá khứ chúng ta quay về".into(),
+            },
+            LyricLine {
+                time_secs: 271.10,
+                text: "Một ngày chúng ta sẽ bình an suốt đời".into(),
+            },
+            LyricLine {
+                time_secs: 283.17,
+                text: String::new(),
+            },
+        ];
+        assert!(apply_sponsorblock_mv_shift(
+            &mut long_mv,
+            &long_segs,
+            361.0,
+            Some(361.0)
+        ));
+        assert!((long_mv[0].time_secs - 74.878).abs() < 0.02);
+        assert!((long_mv[1].time_secs - 325.678).abs() < 0.02);
+        // Must NOT double-shift once aligned!
+        assert!(!apply_sponsorblock_mv_shift(
+            &mut long_mv,
+            &long_segs,
+            361.0,
+            Some(361.0)
+        ));
     }
 }
