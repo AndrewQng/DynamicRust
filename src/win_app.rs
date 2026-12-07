@@ -934,7 +934,6 @@ unsafe extern "system" fn win_event_proc(
 fn sync_lyrics_request(ctx: &mut AppContext) {
     if ctx.ui.config.show_lyrics
         && ctx.ui.media.has_session
-        && !ctx.ui.media.is_apple_music
         && !ctx.ui.media.title.trim().is_empty()
     {
         let source_hint = ctx

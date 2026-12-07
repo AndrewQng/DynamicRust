@@ -885,16 +885,35 @@ fn execute_command(
                             }
                         }
                         MediaCommand::Seek(secs) => {
-                            let start_ticks = s
-                                .GetTimelineProperties()
-                                .ok()
+                            let tl_opt = s.GetTimelineProperties().ok();
+                            let start_ticks = tl_opt
+                                .as_ref()
                                 .and_then(|t| t.StartTime().ok())
                                 .map(|t| t.Duration)
                                 .unwrap_or(0);
+                            let end_ticks = tl_opt
+                                .as_ref()
+                                .and_then(|t| t.EndTime().ok())
+                                .map(|t| t.Duration)
+                                .unwrap_or(0);
+                            let dur_hint = ((end_ticks - start_ticks).max(0) as f64) / 10_000_000.0;
                             let target_ticks =
                                 start_ticks + (secs.max(0.0) * 10_000_000.0).round() as i64;
-                            if let Ok(op) = s.TryChangePlaybackPositionAsync(target_ticks) {
-                                let _ = await_op(&op, Duration::from_millis(400));
+                            let smtc_ok = s
+                                .TryChangePlaybackPositionAsync(target_ticks)
+                                .ok()
+                                .and_then(|op| await_op(&op, Duration::from_millis(400)))
+                                .unwrap_or(false);
+                            if !smtc_ok {
+                                let app_id = s
+                                    .SourceAppUserModelId()
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default();
+                                if prettify_app_id(&app_id) == "Apple Music" {
+                                    let _ = crate::notifications::seek_apple_music_uia(
+                                        *secs, dur_hint,
+                                    );
+                                }
                             }
                         }
                         MediaCommand::SwitchSession(_) => {}
@@ -911,6 +930,102 @@ fn execute_command(
             MediaCommand::Previous => send_hardware_media_key(VK_MEDIA_PREV_TRACK),
             _ => {}
         }
+    }
+}
+
+/// Tracks smooth, anti-jitter timeline anchoring for Windows Apple Music (`AppleMusic.exe`),
+/// combining cached UI Automation `CurrentTime`/`Duration`/`LCDScrubber` reads with a monotonic
+/// fallback clock when the Apple Music window is minimized.
+#[derive(Debug, Clone)]
+struct AppleMusicSyncState {
+    track_key: String,
+    last_uia_pos: Option<f64>,
+    anchor_pos: f64,
+    anchor_at: Instant,
+    duration_secs: f64,
+    was_playing: bool,
+    last_uia_poll: Option<Instant>,
+}
+
+impl AppleMusicSyncState {
+    fn new(now: Instant) -> Self {
+        Self {
+            track_key: String::new(),
+            last_uia_pos: None,
+            anchor_pos: 0.0,
+            anchor_at: now,
+            duration_secs: 0.0,
+            was_playing: false,
+            last_uia_poll: None,
+        }
+    }
+
+    fn reset(&mut self, track_key: String, dur_secs: f64, is_playing: bool, now: Instant) {
+        self.track_key = track_key;
+        self.last_uia_pos = None;
+        self.anchor_pos = 0.0;
+        self.anchor_at = now;
+        self.duration_secs = dur_secs.max(0.0);
+        self.was_playing = is_playing;
+        self.last_uia_poll = None;
+    }
+
+    fn update(
+        &mut self,
+        now: Instant,
+        is_playing: bool,
+        rate: f64,
+        uia_sample: Option<crate::notifications::AppleMusicTimeline>,
+    ) -> (f64, Instant, f64) {
+        let predicted = if self.was_playing {
+            let adv = now.duration_since(self.anchor_at).as_secs_f64() * rate.clamp(0.1, 4.0);
+            let p = self.anchor_pos + adv;
+            if self.duration_secs > 0.0 {
+                p.min(self.duration_secs)
+            } else {
+                p
+            }
+        } else {
+            self.anchor_pos
+        };
+
+        if is_playing != self.was_playing {
+            self.anchor_pos = predicted;
+            self.anchor_at = now;
+            self.was_playing = is_playing;
+        }
+
+        if let Some(tl) = uia_sample {
+            if tl.duration_secs > 0.0 {
+                self.duration_secs = tl.duration_secs;
+            }
+            let sample_pos = if tl.position_secs > 0.0 || tl.duration_secs > 0.0 {
+                Some(tl.position_secs)
+            } else if let Some(ratio) = tl.progress_ratio {
+                if self.duration_secs > 0.0 {
+                    Some((ratio * self.duration_secs).clamp(0.0, self.duration_secs))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(pos) = sample_pos {
+                let step_changed = self
+                    .last_uia_pos
+                    .map(|prev| (pos - prev).abs() >= 0.5)
+                    .unwrap_or(true);
+                let big_drift = (pos - predicted).abs() >= 1.8;
+                if step_changed || big_drift {
+                    self.anchor_pos = pos;
+                    self.anchor_at = now;
+                    self.last_uia_pos = Some(pos);
+                }
+            }
+        }
+
+        (self.anchor_pos, self.anchor_at, self.duration_secs)
     }
 }
 
@@ -1052,6 +1167,7 @@ fn spawn_media_thread(
             let mut prev_was_playing = false;
             let mut cached_is_apple_music = false;
             let mut cached_tab_hint: Option<crate::notifications::BrowserTabHint> = None;
+            let mut am_sync = AppleMusicSyncState::new(Instant::now());
 
             loop {
                 if manager.is_none() {
@@ -1177,6 +1293,11 @@ fn spawn_media_thread(
                                 if let Some(ref props) = media_props {
                                     next_info.title =
                                         props.Title().map(|s| s.to_string()).unwrap_or_default();
+                                    if next_info.app_name == "Apple Music"
+                                        && next_info.title.trim().eq_ignore_ascii_case("not playing")
+                                    {
+                                        next_info.title.clear();
+                                    }
                                     next_info.artist =
                                         props.Artist().map(|s| s.to_string()).unwrap_or_default();
                                     next_info.album = props
@@ -1432,9 +1553,67 @@ fn spawn_media_thread(
                                             prev_was_playing = next_info.is_playing;
                                         }
 
-                                        // Exclude Apple Music (desktop app, iTunes, and Apple Music Web in browsers)
-                                        // from lyrics, and capture the browser tab hint in ONE throttled UIA pass
-                                        // so clicking the badge jumps straight back to the media tab.
+                                        // Hybrid Apple Music Windows timeline: Apple Music's WinRT SMTC
+                                        // often reports frozen/0:00 position & duration. Use cached Win32
+                                        // UI Automation (`CurrentTime`/`Duration`/`LCDScrubber`) when visible,
+                                        // falling back smoothly to a monotonic track clock when minimized.
+                                        if next_info.app_name == "Apple Music"
+                                            && !next_info.title.trim().is_empty()
+                                        {
+                                            let am_key = format!(
+                                                "{}|{}",
+                                                next_info.title.trim(),
+                                                next_info.artist.trim()
+                                            );
+                                            if am_sync.track_key != am_key {
+                                                am_sync.reset(
+                                                    am_key,
+                                                    next_info.duration_secs,
+                                                    next_info.is_playing,
+                                                    now_inst,
+                                                );
+                                            }
+                                            if !next_info.has_valid_position
+                                                || next_info.duration_secs <= 0.0
+                                            {
+                                                let poll_due = track_changed
+                                                    || props_changed
+                                                    || had_command
+                                                    || (next_info.is_playing
+                                                        && am_sync
+                                                            .last_uia_poll
+                                                            .map(|t| {
+                                                                t.elapsed()
+                                                                    >= Duration::from_millis(450)
+                                                            })
+                                                            .unwrap_or(true));
+                                                let uia_sample = if poll_due {
+                                                    am_sync.last_uia_poll = Some(now_inst);
+                                                    crate::notifications::read_apple_music_uia_timeline()
+                                                } else {
+                                                    None
+                                                };
+                                                let (pos, at, dur) = am_sync.update(
+                                                    now_inst,
+                                                    next_info.is_playing,
+                                                    playback_rate,
+                                                    uia_sample,
+                                                );
+                                                if !next_info.has_valid_position {
+                                                    next_info.position_secs =
+                                                        (pos * 100.0).round() / 100.0;
+                                                    next_info.position_updated_at = Some(at);
+                                                    next_info.has_valid_position = true;
+                                                }
+                                                if next_info.duration_secs <= 0.0 && dur > 0.0 {
+                                                    next_info.duration_secs = dur.round();
+                                                }
+                                            }
+                                        }
+
+                                        // Capture browser tab hint in ONE throttled UIA pass so
+                                        // clicking the source badge or double-clicking jumps straight
+                                        // back to the playing browser tab (including Apple Music Web).
                                         if next_info.app_name == "Apple Music" {
                                             cached_is_apple_music = true;
                                             cached_tab_hint = None;
@@ -1650,15 +1829,24 @@ fn spawn_media_thread(
 
                 // Event-driven wait: SMTC events & user commands wake us instantaneously (<2ms)!
                 // Fast check only during 2s track-transition / session-grace window.
-                let (playing, has_sess, is_browser) = latest
+                let (playing, has_sess, is_browser, is_am_desktop) = latest
                     .lock()
-                    .map(|g| (g.is_playing, g.has_session, is_browser_app_id(&g.raw_app_id)))
-                    .unwrap_or((false, false, false));
+                    .map(|g| {
+                        (
+                            g.is_playing,
+                            g.has_session,
+                            is_browser_app_id(&g.raw_app_id),
+                            g.app_name == "Apple Music",
+                        )
+                    })
+                    .unwrap_or((false, false, false, false));
 
                 let wait_ms = if hold_previous_ui
                     || (has_sess && thumb_tracker.is_retrying(Instant::now()))
                 {
                     250
+                } else if playing && is_am_desktop {
+                    450 // Fast cached UIA second-boundary tracking while Apple Music plays (<0.1% CPU)
                 } else if !mgr_events_ok {
                     if playing { 1500 } else { 4000 }
                 } else if playing {
@@ -1903,5 +2091,61 @@ mod tests {
             select_best_session_idx(&sessions, Some("chrome.exe"), Some("Spotify.exe")),
             Some(1)
         );
+    }
+
+    #[test]
+    fn apple_music_sync_anchors_second_boundaries_and_survives_minimize() {
+        use crate::notifications::AppleMusicTimeline;
+
+        let t0 = Instant::now();
+        let mut st = AppleMusicSyncState::new(t0);
+        st.reset("Song|Artist".to_string(), 0.0, true, t0);
+
+        // First UIA sample at 12s / 210s anchors immediately
+        let (p1, at1, d1) = st.update(
+            t0 + Duration::from_millis(200),
+            true,
+            1.0,
+            Some(AppleMusicTimeline {
+                position_secs: 12.0,
+                duration_secs: 210.0,
+                progress_ratio: None,
+            }),
+        );
+        assert_eq!(p1, 12.0);
+        assert_eq!(at1, t0 + Duration::from_millis(200));
+        assert_eq!(d1, 210.0);
+
+        // Same UIA integer second 450ms later must NOT snap anchor backwards!
+        let (p2, at2, _) = st.update(
+            t0 + Duration::from_millis(650),
+            true,
+            1.0,
+            Some(AppleMusicTimeline {
+                position_secs: 12.0,
+                duration_secs: 210.0,
+                progress_ratio: None,
+            }),
+        );
+        assert_eq!(p2, 12.0);
+        assert_eq!(at2, at1);
+
+        // Next integer second (13s) updates anchor cleanly
+        let (p3, at3, _) = st.update(
+            t0 + Duration::from_millis(1200),
+            true,
+            1.0,
+            Some(AppleMusicTimeline {
+                position_secs: 13.0,
+                duration_secs: 210.0,
+                progress_ratio: None,
+            }),
+        );
+        assert_eq!(p3, 13.0);
+        assert_eq!(at3, t0 + Duration::from_millis(1200));
+
+        // Window minimized (UIA = None) + paused after 2s freezes at ~15s cleanly
+        let (p4, _, _) = st.update(t0 + Duration::from_millis(3200), false, 1.0, None);
+        assert!((p4 - 15.0).abs() < 0.05);
     }
 }
