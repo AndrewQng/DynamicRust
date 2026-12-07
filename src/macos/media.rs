@@ -588,8 +588,6 @@ fn run_media_loop(
     let mc_bin = find_media_control_bin();
     let mut art_cache: HashMap<String, Option<(Arc<Vec<u8>>, u64)>> = HashMap::new();
     let mut pinned_id: Option<String> = None;
-    let mut last_sessions: Vec<SessionSnapshot> = Vec::new();
-    let mut last_idx: usize = 0;
 
     loop {
         let wbm = web_browsing_mode.load(Ordering::Relaxed);
@@ -619,8 +617,8 @@ fn run_media_loop(
             sessions.iter().position(|s| s.is_playing).unwrap_or(0)
         };
 
-        last_sessions = sessions;
-        last_idx = selected_idx;
+        let last_sessions = sessions;
+        let last_idx = selected_idx;
 
         let next_info = if let Some(active) = last_sessions.get(last_idx) {
             let art = if !active.art_base64.is_empty() {

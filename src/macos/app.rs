@@ -239,7 +239,7 @@ define_class!(
                         app.handle_capsule_click(x, y);
                     }
                 }
-                let eff = app.ui.on_mouse_up();
+                let eff = app.ui.on_mouse_up(x);
                 app.apply_effects(eff);
                 app.render_if_needed(true);
             });
@@ -275,7 +275,7 @@ define_class!(
             } else {
                 dy.clamp(-3.0, 3.0)
             };
-            let wheel_units = steps * 120.0;
+            let wheel_units = (steps * 120.0).round() as i32;
             with_app(|app| {
                 let eff = app.ui.on_wheel(wheel_units);
                 app.apply_effects(eff);
@@ -782,9 +782,8 @@ impl MacApp {
         let cf_data = CFData::from_bytes(bytes);
         let provider = CGDataProvider::with_cf_data(Some(&cf_data));
         let color_space = CGColorSpace::new_device_rgb();
-        let bitmap_info = CGBitmapInfo(
-            CGBitmapInfo::ByteOrder32Little.0 | CGImageAlphaInfo::PremultipliedFirst.0,
-        );
+        // kCGBitmapByteOrder32Little (0x2000) | kCGImageAlphaPremultipliedFirst -> native BGRA8 premul
+        let bitmap_info = CGBitmapInfo(0x2000 | CGImageAlphaInfo::PremultipliedFirst.0);
         let cg_img = unsafe {
             CGImage::new(
                 w as usize,
@@ -941,7 +940,7 @@ pub fn run() {
 
     let panel = RustamicPanel::new(mtm, frame);
     panel.setFloatingPanel(true);
-    panel.setLevel(unsafe { NSMainMenuWindowLevel } + 3);
+    panel.setLevel(NSMainMenuWindowLevel + 3);
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
@@ -1072,7 +1071,9 @@ pub fn run() {
     };
     let run_loop = NSRunLoop::mainRunLoop();
     let mode = NSString::from_str("NSRunLoopCommonModes");
-    run_loop.addTimer_forMode(&timer, &mode);
+    unsafe {
+        run_loop.addTimer_forMode(&timer, &mode);
+    }
 
     ns_app.run();
     timer.invalidate();
