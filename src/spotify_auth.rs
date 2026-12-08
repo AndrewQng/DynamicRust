@@ -544,13 +544,22 @@ pub fn ensure_access_token(client_id: &str) -> Option<String> {
     Some(updated.access_token)
 }
 
+fn normalize_spotify_uri(id_or_uri: &str) -> String {
+    let trimmed = id_or_uri.trim();
+    if trimmed.is_empty() || trimmed.starts_with("spotify:") {
+        trimmed.to_string()
+    } else {
+        format!("spotify:track:{trimmed}")
+    }
+}
+
 pub fn fetch_current_track_liked(client_id: &str) -> Option<(String, bool)> {
     let token = ensure_access_token(client_id)?;
     let auth_hdr = format!("Authorization: Bearer {token}\r\n");
     let (status, body) = https_request(
         "GET",
         "api.spotify.com",
-        "/v1/me/player/currently-playing",
+        "/v1/me/player/currently-playing?additional_types=track,episode",
         &auth_hdr,
         &[],
     )
@@ -559,11 +568,20 @@ pub fn fetch_current_track_liked(client_id: &str) -> Option<(String, bool)> {
         return None;
     }
     let val: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let track_id = val.get("item")?.get("id")?.as_str()?.trim().to_string();
-    if track_id.is_empty() {
-        return None;
-    }
-    let check_path = format!("/v1/me/tracks/contains?ids={}", url_encode(&track_id));
+    let item = val.get("item")?;
+    let track_uri = item
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            item.get("id")
+                .and_then(|v| v.as_str())
+                .map(normalize_spotify_uri)
+                .filter(|s| !s.is_empty())
+        })?;
+    let check_path = format!("/v1/me/library/contains?uris={}", url_encode(&track_uri));
     let (c_status, c_body) =
         https_request("GET", "api.spotify.com", &check_path, &auth_hdr, &[]).ok()?;
     if c_status != 200 {
@@ -571,18 +589,22 @@ pub fn fetch_current_track_liked(client_id: &str) -> Option<(String, bool)> {
     }
     let flags: Vec<bool> = serde_json::from_str(&c_body).ok()?;
     let liked = *flags.first()?;
-    Some((track_id, liked))
+    Some((track_uri, liked))
 }
 
-pub fn set_track_liked(client_id: &str, track_id: &str, liked: bool) -> bool {
+pub fn set_track_liked(client_id: &str, track_id_or_uri: &str, liked: bool) -> bool {
     let Some(token) = ensure_access_token(client_id) else {
         return false;
     };
+    let uri = normalize_spotify_uri(track_id_or_uri);
+    if uri.is_empty() {
+        return false;
+    }
     let auth_hdr = format!("Authorization: Bearer {token}\r\n");
-    let path = format!("/v1/me/tracks?ids={}", url_encode(track_id));
+    let path = format!("/v1/me/library?uris={}", url_encode(&uri));
     let method = if liked { "PUT" } else { "DELETE" };
     https_request(method, "api.spotify.com", &path, &auth_hdr, &[])
-        .map(|(st, _)| st == 200 || st == 204)
+        .map(|(st, _)| (200..300).contains(&st))
         .unwrap_or(false)
 }
 
@@ -603,5 +625,18 @@ mod tests {
         assert_eq!(parse_query_param(req, "code").as_deref(), Some("AQBx_test_123"));
         assert_eq!(parse_query_param(req, "state").as_deref(), Some("abcDEF"));
         assert_eq!(parse_query_param(req, "missing"), None);
+    }
+
+    #[test]
+    fn normalize_spotify_uri_handles_raw_id_and_full_uri() {
+        assert_eq!(
+            normalize_spotify_uri("4VqPOruhp5EdPBeR92t6lQ"),
+            "spotify:track:4VqPOruhp5EdPBeR92t6lQ"
+        );
+        assert_eq!(
+            normalize_spotify_uri("  spotify:episode:7a3LWj5xSFhFRYmztS8wgK  "),
+            "spotify:episode:7a3LWj5xSFhFRYmztS8wgK"
+        );
+        assert_eq!(normalize_spotify_uri("   "), "");
     }
 }

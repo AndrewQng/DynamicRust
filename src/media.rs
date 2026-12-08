@@ -1318,13 +1318,18 @@ fn spawn_media_thread(
                                         return;
                                     };
                                     let target = !now_liked;
-                                    if crate::spotify_auth::set_track_liked(&cid, &tid, target) {
-                                        let _ = tx_done.send(MediaMsg::SpotifyLikedResult {
-                                            track_key: tk,
-                                            track_id: tid,
-                                            liked: target,
-                                        });
-                                    }
+                                    let liked = if crate::spotify_auth::set_track_liked(
+                                        &cid, &tid, target,
+                                    ) {
+                                        target
+                                    } else {
+                                        now_liked
+                                    };
+                                    let _ = tx_done.send(MediaMsg::SpotifyLikedResult {
+                                        track_key: tk,
+                                        track_id: tid,
+                                        liked,
+                                    });
                                 });
                         }
                         had_smtc_event = true;
@@ -1890,9 +1895,13 @@ fn spawn_media_thread(
                                                     .name("spotify-like-sync".to_string())
                                                     .stack_size(256 * 1024)
                                                     .spawn(move || {
-                                                        if let Some((tid, liked)) =
-                                                            crate::spotify_auth::fetch_current_track_liked(&cid)
-                                                        {
+                                                        std::thread::sleep(Duration::from_millis(250));
+                                                        let res = crate::spotify_auth::fetch_current_track_liked(&cid)
+                                                            .or_else(|| {
+                                                                std::thread::sleep(Duration::from_millis(900));
+                                                                crate::spotify_auth::fetch_current_track_liked(&cid)
+                                                            });
+                                                        if let Some((tid, liked)) = res {
                                                             let _ = tx_done.send(
                                                                 MediaMsg::SpotifyLikedResult {
                                                                     track_key: tk,
