@@ -6975,7 +6975,7 @@ impl UiState {
             StudioTab::Island => {
                 // Spotify Login (OAuth PKCE) — pinned at the very top of Island Behavior
                 {
-                    let card_h = 116.0;
+                    let card_h = 122.0;
                     if y + card_h > view_y && y < view_y + view_h {
                         r.fill_rounded_rect(
                             inner_x,
@@ -6998,7 +6998,7 @@ impl UiState {
                             tr.spotify_auth_title,
                             inner_x + 12.0,
                             y + 7.0,
-                            row_w - 130.0,
+                            row_w - 110.0,
                             17.0,
                             family,
                             12.5 * fscale,
@@ -7011,12 +7011,12 @@ impl UiState {
                             let status_txt = format!("\u{25CF} {}", tr.spotify_connected);
                             r.draw_text(
                                 &status_txt,
-                                inner_x + row_w - 122.0,
+                                inner_x + row_w - 102.0,
                                 y + 7.0,
-                                110.0,
+                                90.0,
                                 17.0,
                                 family,
-                                10.5 * fscale,
+                                11.0 * fscale,
                                 700,
                                 accent,
                                 TextAlign::Right,
@@ -7028,9 +7028,9 @@ impl UiState {
                             inner_x + 12.0,
                             y + 26.0,
                             row_w - 24.0,
-                            15.0,
+                            16.0,
                             family,
-                            10.2 * fscale,
+                            11.0 * fscale,
                             base_w,
                             Rgba::new(1.0, 1.0, 1.0, 0.72),
                             TextAlign::Left,
@@ -7040,12 +7040,12 @@ impl UiState {
                         // Redirect URI box + 1-click Copy URI button
                         let copy_w = 82.0;
                         let uri_w = (row_w - copy_w - 30.0).max(120.0);
-                        let uri_y = y + 43.0;
+                        let uri_y = y + 45.0;
                         r.fill_rounded_rect(
                             inner_x + 12.0,
                             uri_y,
                             uri_w,
-                            21.0,
+                            22.0,
                             7.0,
                             Rgba::new(0.0, 0.0, 0.0, 0.24),
                         );
@@ -7054,9 +7054,9 @@ impl UiState {
                             inner_x + 19.0,
                             uri_y,
                             uri_w - 14.0,
-                            21.0,
+                            22.0,
                             family,
-                            10.0 * fscale,
+                            11.0 * fscale,
                             600,
                             Rgba::new(1.0, 1.0, 1.0, 0.86),
                             TextAlign::Left,
@@ -7066,7 +7066,7 @@ impl UiState {
                             x: inner_x + row_w - copy_w - 10.0,
                             y: uri_y,
                             w: copy_w,
-                            h: 21.0,
+                            h: 22.0,
                         };
                         let copied_active = self
                             .spotify_uri_copied_until
@@ -7077,7 +7077,7 @@ impl UiState {
                             copy_rect.y,
                             copy_rect.w,
                             copy_rect.h,
-                            10.5,
+                            11.0,
                             copy_hov,
                             copied_active,
                             accent,
@@ -7093,7 +7093,7 @@ impl UiState {
                             copy_rect.w,
                             copy_rect.h,
                             family,
-                            10.0 * fscale,
+                            11.0 * fscale,
                             600,
                             if copied_active {
                                 accent
@@ -7112,29 +7112,29 @@ impl UiState {
                         r.draw_text(
                             tr.spotify_step2,
                             inner_x + 12.0,
-                            y + 68.0,
+                            y + 71.0,
                             row_w - 24.0,
-                            15.0,
+                            16.0,
                             family,
-                            10.2 * fscale,
+                            11.0 * fscale,
                             base_w,
                             Rgba::new(1.0, 1.0, 1.0, 0.72),
                             TextAlign::Left,
                             crisp,
                         );
                         let btn_w = 96.0;
-                        let input_y = y + 85.0;
+                        let input_y = y + 90.0;
                         let btn_rect = RectF {
                             x: inner_x + row_w - btn_w - 10.0,
                             y: input_y,
                             w: btn_w,
-                            h: 23.0,
+                            h: 24.0,
                         };
                         let id_rect = RectF {
                             x: inner_x + 12.0,
                             y: input_y,
                             w: (row_w - btn_w - 30.0).max(120.0),
-                            h: 23.0,
+                            h: 24.0,
                         };
                         self.draw_field_box(
                             r,

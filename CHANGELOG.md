@@ -5,12 +5,14 @@ All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 ## [Unreleased]
 
 ### Added
-- **Spotify Like / Favorite Button** (#25): Added a Liquid Glass heart button directly inside expanded Now Playing media controls when Spotify is the active source, toggling Liked / Save to Your Library via Win32 UI Automation without stealing window focus.
-- **Keep Expanded View Open** (#26): Added a Pin button in the expanded Island utility bar and a **Keep Expanded View Open** (`keep_expanded`) toggle in **Rustamic Studio → Island Behavior** (EN / VI / 中文) to keep the expanded view pinned open until toggled off.
+- **Spotify Like / Favorite Button (Premium Only)** (#25): Added a Liquid Glass heart button directly inside expanded Now Playing media controls when Spotify (Desktop or Web) is active, powered by a pure-Rust OAuth 2.0 PKCE client and Spotify's `/v1/me/library` endpoints, with a 1-click **Copy URI** & login card pinned at the top of **Rustamic Studio → Island Behavior**.
+- **Shuffle & Repeat Media Controls**: Added Shuffle and Repeat (`Off` / `All` / `Track`) toggle buttons inside expanded Now Playing media controls synced with WinRT SMTC playback state.
+- **Keep Expanded View Open** (#26): Added a Pin button in the expanded Island utility bar and a **Keep Expanded View Open** (`keep_expanded`) toggle in **Rustamic Studio → Island Behavior** (EN / VI / 中文) that preserves the pinned state across fullscreen overlays (such as `Win+Shift+S` Snipping Tool screenshots).
 
 ### Changed
 - **Backdrop-Blended Liquid Glass Inner Panels** (#21): Softened `draw_liquid_glass_panel` fills, bevels, and rims, blended inner Focus Timer / File Shelf / System Monitor panels with the active album-art/accent backdrop tint, and softened File Shelf row & idle glass button fills so inner cards integrate seamlessly with the live blurred backdrop.
-- **Skip Idle `"Rustamic"` Pill in Top-Edge Auto-Hide** (#22): When **Auto-Hide at Top Edge** is enabled and no media or right-side widgets are active, hovering/collapsing now skips the intermediate `"Rustamic"` brand pill and tucks cleanly straight into the top edge.
+- **Auto-Hide Top Edge & Minimal Empty Idle Circle** (#22): When **Auto-Hide at Top Edge** is enabled, hovering/collapsing skips all intermediate compact pills and tucks strictly between the slim top-edge handle and expanded/HUD states; when **Auto-Hide** is off and idle has no active media/widgets, the Island renders as a minimal empty circle without the `"Rustamic"` brand pill.
+- **Background RAM Trimming & Cleaner Perf/Studio UI**: Replaced the manual `Trim RAM` button with gentle automatic background working-set trimming, removed the expanded Perf card footer text, and removed the top hardware telemetry strip from **Rustamic Studio → Engine**.
 
 ### Fixed
 - **Two-Line Compact Lyrics Bottom Clipping** (#23): Increased multi-subline line height (`1.26x`) and vertical text/clip headroom (`+4 DIP`) in `draw_wrapped_block`, `draw_wrapped_block_karaoke`, and compact pill sizing so Vietnamese diacritics (`ị`, `ạ`, `ụ`) and descenders (`g`, `y`, `p`) on line 2 are never clipped.
