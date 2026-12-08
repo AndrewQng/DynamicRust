@@ -32,11 +32,15 @@ use windows::Win32::UI::Accessibility::{
     UIA_SelectionItemPatternId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
     UIA_TogglePatternId, UIA_ValuePatternId,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_MENU,
+    VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, SwitchToThisWindow, ASFW_ANY,
-    SW_RESTORE,
+    AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows, GetClassNameW,
+    GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
+    ShowWindow, SwitchToThisWindow, ASFW_ANY, SMTO_ABORTIFHUNG, SW_RESTORE, WM_GETOBJECT,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2251,10 +2255,97 @@ pub fn seek_apple_music_uia(secs: f64, duration_hint: f64) -> bool {
     APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().seek(secs, duration_hint))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LikeUiaOutcome {
+    Toggled(Option<bool>),
+    NeedsShortcutForUnlike,
+}
+
+/// Wakes Blink's lazy renderer accessibility tree in Chromium/CEF windows (`Chrome_RenderWidgetHostHWND`)
+/// by sending `WM_GETOBJECT` with `kChromeAccessibilityObjectId = 1` and `OBJID_CLIENT (-4)` so web
+/// page DOM buttons become visible to UI Automation without `--force-renderer-accessibility`.
+unsafe fn wake_chromium_accessibility(hwnd: HWND) {
+    unsafe extern "system" fn child_cb(child: HWND, _lp: LPARAM) -> BOOL {
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(child, &mut cls);
+        if n > 0 {
+            let name = String::from_utf16_lossy(&cls[..n as usize]);
+            if name == "Chrome_RenderWidgetHostHWND" || name == "Intermediate D3D Window" {
+                let _ = SendMessageTimeoutW(
+                    child,
+                    WM_GETOBJECT,
+                    WPARAM(0),
+                    LPARAM(1),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    None,
+                );
+                let _ = SendMessageTimeoutW(
+                    child,
+                    WM_GETOBJECT,
+                    WPARAM(0),
+                    LPARAM(-4),
+                    SMTO_ABORTIFHUNG,
+                    150,
+                    None,
+                );
+            }
+        }
+        BOOL(1)
+    }
+    let _ = SendMessageTimeoutW(
+        hwnd,
+        WM_GETOBJECT,
+        WPARAM(0),
+        LPARAM(1),
+        SMTO_ABORTIFHUNG,
+        150,
+        None,
+    );
+    let _ = EnumChildWindows(hwnd, Some(child_cb), LPARAM(0));
+}
+
+/// Sends Spotify's native `Alt+Shift+B` Like/Unlike shortcut to `hwnd` and restores the previous
+/// foreground window so the user stays in their current app.
+unsafe fn send_alt_shift_b_to_window(hwnd: HWND) {
+    let prev_fg = GetForegroundWindow();
+    bring_window_to_front(hwnd);
+    std::thread::sleep(std::time::Duration::from_millis(35));
+
+    let kbd = |vk: u16, flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS| {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    };
+    let inputs = [
+        kbd(VK_MENU.0, Default::default()),
+        kbd(VK_SHIFT.0, Default::default()),
+        kbd(0x42, Default::default()), // 'B'
+        kbd(0x42, KEYEVENTF_KEYUP),
+        kbd(VK_SHIFT.0, KEYEVENTF_KEYUP),
+        kbd(VK_MENU.0, KEYEVENTF_KEYUP),
+    ];
+    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    std::thread::sleep(std::time::Duration::from_millis(35));
+
+    if !prev_fg.0.is_null() && prev_fg != hwnd && IsWindow(prev_fg).as_bool() {
+        let _ = SetForegroundWindow(prev_fg);
+    }
+}
+
 unsafe fn find_and_toggle_like_button_in_root(
     uia: &IUIAutomation,
     root: &IUIAutomationElement,
-) -> Option<bool> {
+) -> Option<LikeUiaOutcome> {
     let btn_val = VARIANT::from(UIA_ButtonControlTypeId.0);
     let btn_cond = uia
         .CreatePropertyCondition(UIA_ControlTypePropertyId, &btn_val)
@@ -2284,6 +2375,11 @@ unsafe fn find_and_toggle_like_button_in_root(
             .map(|s| s.to_string().to_lowercase())
             .unwrap_or_default();
 
+        // Spotify's Aligned Curation button turns into "Add to playlist" / "Thêm vào danh sách phát"
+        // (with aria-checked="true") once liked — clicking it opens a popover instead of unliking!
+        let is_playlist_menu = [name.as_str(), desc.as_str()]
+            .iter()
+            .any(|s| s.contains("add to playlist") || s.contains("thêm vào danh sách phát"));
         let is_remove = [name.as_str(), desc.as_str()].iter().any(|s| {
             s.contains("remove from your library")
                 || s.contains("remove from liked")
@@ -2291,6 +2387,7 @@ unsafe fn find_and_toggle_like_button_in_root(
                 || s.contains("xóa khỏi thư viện")
                 || s.contains("gỡ khỏi thư viện")
                 || s.contains("xóa khỏi bài hát đã thích")
+                || s.contains("xóa khỏi phần bài hát đã thích")
                 || s.contains("gỡ khỏi bài hát đã thích")
                 || *s == "unlike"
         });
@@ -2308,8 +2405,12 @@ unsafe fn find_and_toggle_like_button_in_root(
             || aid.contains("like-button")
             || aid.contains("heart");
 
-        if !is_save && !is_remove && !is_aid {
+        if !is_save && !is_remove && !is_playlist_menu && !is_aid {
             continue;
+        }
+
+        if is_playlist_menu {
+            return Some(LikeUiaOutcome::NeedsShortcutForUnlike);
         }
 
         if let Ok(tog) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
@@ -2318,54 +2419,62 @@ unsafe fn find_and_toggle_like_button_in_root(
                 .map(|s| s == ToggleState_On)
                 .unwrap_or(is_remove);
             if tog.Toggle().is_ok() {
-                return Some(!was_on);
+                return Some(LikeUiaOutcome::Toggled(Some(!was_on)));
             }
         }
         if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
             if inv.Invoke().is_ok() {
-                return if is_save {
+                return Some(LikeUiaOutcome::Toggled(if is_save {
                     Some(true)
                 } else if is_remove {
                     Some(false)
                 } else {
                     None
-                };
+                }));
             }
         }
         if let Some(ref l) = leg {
             if l.DoDefaultAction().is_ok() {
-                return if is_save {
+                return Some(LikeUiaOutcome::Toggled(if is_save {
                     Some(true)
                 } else if is_remove {
                     Some(false)
                 } else {
                     None
-                };
+                }));
             }
         }
     }
     None
 }
 
-/// Toggles the current track's Like / Save to Your Library button via Win32 UI Automation
-/// on either Spotify Web (using `tab_hint`, without stealing window focus) or Spotify Desktop.
+/// Toggles the current track's Like / Save to Your Library button on either Spotify Web
+/// (Chrome/Edge/Brave, using `tab_hint`) or Spotify Desktop via Chromium UIA wake +
+/// `Alt+Shift+B` fallback when Spotify's Aligned Curation popover or lazy DOM prevents direct click.
 pub fn toggle_spotify_like_uia(tab_hint: Option<&BrowserTabHint>) -> Option<bool> {
     if let Some(hint) = tab_hint {
         if hint.is_spotify_web && hint.hwnd != 0 {
             let hwnd = HWND(hint.hwnd as *mut _);
             unsafe {
                 let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-                let res = (|| -> Option<bool> {
+                let res = (|| -> Option<Option<bool>> {
                     let uia: IUIAutomation =
                         CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
                             .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
                             .ok()?;
                     let root = uia.ElementFromHandle(hwnd).ok()?;
-                    if let Some(liked) = find_and_toggle_like_button_in_root(&uia, &root) {
-                        return Some(liked);
+                    wake_chromium_accessibility(hwnd);
+                    match find_and_toggle_like_button_in_root(&uia, &root) {
+                        Some(LikeUiaOutcome::Toggled(state)) => return Some(state),
+                        Some(LikeUiaOutcome::NeedsShortcutForUnlike) => {
+                            send_alt_shift_b_to_window(hwnd);
+                            return Some(Some(false));
+                        }
+                        None => {}
                     }
-                    // If Spotify Web is in a background tab, briefly activate it inside its browser
-                    // window, toggle the Like button, and immediately restore the active tab.
+
+                    // Spotify Web is in a background tab: briefly activate it, wake Chromium a11y,
+                    // toggle Like (falling back to Alt+Shift+B if needed), then restore previous tab.
                     let tab_idx = hint.tab_index?;
                     let scanner = UiaTabScanner::new()?;
                     let (tabs, _) = find_browser_tab_items(&scanner, &root)?;
@@ -2390,25 +2499,38 @@ pub fn toggle_spotify_like_uia(tab_hint: Option<&BrowserTabHint>) -> Option<bool
                     if !activate_uia_tab(&target_tab) {
                         return None;
                     }
-                    let mut liked = None;
-                    for _ in 0..6 {
-                        std::thread::sleep(std::time::Duration::from_millis(45));
-                        liked = find_and_toggle_like_button_in_root(&uia, &root);
-                        if liked.is_some() {
-                            break;
+                    wake_chromium_accessibility(hwnd);
+                    let mut out: Option<Option<bool>> = None;
+                    for _ in 0..5 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        match find_and_toggle_like_button_in_root(&uia, &root) {
+                            Some(LikeUiaOutcome::Toggled(state)) => {
+                                out = Some(state);
+                                break;
+                            }
+                            Some(LikeUiaOutcome::NeedsShortcutForUnlike) => {
+                                send_alt_shift_b_to_window(hwnd);
+                                out = Some(Some(false));
+                                break;
+                            }
+                            None => {}
                         }
+                    }
+                    if out.is_none() {
+                        send_alt_shift_b_to_window(hwnd);
+                        out = Some(None);
                     }
                     if let Some(prev) = prev_tab {
                         let _ = activate_uia_tab(&prev);
                     }
-                    liked
+                    out
                 })();
                 if com_ok {
                     CoUninitialize();
                 }
                 crate::perf::trim_process_working_set();
-                if res.is_some() {
-                    return res;
+                if let Some(state) = res {
+                    return state;
                 }
             }
         }
@@ -2454,7 +2576,18 @@ pub fn toggle_spotify_like_uia(tab_hint: Option<&BrowserTabHint>) -> Option<bool
                     .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
                     .ok()?;
             let root = uia.ElementFromHandle(hwnd).ok()?;
-            find_and_toggle_like_button_in_root(&uia, &root)
+            wake_chromium_accessibility(hwnd);
+            match find_and_toggle_like_button_in_root(&uia, &root) {
+                Some(LikeUiaOutcome::Toggled(state)) => state,
+                Some(LikeUiaOutcome::NeedsShortcutForUnlike) => {
+                    send_alt_shift_b_to_window(hwnd);
+                    Some(false)
+                }
+                None => {
+                    send_alt_shift_b_to_window(hwnd);
+                    None
+                }
+            }
         })();
         if com_ok {
             CoUninitialize();
