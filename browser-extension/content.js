@@ -21,6 +21,7 @@
     const rep = document.querySelector('[data-testid="control-button-repeat"]');
     const like =
       document.querySelector('[data-testid="add-button"][aria-checked]') ||
+      document.querySelector('[data-testid="now-playing-widget"] button[aria-checked]') ||
       document.querySelector('[data-testid="NowPlayingBar"] button[aria-checked]') ||
       document.querySelector('footer button[aria-label*="Like"], footer button[aria-label*="Save"], footer button[aria-label*="Remove from"]');
 
@@ -54,9 +55,15 @@
   }
 
   function getYtmState() {
-    const shuf = document.querySelector('ytmusic-player-bar tp-yt-paper-icon-button.shuffle, ytmusic-player-bar button[aria-label*="Shuffle"], ytmusic-player-bar button[aria-label*="Trộn"]');
-    const rep = document.querySelector('ytmusic-player-bar tp-yt-paper-icon-button.repeat, ytmusic-player-bar button[aria-label*="Repeat"], ytmusic-player-bar button[aria-label*="Lặp"]');
-    const like = document.querySelector('ytmusic-player-bar #like-button-renderer #button-shape-like button, ytmusic-player-bar yt-button-shape#button-shape-like button');
+    const shuf = document.querySelector(
+      'ytmusic-player-bar .shuffle button, ytmusic-player-bar yt-icon-button.shuffle, ytmusic-player-bar tp-yt-paper-icon-button.shuffle, ytmusic-player-bar button[aria-label*="Shuffle"], ytmusic-player-bar button[aria-label*="Phát ngẫu nhiên"], ytmusic-player-bar button[aria-label*="Trộn"]'
+    );
+    const rep = document.querySelector(
+      'ytmusic-player-bar .repeat button, ytmusic-player-bar yt-icon-button.repeat, ytmusic-player-bar tp-yt-paper-icon-button.repeat, ytmusic-player-bar button[aria-label*="Repeat"], ytmusic-player-bar button[aria-label*="Lặp"]'
+    );
+    const like = document.querySelector(
+      'ytmusic-player-bar #like-button-renderer #button-shape-like button, ytmusic-player-bar yt-button-shape#button-shape-like button'
+    );
 
     let repeat = 0;
     const bar = document.querySelector('ytmusic-player-bar');
@@ -87,8 +94,12 @@
   }
 
   function getYouTubeState() {
-    const shuf = document.querySelector('#playlist-actions button[aria-label*="Shuffle"], #playlist button[aria-label*="Shuffle"], #playlist button[aria-label*="Trộn"]');
-    const repBtn = document.querySelector('#playlist-actions button[aria-label*="Loop"], #playlist button[aria-label*="Loop"], #playlist button[aria-label*="Lặp"]');
+    const shuf = document.querySelector(
+      '#playlist-actions button[aria-label*="Shuffle"], #playlist button[aria-label*="Shuffle"], #playlist button[aria-label*="Phát ngẫu nhiên"], #playlist button[aria-label*="Trộn"]'
+    );
+    const repBtn = document.querySelector(
+      '#playlist-actions button[aria-label*="Loop"], #playlist button[aria-label*="Loop"], #playlist button[aria-label*="Lặp"], ytd-playlist-loop-button-renderer button'
+    );
     const like = document.querySelector('ytd-watch-metadata like-button-view-model button, #segmented-like-button button');
     const video = document.querySelector('video.html5-main-video');
 
@@ -130,13 +141,14 @@
     const liked = like
       ? like.classList.contains('sc-button-selected') || isPressed(like)
       : null;
+    const shufActive = shuf ? shuf.classList.contains('m-shuffling') || isPressed(shuf) : false;
 
     return {
       source: 'soundcloud',
       can_shuffle: Boolean(shuf),
       can_repeat: Boolean(rep),
       can_like: Boolean(like),
-      shuffle: shuf ? isPressed(shuf) : null,
+      shuffle: shuf ? shufActive : null,
       repeat: rep ? repeat : null,
       liked,
       shufEl: shuf,
@@ -209,6 +221,7 @@
   });
   if (document.body) {
     observer.observe(document.body, {
+      childList: true,
       subtree: true,
       attributes: true,
       attributeFilter: ['aria-pressed', 'aria-checked', 'aria-label', 'class', 'repeat-mode_'],

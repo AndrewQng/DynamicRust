@@ -6020,7 +6020,7 @@ impl UiState {
             next_btn_x += 32.0;
         }
 
-        if self.media.can_like || self.is_spotify_active() {
+        if self.media.can_like || (self.is_spotify_active() && self.spotify_connected) {
             let like_rect = RectF {
                 x: next_btn_x,
                 y: ctrl_y - 13.5,
