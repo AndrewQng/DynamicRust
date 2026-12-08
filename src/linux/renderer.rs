@@ -1713,7 +1713,7 @@ impl NativeRenderer {
                         0.72 + tint.r * 0.28,
                         0.76 + tint.g * 0.24,
                         0.82 + tint.b * 0.18,
-                        0.15 + 0.05 * spec,
+                        0.06 + 0.02 * spec,
                     )
                     .to_skia(),
                 ),
@@ -1723,7 +1723,7 @@ impl NativeRenderer {
                         0.12 + tint.r * 0.24,
                         0.14 + tint.g * 0.22,
                         0.18 + tint.b * 0.20,
-                        0.16,
+                        0.07,
                     )
                     .to_skia(),
                 ),
@@ -1755,7 +1755,7 @@ impl NativeRenderer {
             (h - 1.0).max(1.0),
             (rad - 0.5).max(1.0),
             1.0,
-            Rgba::new(1.0, 1.0, 1.0, 0.22 + 0.14 * spec),
+            Rgba::new(1.0, 1.0, 1.0, 0.12 + 0.08 * spec),
         );
     }
 

@@ -2,6 +2,33 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Spotify Like / Favorite Button (Premium Only)** (#25): Added a Liquid Glass heart button directly inside expanded Now Playing media controls when Spotify (Desktop or Web) is active, powered by a pure-Rust OAuth 2.0 PKCE client and Spotify's `/v1/me/library` endpoints, with a 1-click **Copy URI** & login card pinned at the top of **Rustamic Studio → Island Behavior**.
+- **Shuffle & Repeat Media Controls**: Added Shuffle and Repeat (`Off` / `All` / `Track`) toggle buttons inside expanded Now Playing media controls synced with WinRT SMTC playback state.
+- **Keep Expanded View Open** (#26): Added a Pin button in the expanded Island utility bar and a **Keep Expanded View Open** (`keep_expanded`) toggle in **Rustamic Studio → Island Behavior** (EN / VI / 中文) that preserves the pinned state across fullscreen overlays (such as `Win+Shift+S` Snipping Tool screenshots).
+
+### Changed
+- **Backdrop-Blended Liquid Glass Inner Panels** (#21): Softened `draw_liquid_glass_panel` fills, bevels, and rims, blended inner Focus Timer / File Shelf / System Monitor panels with the active album-art/accent backdrop tint, and softened File Shelf row & idle glass button fills so inner cards integrate seamlessly with the live blurred backdrop.
+- **Auto-Hide Top Edge & Minimal Empty Idle Circle** (#22): When **Auto-Hide at Top Edge** is enabled, hovering/collapsing skips all intermediate compact pills and tucks strictly between the slim top-edge handle and expanded/HUD states; when **Auto-Hide** is off and idle has no active media/widgets, the Island renders as a minimal empty circle without the `"Rustamic"` brand pill.
+- **Background RAM Trimming & Cleaner Perf/Studio UI**: Replaced the manual `Trim RAM` button with gentle automatic background working-set trimming, removed the expanded Perf card footer text, and removed the top hardware telemetry strip from **Rustamic Studio → Engine**.
+
+### Fixed
+- **Two-Line Compact Lyrics Bottom Clipping** (#23): Increased multi-subline line height (`1.26x`) and vertical text/clip headroom (`+4 DIP`) in `draw_wrapped_block`, `draw_wrapped_block_karaoke`, and compact pill sizing so Vietnamese diacritics (`ị`, `ạ`, `ụ`) and descenders (`g`, `y`, `p`) on line 2 are never clipped.
+- **Apple Music Lyrics Stutter & Lag** (#26): Added midpoint integer-tick estimation, monotonic forward-only drift blending (`< 1.5s`), faster initial UIA lock (`250ms` for 2.5s / `850ms` steady-state), and UI backward-jitter filtering during continuous Apple Music playback.
+
+### Credits
+- Huge thanks to **sicula.mint3** (Threads) for suggesting the Spotify Like button (#25)! 🙏
+- Huge thanks to **nld_1.12** (Threads) for reporting Apple Music lyric stutter/lag and suggesting Keep Expanded mode (#26)! 🙏
+
+<p>
+  <img src="docs/credits/sicula.mint3-spotify-like.png" alt="Credit to sicula.mint3 for Spotify Like button suggestion" width="320" />
+  <img src="docs/credits/nld_1.12-lyrics-lag-keep-expanded.jpg" alt="Credit to nld_1.12 for Apple Music lyric stutter/lag report and Keep Expanded suggestion" width="320" />
+</p>
+
+---
+
 ## [v1.6.1] - 2026-12-08
 
 ### Fixed

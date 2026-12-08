@@ -772,6 +772,8 @@ pub struct BrowserTabHint {
     /// Optional 11-char YouTube / YouTube Music video ID read from the active browser address bar
     /// (used for privacy-preserving SponsorBlock intro-offset alignment on Official MVs).
     pub video_id: Option<String>,
+    /// True when the matched browser tab is Spotify Web (`open.spotify.com`).
+    pub is_spotify_web: bool,
 }
 
 /// Extracts an 11-character YouTube / YouTube Music video ID from a browser address-bar URL
@@ -1183,11 +1185,17 @@ pub fn inspect_browser_media_tab(
                         "",
                         false,
                     );
+                    let tab_title_clean = strip_browser_suffix(&name_str);
+                    let is_spotify_web = !is_am
+                        && (tab_lower.contains("spotify")
+                            || tab_title_clean.contains(" \u{2022} ")
+                            || tab_title_clean.contains(" \u{00B7} "));
                     let hint = BrowserTabHint {
                         hwnd: hwnd.0 as isize,
                         tab_index: Some(i as usize),
-                        tab_title: strip_browser_suffix(&name_str),
+                        tab_title: tab_title_clean,
                         video_id: None,
+                        is_spotify_web,
                     };
                     if is_am && is_audio_playing && is_playing {
                         active_am_hint = Some(hint.clone());

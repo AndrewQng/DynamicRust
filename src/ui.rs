@@ -69,6 +69,7 @@ pub enum FieldId {
     AutoCollapse,
     NotifDuration,
     IslandScale,
+    SpotifyClientId,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,6 +96,9 @@ pub enum WidgetAction {
     MediaPrev,
     MediaToggle,
     MediaNext,
+    MediaShuffle,
+    MediaRepeat,
+    MediaLike,
     MediaSwitch,
     ActivateMediaSource,
     ToggleMute,
@@ -104,7 +108,6 @@ pub enum WidgetAction {
     CloseStudio,
     CollapseAll,
     SelectTab(StudioTab),
-    TrimRam,
     ResetConfig,
     SetTargetFpsAuto,
     SetMemoryMode(&'static str),
@@ -134,6 +137,7 @@ pub enum WidgetAction {
     SetIslandShape(&'static str),
     ToggleCtrlClickThrough,
     ToggleAutoHideEdge,
+    ToggleKeepExpanded,
     ToggleMagneticSnap,
     ToggleSystemHuds,
     ToggleLockPosition,
@@ -157,6 +161,9 @@ pub enum WidgetAction {
     ToggleGhostMode,
     ToggleStartWithWindows,
     SetLanguage(&'static str),
+    SpotifyConnect,
+    SpotifyDisconnect,
+    CopySpotifyUri,
     FocusField(FieldId),
     DragSlider {
         id: SliderId,
@@ -192,6 +199,11 @@ pub enum UiEffect {
     StartFileDragOut(String),
     TrimRam,
     ResetConfig,
+    PasteFocusedField,
+    #[allow(dead_code)]
+    CopyText(String),
+    SpotifyConnect,
+    SpotifyDisconnect,
 }
 
 #[derive(Default)]
@@ -321,7 +333,13 @@ pub struct UiState {
     pub edit_buffer: String,
     pub scroll_y: f32,
     pub max_scroll: f32,
+    pub spotify_connected: bool,
+    spotify_uri_copied_until: Option<Instant>,
     edge_reveal_until: Option<Instant>,
+    pub spotify_liked_local: Option<bool>,
+    was_spotify_track: bool,
+    shuffle_local: Option<bool>,
+    repeat_local: Option<u8>,
 
     // Live FPS measurement
     pub live_fps: u32,
@@ -345,6 +363,7 @@ const ACCENT_PALETTE: [&str; 8] = [
 
 impl UiState {
     pub fn new(config: AppConfig, hardware: HardwareProfile) -> Self {
+        let init_expanded = config.keep_expanded;
         let mut s = Self {
             config,
             hardware,
@@ -353,7 +372,7 @@ impl UiState {
             volume: VolumeState::default(),
             audio_devices: Vec::new(),
             stats: SystemStats::default(),
-            expanded: false,
+            expanded: init_expanded,
             settings_open: false,
             audio_picker_open: false,
             picker_scroll_y: 0.0,
@@ -439,7 +458,13 @@ impl UiState {
             edit_buffer: String::new(),
             scroll_y: 0.0,
             max_scroll: 0.0,
+            spotify_connected: crate::spotify_auth::is_connected(),
+            spotify_uri_copied_until: None,
             edge_reveal_until: None,
+            spotify_liked_local: None,
+            was_spotify_track: false,
+            shuffle_local: None,
+            repeat_local: None,
             live_fps: 0,
             fps_frames: 0,
             fps_last_sample: Instant::now(),
@@ -465,20 +490,36 @@ impl UiState {
         self.config.island_shape == "notch" && !self.expand_up
     }
 
+    /// True when the compact pill would otherwise fall back to the empty/idle state
+    /// (no visible media in idle, no lyric pill, and no right-side compact widgets).
+    fn is_idle_brand_pill(&self) -> bool {
+        !(self.config.show_media_in_idle && self.media.has_session)
+            && !self.is_lyric_pill_active()
+            && self.idle_metrics.right_total <= 0.5
+    }
+
+    fn is_spotify_active(&self) -> bool {
+        self.media.has_session
+            && !self.media.is_apple_music
+            && (self.was_spotify_track
+                || self.media.app_name.eq_ignore_ascii_case("Spotify")
+                || self
+                    .media
+                    .browser_tab_hint
+                    .as_ref()
+                    .is_some_and(|h| h.is_spotify_web))
+    }
+
     /// True when "Auto-Hide at Top Edge" is active and the Island should tuck into a slim edge lip
-    /// until hovered, expanded, or woken by a HUD/notification.
+    /// directly, skipping the compact pill until expanded or woken by a HUD/notification.
     pub fn is_edge_tucked(&self) -> bool {
         self.config.auto_hide_edge
             && !self.expand_up
-            && !self.hovered
             && !self.expanded
             && !self.settings_open
             && !self.show_vol_hud()
             && !self.show_system_hud()
             && !self.show_notif_banner()
-            && self
-                .edge_reveal_until
-                .is_none_or(|until| Instant::now() >= until)
     }
 
     /// Interactive hover hit-box: widens along the top monitor edge while tucked AND bridges the
@@ -953,7 +994,8 @@ impl UiState {
         } else if self.show_now_playing() {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
-                ExpandedPanel::Focus | ExpandedPanel::Perf => 186.0 * scale,
+                ExpandedPanel::Focus => 186.0 * scale,
+                ExpandedPanel::Perf => 152.0 * scale,
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
                         164.0 * scale
@@ -1003,8 +1045,8 @@ impl UiState {
             // Uniform Spotify-style compact column width: normal/long lyric sentences wrap into
             // 1, 2, or 3 balanced sub-lines with generous breathing room between sentences 1 / 2 / 3!
             let eff_fscale = self.config.font_scale.clamp(0.85, 1.35) * scale;
-            let active_lh = (12.8 * eff_fscale * 1.15).max(14.0 * scale);
-            let sub_lh = (11.0 * eff_fscale * 1.15).max(12.5 * scale);
+            let active_lh = (12.8 * eff_fscale * 1.26).max(15.5 * scale);
+            let sub_lh = (11.0 * eff_fscale * 1.26).max(14.0 * scale);
             let sentence_gap = 7.5 * scale;
 
             let lines = if self.has_expanded_lyrics() && self.lyric_is_real {
@@ -1040,7 +1082,9 @@ impl UiState {
                         ),
                         _ => {
                             let min_h = self.compact_pill_h(scale);
-                            let pad_v = if self.is_taskbar_docked() {
+                            let pad_v = if a_n >= 2.0 {
+                                22.0 * scale
+                            } else if self.is_taskbar_docked() {
                                 16.0 * scale
                             } else {
                                 18.0 * scale
@@ -1066,10 +1110,13 @@ impl UiState {
                 h.min(CANVAS_H - 20.0),
                 r,
             )
+        } else if self.is_idle_brand_pill() {
+            let h = self.compact_pill_h(scale).round();
+            (h, h, h * 0.5)
         } else {
             // idle_measured_w already includes exact `scale`!
             let h = self.compact_pill_h(scale).round();
-            (self.idle_measured_w.clamp(92.0, 420.0), h, h * 0.5)
+            (self.idle_measured_w.clamp(h, 420.0), h, h * 0.5)
         }
     }
 
@@ -1358,7 +1405,11 @@ impl UiState {
         if let Some(col_at) = self.collapse_at {
             if now >= col_at {
                 self.collapse_at = None;
-                if !self.hovered && !self.settings_open && self.active_slider.is_none() {
+                if !self.hovered
+                    && !self.settings_open
+                    && !self.config.keep_expanded
+                    && self.active_slider.is_none()
+                {
                     self.expanded = false;
                     self.audio_picker_open = false;
                     self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
@@ -1564,7 +1615,7 @@ impl UiState {
             self.dirty = true;
         }
 
-        if self.expanded {
+        if self.expanded && !self.config.keep_expanded {
             if self.config.instant_collapse {
                 // Instant 0ms collapse the exact moment cursor exits Dynamic Island border!
                 self.expanded = false;
@@ -1579,8 +1630,8 @@ impl UiState {
             self.dirty = true;
         }
         if self.config.auto_hide_edge && !self.expand_up {
-            // Brief grace before tucking back into the top edge lip
-            self.edge_reveal_until = Some(Instant::now() + std::time::Duration::from_millis(650));
+            // Tuck straight back to the top-edge lip without lingering on any compact pill
+            self.edge_reveal_until = None;
             self.dirty = true;
         }
     }
@@ -1634,12 +1685,19 @@ impl UiState {
                     None
                 };
                 // Snap immediately on track change, pause/resume, or real seek (>350ms drift).
-                // Smaller SMTC jitter converges smoothly via `estimate_pos_at` without ever stepping backwards!
+                // For Apple Music during continuous playback, ignore small backward jitter (<1.2s)
+                // so integer-second UIA ticks never stutter or re-trigger a previous lyric line.
                 let diff = pos - self.display_pos_secs;
+                let apple_back_jitter = !track_changed
+                    && media.is_apple_music
+                    && media.is_playing
+                    && self.media.is_playing
+                    && diff < 0.0
+                    && diff > -1.2;
                 let snap = track_changed
                     || !media.is_playing
                     || !self.media.is_playing
-                    || diff.abs() > 0.35;
+                    || (!apple_back_jitter && diff.abs() > 0.35);
                 if snap {
                     self.display_pos_secs = pos;
                     self.last_pos_tick = now;
@@ -1649,6 +1707,10 @@ impl UiState {
             self.smtc_anchor = None;
         }
         if track_changed {
+            self.spotify_liked_local = None;
+            self.was_spotify_track = false;
+            self.shuffle_local = None;
+            self.repeat_local = None;
             self.art = None;
             self.art_id = 0;
             self.lyric_line_idx = None;
@@ -1664,7 +1726,19 @@ impl UiState {
             self.lyric_overflow_px = 0.0;
             self.lyric_scroll_px = 0.0;
         }
+        if let Some(liked) = media.spotify_liked {
+            self.spotify_liked_local = Some(liked);
+        }
+        if media.shuffle_active != self.media.shuffle_active {
+            self.shuffle_local = Some(media.shuffle_active);
+        }
+        if media.repeat_mode != self.media.repeat_mode {
+            self.repeat_local = Some(media.repeat_mode);
+        }
         self.media = media;
+        if self.is_spotify_active() {
+            self.was_spotify_track = true;
+        }
         self.sync_active_lyric(now, 0.0);
         self.dirty = true;
     }
@@ -1735,6 +1809,26 @@ impl UiState {
                     effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay))
                 }
                 WidgetAction::MediaNext => effects.push(UiEffect::MediaCmd(MediaCommand::Next)),
+                WidgetAction::MediaShuffle => {
+                    let cur = self.shuffle_local.unwrap_or(self.media.shuffle_active);
+                    self.shuffle_local = Some(!cur);
+                    effects.push(UiEffect::MediaCmd(MediaCommand::ToggleShuffle));
+                }
+                WidgetAction::MediaRepeat => {
+                    let cur = self.repeat_local.unwrap_or(self.media.repeat_mode);
+                    self.repeat_local = Some((cur + 1) % 3);
+                    effects.push(UiEffect::MediaCmd(MediaCommand::CycleRepeat));
+                }
+                WidgetAction::MediaLike => {
+                    if !self.spotify_connected || self.config.spotify_client_id.trim().is_empty() {
+                        self.settings_open = true;
+                        self.studio_tab = StudioTab::Island;
+                        self.scroll_y = 0.0;
+                    } else {
+                        self.spotify_liked_local = Some(!self.spotify_liked_local.unwrap_or(false));
+                        effects.push(UiEffect::MediaCmd(MediaCommand::ToggleLike));
+                    }
+                }
                 WidgetAction::MediaSwitch => {
                     effects.push(UiEffect::MediaCmd(MediaCommand::SwitchSession(1)))
                 }
@@ -1778,7 +1872,6 @@ impl UiState {
                     self.studio_tab = tab;
                     self.scroll_y = 0.0;
                 }
-                WidgetAction::TrimRam => effects.push(UiEffect::TrimRam),
                 WidgetAction::ResetConfig => effects.push(UiEffect::ResetConfig),
                 WidgetAction::SetTargetFpsAuto => {
                     self.config.target_fps = 0;
@@ -1937,6 +2030,14 @@ impl UiState {
                     self.edge_reveal_until = None;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::ToggleKeepExpanded => {
+                    self.config.keep_expanded = !self.config.keep_expanded;
+                    if self.config.keep_expanded {
+                        self.expanded = true;
+                        self.collapse_at = None;
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::ToggleMagneticSnap => {
                     self.config.magnetic_snap = !self.config.magnetic_snap;
                     effects.push(UiEffect::SaveConfig);
@@ -2045,6 +2146,19 @@ impl UiState {
                 WidgetAction::SetLanguage(code) => {
                     self.config.language = code.to_string();
                     effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SpotifyConnect => {
+                    effects.push(UiEffect::SpotifyConnect);
+                }
+                WidgetAction::SpotifyDisconnect => {
+                    effects.push(UiEffect::SpotifyDisconnect);
+                }
+                WidgetAction::CopySpotifyUri => {
+                    self.spotify_uri_copied_until =
+                        Some(Instant::now() + std::time::Duration::from_secs(2));
+                    effects.push(UiEffect::CopyText(
+                        crate::spotify_auth::REDIRECT_URI.to_string(),
+                    ));
                 }
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
@@ -2170,10 +2284,15 @@ impl UiState {
             self.dirty = true;
             return effects;
         }
+        if ch == '\x16' {
+            effects.push(UiEffect::PasteFocusedField);
+            return effects;
+        }
         if ch.is_control() {
             return effects;
         }
         let allowed = match field {
+            FieldId::SpotifyClientId => ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64,
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -2188,6 +2307,32 @@ impl UiState {
             self.dirty = true;
         }
         effects
+    }
+
+    #[allow(dead_code)]
+    pub fn paste_into_focused_field(&mut self, text: &str) {
+        let Some(field) = self.focused_field else {
+            return;
+        };
+        for ch in text.trim().chars() {
+            let ok = match field {
+                FieldId::SpotifyClientId => {
+                    ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64
+                }
+                FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
+                    (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
+                }
+                FieldId::LyricsOffset | FieldId::LyricsBtOffset => {
+                    (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+')
+                        && self.edit_buffer.len() < 6
+                }
+                _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
+            };
+            if ok {
+                self.edit_buffer.push(ch);
+            }
+        }
+        self.dirty = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2317,6 +2462,7 @@ impl UiState {
                 .clamp(2, 15)
                 .to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
+            FieldId::SpotifyClientId => self.config.spotify_client_id.clone(),
         }
     }
 
@@ -2429,6 +2575,9 @@ impl UiState {
                 } else {
                     changed = false;
                 }
+            }
+            FieldId::SpotifyClientId => {
+                self.config.spotify_client_id = raw;
             }
         }
         if changed {
@@ -2805,8 +2954,8 @@ impl UiState {
                 };
 
                 // Precompute exact fixed height across every real 1/2/3-sentence window of the song
-                let active_lh = (12.8 * eff_fscale * 1.15).max(14.0 * s);
-                let sub_lh = (11.0 * eff_fscale * 1.15).max(12.5 * s);
+                let active_lh = (12.8 * eff_fscale * 1.26).max(15.5 * s);
+                let sub_lh = (11.0 * eff_fscale * 1.26).max(14.0 * s);
                 let sentence_gap = 7.5 * s;
                 let fit_lim = compact_w.max(150.0 * s);
                 let reuse_pass1 = (compact_w - base_col_w).abs() < 1.0;
@@ -2867,7 +3016,9 @@ impl UiState {
                         }
                         _ => {
                             let min_h = self.compact_pill_h(s);
-                            let pad_v = if self.is_taskbar_docked() {
+                            let pad_v = if act_counts[i] >= 2 {
+                                22.0 * s
+                            } else if self.is_taskbar_docked() {
                                 16.0 * s
                             } else {
                                 18.0 * s
@@ -3198,10 +3349,10 @@ impl UiState {
         } else if has_right {
             (right_w + 28.0 * s).ceil()
         } else {
-            (120.0 * s).ceil()
+            self.compact_pill_h(s).round()
         };
 
-        self.idle_measured_w = total.clamp(84.0, 410.0);
+        self.idle_measured_w = total.clamp(self.compact_pill_h(s).round(), 410.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3218,6 +3369,9 @@ impl UiState {
         _base_w: u16,
         crisp: bool,
     ) {
+        if self.config.auto_hide_edge && !self.expand_up {
+            return;
+        }
         let s = self.config.scale.clamp(0.85, 1.25);
         let eff_fscale = fscale * s;
         let mid_y = cy + ch * 0.5;
@@ -3281,11 +3435,11 @@ impl UiState {
             if vis_lines >= 2 {
                 let t = self.lyric_anim.clamp(0.0, 1.0);
                 let ease = 1.0 - (1.0 - t).powi(3);
-                // Clip strictly inside the flat vertical region so scrolling lines NEVER poke into rounded corner arcs!
-                r.push_rect_clip(tx, cy + 10.0 * s, tw, (ch - 20.0 * s).max(1.0));
+                // Clip strictly inside the flat vertical region with comfortable descender headroom
+                r.push_rect_clip(tx, cy + 6.0 * s, tw, (ch - 12.0 * s).max(1.0));
 
-                let active_lh = (12.8 * eff_fscale * 1.15).max(14.0 * s);
-                let sub_lh = (11.0 * eff_fscale * 1.15).max(12.5 * s);
+                let active_lh = (12.8 * eff_fscale * 1.26).max(15.5 * s);
+                let sub_lh = (11.0 * eff_fscale * 1.26).max(14.0 * s);
                 let sentence_gap = 7.5 * s;
 
                 if vis_lines == 2 {
@@ -3293,7 +3447,7 @@ impl UiState {
                         .max(16.5 * s);
                     let next_h =
                         (sub_lh * self.lyric_next_sublines.clamp(1, 4) as f32).max(14.0 * s);
-                    let avail_h = (ch - 20.0 * s).max(24.0);
+                    let avail_h = (ch - 12.0 * s).max(24.0);
                     let gap = if active_h + sentence_gap + next_h > avail_h {
                         (avail_h - active_h - next_h).clamp(2.5 * s, sentence_gap)
                     } else {
@@ -3361,7 +3515,7 @@ impl UiState {
                         .max(16.5 * s);
                     let next_h =
                         (sub_lh * self.lyric_next_sublines.clamp(1, 4) as f32).max(14.0 * s);
-                    let avail_h = (ch - 20.0 * s).max(36.0);
+                    let avail_h = (ch - 12.0 * s).max(36.0);
                     let content_h = prev_h + active_h + next_h;
                     let gap = if content_h + sentence_gap * 2.0 > avail_h {
                         ((avail_h - content_h) * 0.5).clamp(2.5 * s, sentence_gap)
@@ -3517,7 +3671,7 @@ impl UiState {
             let trans = self.config.lyrics_transition.as_str();
             let base_alpha = if self.lyric_is_real { 0.96 } else { 0.72 };
 
-            r.push_rect_clip(tx, cy + 6.0 * s, tw, (ch - 12.0 * s).max(1.0));
+            r.push_rect_clip(tx, cy + 3.0 * s, tw, (ch - 6.0 * s).max(1.0));
             match trans {
                 "none" => {
                     if !self.lyric_cache_cur.lines.is_empty() {
@@ -3909,21 +4063,6 @@ impl UiState {
             );
         } else if has_right {
             draw_right_group(r, mid_x - right_total * 0.5);
-        } else {
-            let s_tr = i18n::tr(Lang::from_code(&self.config.language));
-            r.draw_text(
-                s_tr.app_name,
-                cx,
-                cy,
-                cw,
-                ch,
-                family,
-                13.0 * eff_fscale,
-                600,
-                accent,
-                TextAlign::Center,
-                crisp,
-            );
         }
     }
 
@@ -4371,9 +4510,15 @@ impl UiState {
         let art_y = cy + pad_y;
         let art_r = 14.0 * s;
         let tr = i18n::tr(Lang::from_code(&self.config.language));
-        let neutral_glass = Rgba::new(0.86, 0.90, 0.96, 1.0);
+        let panel_tint_src = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
+        let neutral_glass = Rgba::new(
+            0.76 + panel_tint_src.r * 0.24,
+            0.78 + panel_tint_src.g * 0.22,
+            0.82 + panel_tint_src.b * 0.18,
+            1.0,
+        );
 
-        // Top-right Liquid Glass utility buttons: Lock Position | Audio Output | Studio Gear
+        // Top-right Liquid Glass utility buttons: Keep Expanded | Lock Position | Audio Output | Studio Gear
         let gear_rect = RectF {
             x: cx + cw - pad_r - 27.0,
             y: art_y - 2.0,
@@ -4392,6 +4537,39 @@ impl UiState {
             w: 27.0,
             h: 27.0,
         };
+        let pin_rect = RectF {
+            x: lock_rect.x - 32.0,
+            y: art_y - 2.0,
+            w: 27.0,
+            h: 27.0,
+        };
+
+        let pin_active = self.config.keep_expanded;
+        let pin_hov = pin_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            pin_rect.x + 13.5,
+            pin_rect.y + 13.5,
+            13.5,
+            pin_hov,
+            pin_active,
+            false,
+            accent,
+        );
+        draw_pin_icon(
+            r,
+            pin_rect.x + 13.5,
+            pin_rect.y + 13.5,
+            pin_active,
+            if pin_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: pin_rect,
+            action: WidgetAction::ToggleKeepExpanded,
+        });
 
         let lock_active = self.config.lock_position;
         let lock_hov = lock_rect.contains(self.mouse_x, self.mouse_y);
@@ -4806,7 +4984,16 @@ impl UiState {
                         row_rect.w,
                         row_rect.h,
                         9.0,
-                        Rgba::new(1.0, 1.0, 1.0, if open_hov { 0.14 } else { 0.07 }),
+                        Rgba::new(1.0, 1.0, 1.0, if open_hov { 0.12 } else { 0.045 }),
+                    );
+                    r.draw_rounded_rect(
+                        row_rect.x,
+                        row_rect.y,
+                        row_rect.w,
+                        row_rect.h,
+                        9.0,
+                        1.0,
+                        Rgba::new(1.0, 1.0, 1.0, if open_hov { 0.20 } else { 0.08 }),
                     );
                     draw_folder_icon(r, row_rect.x + 14.0, row_rect.y + row_h * 0.5, accent);
                     r.draw_text(
@@ -5018,73 +5205,6 @@ impl UiState {
                 );
             }
 
-            // Row 3: App footprint, display Hz / battery & Trim RAM action pill
-            let foot_y = panel_y + panel_h - 32.0;
-            let foot_txt = if self.stats.has_battery {
-                format!(
-                    "{}: {:.1} MB  \u{00B7}  {}Hz  \u{00B7}  {}%",
-                    tr.app_name,
-                    self.hardware.app_ram_mb,
-                    self.hardware.detected_refresh_hz,
-                    self.stats.battery_percent
-                )
-            } else {
-                format!(
-                    "{}: {:.1} MB  \u{00B7}  {}Hz",
-                    tr.app_name,
-                    self.hardware.app_ram_mb,
-                    self.hardware.detected_refresh_hz
-                )
-            };
-            r.draw_text(
-                &foot_txt,
-                bar_x,
-                foot_y,
-                (bar_w - 92.0).max(80.0),
-                24.0,
-                family,
-                11.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.72),
-                TextAlign::Left,
-                crisp,
-            );
-
-            let trim_rect = RectF {
-                x: panel_x + panel_w - 96.0,
-                y: foot_y,
-                w: 82.0,
-                h: 24.0,
-            };
-            let trim_hov = trim_rect.contains(self.mouse_x, self.mouse_y);
-            r.draw_glass_pill_btn(
-                trim_rect.x,
-                trim_rect.y,
-                trim_rect.w,
-                trim_rect.h,
-                12.0,
-                trim_hov,
-                false,
-                accent,
-            );
-            r.draw_text(
-                tr.trim_ram,
-                trim_rect.x,
-                trim_rect.y,
-                trim_rect.w,
-                trim_rect.h,
-                family,
-                11.0 * fscale,
-                600,
-                accent,
-                TextAlign::Center,
-                crisp,
-            );
-            self.widgets.push(HitItem {
-                rect: trim_rect,
-                action: WidgetAction::TrimRam,
-            });
-
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::Perf);
             return;
         }
@@ -5246,7 +5366,7 @@ impl UiState {
         };
 
         // Ping-pong horizontal marquee for long song titles & artists so NOTHING EVER gets truncated with "..."!
-        let title_avail_w = (meta_w - 96.0).max(70.0);
+        let title_avail_w = (meta_w - 128.0).max(70.0);
         let title_sz = 14.2 * fscale;
         let title_sig = hash_measure_sig(title, family, title_sz, 700);
         let title_w = if self.np_title_w_sig == title_sig {
@@ -5748,38 +5868,38 @@ impl UiState {
             crisp,
         );
 
-        // Bottom controls row: Prev, Play/Pause, Next, EQ, and inline volume (all Liquid Glass!)
+        // Bottom controls row: Prev, Play/Pause, Next, Shuffle, Repeat, (Spotify Like), EQ, and inline volume
         let ctrl_y = cy + 131.0 * s + lyrics_extra_h;
         let prev_rect = RectF {
             x: cx + pad_x,
-            y: ctrl_y - 16.0,
-            w: 32.0,
-            h: 32.0,
+            y: ctrl_y - 15.0,
+            w: 30.0,
+            h: 30.0,
         };
         let play_rect = RectF {
-            x: cx + pad_x + 40.0,
-            y: ctrl_y - 18.0,
-            w: 36.0,
-            h: 36.0,
+            x: cx + pad_x + 36.0,
+            y: ctrl_y - 17.0,
+            w: 34.0,
+            h: 34.0,
         };
         let next_rect = RectF {
-            x: cx + pad_x + 84.0,
-            y: ctrl_y - 16.0,
-            w: 32.0,
-            h: 32.0,
+            x: cx + pad_x + 76.0,
+            y: ctrl_y - 15.0,
+            w: 30.0,
+            h: 30.0,
         };
 
         let prev_hov = prev_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            prev_rect.x + 16.0,
+            prev_rect.x + 15.0,
             ctrl_y,
-            16.0,
+            15.0,
             prev_hov,
             false,
             false,
             accent,
         );
-        draw_skip_icon(r, prev_rect.x + 16.0, ctrl_y, false, Rgba::new(1.0, 1.0, 1.0, 0.96));
+        draw_skip_icon(r, prev_rect.x + 15.0, ctrl_y, false, Rgba::new(1.0, 1.0, 1.0, 0.96));
         self.widgets.push(HitItem {
             rect: prev_rect,
             action: WidgetAction::MediaPrev,
@@ -5787,9 +5907,9 @@ impl UiState {
 
         let play_hov = play_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            play_rect.x + 18.0,
+            play_rect.x + 17.0,
             ctrl_y,
-            if play_hov { 19.0 } else { 18.0 },
+            if play_hov { 18.0 } else { 17.0 },
             play_hov,
             false,
             true,
@@ -5797,7 +5917,7 @@ impl UiState {
         );
         draw_play_pause_icon(
             r,
-            play_rect.x + 18.0,
+            play_rect.x + 17.0,
             ctrl_y,
             self.media.is_playing,
             Rgba::new(1.0, 1.0, 1.0, 0.98),
@@ -5809,40 +5929,148 @@ impl UiState {
 
         let next_hov = next_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            next_rect.x + 16.0,
+            next_rect.x + 15.0,
             ctrl_y,
-            16.0,
+            15.0,
             next_hov,
             false,
             false,
             accent,
         );
-        draw_skip_icon(r, next_rect.x + 16.0, ctrl_y, true, Rgba::new(1.0, 1.0, 1.0, 0.96));
+        draw_skip_icon(r, next_rect.x + 15.0, ctrl_y, true, Rgba::new(1.0, 1.0, 1.0, 0.96));
         self.widgets.push(HitItem {
             rect: next_rect,
             action: WidgetAction::MediaNext,
         });
 
-        draw_visualizer_scaled(
-            r,
-            cx + pad_x + 128.0,
-            ctrl_y,
-            1.0,
-            self.media.is_playing,
-            self.eq_phase,
-            &self.config.visualizer_style,
-            &self.viz_smooth,
-            self.spectrum_beat,
-            accent,
-        );
-
-        // Inline Volume (Liquid Glass mute button)
-        let vol_btn = RectF {
-            x: cx + cw - pad_r - 134.0,
+        // Shuffle & Repeat controls (synced with SMTC PlaybackInfo)
+        let shuf_rect = RectF {
+            x: cx + pad_x + 112.0,
             y: ctrl_y - 13.5,
             w: 27.0,
             h: 27.0,
         };
+        let shuf_active = self.shuffle_local.unwrap_or(self.media.shuffle_active);
+        let shuf_hov = shuf_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            shuf_rect.x + 13.5,
+            ctrl_y,
+            13.5,
+            shuf_hov,
+            shuf_active,
+            false,
+            accent,
+        );
+        draw_shuffle_icon(
+            r,
+            shuf_rect.x + 13.5,
+            ctrl_y,
+            if shuf_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.86)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: shuf_rect,
+            action: WidgetAction::MediaShuffle,
+        });
+
+        let rep_rect = RectF {
+            x: cx + pad_x + 144.0,
+            y: ctrl_y - 13.5,
+            w: 27.0,
+            h: 27.0,
+        };
+        let rep_mode = self.repeat_local.unwrap_or(self.media.repeat_mode);
+        let rep_active = rep_mode > 0;
+        let rep_hov = rep_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            rep_rect.x + 13.5,
+            ctrl_y,
+            13.5,
+            rep_hov,
+            rep_active,
+            false,
+            accent,
+        );
+        draw_repeat_icon(
+            r,
+            rep_rect.x + 13.5,
+            ctrl_y,
+            rep_mode,
+            if rep_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.86)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: rep_rect,
+            action: WidgetAction::MediaRepeat,
+        });
+
+        let is_spotify = self.is_spotify_active();
+        if is_spotify {
+            let like_rect = RectF {
+                x: cx + pad_x + 176.0,
+                y: ctrl_y - 13.5,
+                w: 27.0,
+                h: 27.0,
+            };
+            let liked = self
+                .spotify_liked_local
+                .or(self.media.spotify_liked)
+                .unwrap_or(false);
+            let like_hov = like_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                like_rect.x + 13.5,
+                ctrl_y,
+                13.5,
+                like_hov,
+                liked,
+                false,
+                accent,
+            );
+            draw_heart_icon(
+                r,
+                like_rect.x + 13.5,
+                ctrl_y,
+                liked,
+                if liked {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.88)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: like_rect,
+                action: WidgetAction::MediaLike,
+            });
+        }
+
+        // Inline Volume (Liquid Glass mute button)
+        let vol_btn = RectF {
+            x: cx + cw - pad_r - 122.0,
+            y: ctrl_y - 13.5,
+            w: 27.0,
+            h: 27.0,
+        };
+        let viz_x = cx + pad_x + if is_spotify { 210.0 } else { 178.0 };
+        if vol_btn.x - viz_x >= 24.0 {
+            draw_visualizer_scaled(
+                r,
+                viz_x,
+                ctrl_y,
+                1.0,
+                self.media.is_playing,
+                self.eq_phase,
+                &self.config.visualizer_style,
+                &self.viz_smooth,
+                self.spectrum_beat,
+                accent,
+            );
+        }
         let vol_hov = vol_btn.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
             vol_btn.x + 13.5,
@@ -5866,9 +6094,9 @@ impl UiState {
         });
 
         let vol_track = RectF {
-            x: vol_btn.x + 34.0,
+            x: vol_btn.x + 32.0,
             y: ctrl_y - 10.0,
-            w: 100.0,
+            w: 90.0,
             h: 20.0,
         };
         let vol_pct = if self.volume.muted {
@@ -6231,85 +6459,6 @@ impl UiState {
 
         match self.studio_tab {
             StudioTab::Engine => {
-                // Hardware Telemetry Strip (TRUE Total RAM!)
-                let strip_h = 36.0;
-                r.fill_rounded_rect(inner_x, y, row_w, strip_h, 12.0, accent.with_alpha(0.14));
-                r.draw_rounded_rect(inner_x, y, row_w, strip_h, 12.0, 1.0, accent.with_alpha(0.32));
-                let fps_label = if self.live_fps > 0 {
-                    format!("{} FPS", self.live_fps)
-                } else {
-                    match lang {
-                        Lang::Vi => "Nghỉ (0% GPU)".to_string(),
-                        Lang::Zh => "休眠 (0% GPU)".to_string(),
-                        Lang::En => "Idle (0% GPU)".to_string(),
-                    }
-                };
-                let hw_txt = format!(
-                    "{}Hz · {}  |  RAM: {:.1} MB  |  {}C · {:.0}GB",
-                    self.hardware.detected_refresh_hz,
-                    fps_label,
-                    self.hardware.app_ram_mb,
-                    self.hardware.cpu_cores,
-                    self.hardware.total_ram_gb,
-                );
-                r.draw_text(
-                    &hw_txt,
-                    inner_x + 12.0,
-                    y,
-                    row_w - 94.0,
-                    strip_h,
-                    family,
-                    11.5 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.95),
-                    TextAlign::Left,
-                    crisp,
-                );
-                let trim_btn = RectF {
-                    x: inner_x + row_w - 78.0,
-                    y: y + 6.0,
-                    w: 70.0,
-                    h: 24.0,
-                };
-                let hov = trim_btn.contains(self.mouse_x, self.mouse_y);
-                r.fill_rounded_rect(
-                    trim_btn.x,
-                    trim_btn.y,
-                    trim_btn.w,
-                    trim_btn.h,
-                    12.0,
-                    Rgba::u8(52, 211, 153, if hov { 0.36 } else { 0.22 }),
-                );
-                r.draw_rounded_rect(
-                    trim_btn.x,
-                    trim_btn.y,
-                    trim_btn.w,
-                    trim_btn.h,
-                    12.0,
-                    1.0,
-                    Rgba::u8(52, 211, 153, 0.5),
-                );
-                r.draw_text(
-                    tr.trim_ram,
-                    trim_btn.x,
-                    trim_btn.y,
-                    trim_btn.w,
-                    trim_btn.h,
-                    family,
-                    11.0 * fscale,
-                    700,
-                    Rgba::u8(167, 243, 208, 1.0),
-                    TextAlign::Center,
-                    crisp,
-                );
-                if trim_btn.y + trim_btn.h > view_y && trim_btn.y < view_y + view_h {
-                    self.widgets.push(HitItem {
-                        rect: trim_btn,
-                        action: WidgetAction::TrimRam,
-                    });
-                }
-                y += strip_h + 8.0;
-
                 // Target Refresh Rate (Hz)
                 let det = self.hardware.detected_refresh_hz;
                 let fps_sub = i18n::target_fps_sub(lang, self.config.target_fps, det);
@@ -6824,6 +6973,225 @@ impl UiState {
             }
 
             StudioTab::Island => {
+                // Spotify Login (OAuth PKCE) — pinned at the very top of Island Behavior
+                {
+                    let card_h = 122.0;
+                    if y + card_h > view_y && y < view_y + view_h {
+                        r.fill_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            14.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.08),
+                        );
+                        r.draw_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            14.0,
+                            1.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.14),
+                        );
+                        r.draw_text(
+                            tr.spotify_auth_title,
+                            inner_x + 12.0,
+                            y + 7.0,
+                            row_w - 110.0,
+                            17.0,
+                            family,
+                            12.5 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        if self.spotify_connected {
+                            let status_txt = format!("\u{25CF} {}", tr.spotify_connected);
+                            r.draw_text(
+                                &status_txt,
+                                inner_x + row_w - 102.0,
+                                y + 7.0,
+                                90.0,
+                                17.0,
+                                family,
+                                11.0 * fscale,
+                                700,
+                                accent,
+                                TextAlign::Right,
+                                crisp,
+                            );
+                        }
+                        r.draw_text(
+                            tr.spotify_step1,
+                            inner_x + 12.0,
+                            y + 26.0,
+                            row_w - 24.0,
+                            16.0,
+                            family,
+                            11.0 * fscale,
+                            base_w,
+                            Rgba::new(1.0, 1.0, 1.0, 0.72),
+                            TextAlign::Left,
+                            crisp,
+                        );
+
+                        // Redirect URI box + 1-click Copy URI button
+                        let copy_w = 82.0;
+                        let uri_w = (row_w - copy_w - 30.0).max(120.0);
+                        let uri_y = y + 45.0;
+                        r.fill_rounded_rect(
+                            inner_x + 12.0,
+                            uri_y,
+                            uri_w,
+                            22.0,
+                            7.0,
+                            Rgba::new(0.0, 0.0, 0.0, 0.24),
+                        );
+                        r.draw_text(
+                            crate::spotify_auth::REDIRECT_URI,
+                            inner_x + 19.0,
+                            uri_y,
+                            uri_w - 14.0,
+                            22.0,
+                            family,
+                            11.0 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.86),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let copy_rect = RectF {
+                            x: inner_x + row_w - copy_w - 10.0,
+                            y: uri_y,
+                            w: copy_w,
+                            h: 22.0,
+                        };
+                        let copied_active = self
+                            .spotify_uri_copied_until
+                            .is_some_and(|t| Instant::now() < t);
+                        let copy_hov = copy_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            copy_rect.x,
+                            copy_rect.y,
+                            copy_rect.w,
+                            copy_rect.h,
+                            11.0,
+                            copy_hov,
+                            copied_active,
+                            accent,
+                        );
+                        r.draw_text(
+                            if copied_active {
+                                tr.spotify_copied
+                            } else {
+                                tr.spotify_copy_uri
+                            },
+                            copy_rect.x,
+                            copy_rect.y,
+                            copy_rect.w,
+                            copy_rect.h,
+                            family,
+                            11.0 * fscale,
+                            600,
+                            if copied_active {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.92)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: copy_rect,
+                            action: WidgetAction::CopySpotifyUri,
+                        });
+
+                        // Step 2 + Client ID input + Connect/Disconnect
+                        r.draw_text(
+                            tr.spotify_step2,
+                            inner_x + 12.0,
+                            y + 71.0,
+                            row_w - 24.0,
+                            16.0,
+                            family,
+                            11.0 * fscale,
+                            base_w,
+                            Rgba::new(1.0, 1.0, 1.0, 0.72),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let btn_w = 96.0;
+                        let input_y = y + 90.0;
+                        let btn_rect = RectF {
+                            x: inner_x + row_w - btn_w - 10.0,
+                            y: input_y,
+                            w: btn_w,
+                            h: 24.0,
+                        };
+                        let id_rect = RectF {
+                            x: inner_x + 12.0,
+                            y: input_y,
+                            w: (row_w - btn_w - 30.0).max(120.0),
+                            h: 24.0,
+                        };
+                        self.draw_field_box(
+                            r,
+                            id_rect,
+                            FieldId::SpotifyClientId,
+                            "",
+                            view_y,
+                            view_h,
+                            accent,
+                            family,
+                            fscale,
+                            crisp,
+                        );
+                        let btn_hov = btn_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            btn_rect.x,
+                            btn_rect.y,
+                            btn_rect.w,
+                            btn_rect.h,
+                            11.5,
+                            btn_hov,
+                            self.spotify_connected,
+                            accent,
+                        );
+                        r.draw_text(
+                            if self.spotify_connected {
+                                tr.spotify_disconnect
+                            } else {
+                                tr.spotify_connect
+                            },
+                            btn_rect.x,
+                            btn_rect.y,
+                            btn_rect.w,
+                            btn_rect.h,
+                            family,
+                            11.0 * fscale,
+                            600,
+                            if self.spotify_connected {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.94)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: btn_rect,
+                            action: if self.spotify_connected {
+                                WidgetAction::SpotifyDisconnect
+                            } else {
+                                WidgetAction::SpotifyConnect
+                            },
+                        });
+                    }
+                    y += card_h + 8.0;
+                }
+
                 let pos = self.config.dock_position.clone();
                 y = self.draw_pills_row(
                     r,
@@ -7422,6 +7790,25 @@ impl UiState {
                     tr.auto_hide_edge_sub,
                     auto_hide_edge,
                     WidgetAction::ToggleAutoHideEdge,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let keep_expanded = self.config.keep_expanded;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.keep_expanded_title,
+                    tr.keep_expanded_sub,
+                    keep_expanded,
+                    WidgetAction::ToggleKeepExpanded,
                     accent,
                     family,
                     fscale,
@@ -8191,10 +8578,20 @@ impl UiState {
                 self.edit_buffer.clone()
             }
         } else {
-            self.read_field_text(field)
+            let val = self.read_field_text(field);
+            if field == FieldId::SpotifyClientId && val.is_empty() {
+                "Client ID".to_string()
+            } else {
+                val
+            }
         };
 
         let unit_w = if unit.is_empty() { 0.0 } else { 20.0 };
+        let align = if field == FieldId::SpotifyClientId {
+            TextAlign::Left
+        } else {
+            TextAlign::Right
+        };
         r.draw_text(
             &text,
             rect.x + 8.0,
@@ -8205,7 +8602,7 @@ impl UiState {
             12.0 * fscale,
             600,
             Rgba::new(1.0, 1.0, 1.0, 0.98),
-            TextAlign::Right,
+            align,
             crisp,
         );
         if !unit.is_empty() {
@@ -8369,6 +8766,67 @@ fn draw_lock_icon(r: &NativeRenderer, cx: f32, cy: f32, locked: bool, color: Rgb
     r.draw_line(cx - 1.2, cy - 5.2, cx + 1.2, cy - 5.2, 1.45, color);
     r.draw_line(cx + 1.2, cy - 5.2, cx + 2.6, cy - 3.6, 1.45, color);
     r.draw_line(cx + 2.6, cy - 3.6, cx + 2.6, sh_y, 1.45, color);
+}
+
+fn draw_pin_icon(r: &NativeRenderer, cx: f32, cy: f32, pinned: bool, color: Rgba) {
+    // Minimalist thumbtack / pushpin icon
+    let head_r = if pinned { 3.2 } else { 2.7 };
+    r.fill_rounded_rect(cx - head_r, cy - 5.0, head_r * 2.0, 2.2, 1.1, color);
+    r.fill_rounded_rect(cx - 2.2, cy - 2.8, 4.4, 3.4, 1.0, color);
+    r.fill_rounded_rect(cx - 4.4, cy + 0.4, 8.8, 1.8, 0.9, color);
+    r.draw_line(cx, cy + 2.2, cx, cy + 5.8, 1.5, color);
+}
+
+fn draw_shuffle_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Two crossing shuffle paths with small right arrowheads
+    r.draw_line(cx - 5.2, cy + 2.8, cx - 1.6, cy + 2.8, 1.4, color);
+    r.draw_line(cx - 1.6, cy + 2.8, cx + 1.8, cy - 2.8, 1.4, color);
+    r.draw_line(cx + 1.8, cy - 2.8, cx + 5.0, cy - 2.8, 1.4, color);
+    r.fill_triangle((cx + 3.4, cy - 4.8), (cx + 3.4, cy - 0.8), (cx + 6.0, cy - 2.8), color);
+
+    r.draw_line(cx - 5.2, cy - 2.8, cx - 1.6, cy - 2.8, 1.4, color);
+    r.draw_line(cx - 1.6, cy - 2.8, cx + 1.8, cy + 2.8, 1.4, color);
+    r.draw_line(cx + 1.8, cy + 2.8, cx + 5.0, cy + 2.8, 1.4, color);
+    r.fill_triangle((cx + 3.4, cy + 0.8), (cx + 3.4, cy + 4.8), (cx + 6.0, cy + 2.8), color);
+}
+
+fn draw_repeat_icon(r: &NativeRenderer, cx: f32, cy: f32, mode: u8, color: Rgba) {
+    // Top loop left -> right with arrowhead, bottom loop right -> left with arrowhead
+    r.draw_line(cx - 4.8, cy - 0.8, cx - 4.8, cy - 3.2, 1.4, color);
+    r.draw_line(cx - 4.8, cy - 3.2, cx + 3.8, cy - 3.2, 1.4, color);
+    r.fill_triangle((cx + 2.4, cy - 5.2), (cx + 2.4, cy - 1.2), (cx + 5.2, cy - 3.2), color);
+
+    r.draw_line(cx + 4.8, cy + 0.8, cx + 4.8, cy + 3.2, 1.4, color);
+    r.draw_line(cx + 4.8, cy + 3.2, cx - 3.8, cy + 3.2, 1.4, color);
+    r.fill_triangle((cx - 2.4, cy + 1.2), (cx - 2.4, cy + 5.2), (cx - 5.2, cy + 3.2), color);
+
+    if mode == 2 {
+        // Subtle "1" bar in center for Repeat Track
+        r.draw_line(cx, cy - 1.6, cx, cy + 1.8, 1.5, color);
+    }
+}
+
+fn draw_heart_icon(r: &NativeRenderer, cx: f32, cy: f32, filled: bool, color: Rgba) {
+    if filled {
+        r.fill_circle(cx - 2.8, cy - 1.6, 3.1, color);
+        r.fill_circle(cx + 2.8, cy - 1.6, 3.1, color);
+        r.fill_triangle(
+            (cx - 5.6, cy - 0.5),
+            (cx + 5.6, cy - 0.5),
+            (cx, cy + 5.6),
+            color,
+        );
+    } else {
+        // Crisp outline heart
+        r.draw_line(cx, cy - 1.8, cx - 2.0, cy - 4.0, 1.5, color);
+        r.draw_line(cx - 2.0, cy - 4.0, cx - 4.6, cy - 3.6, 1.5, color);
+        r.draw_line(cx - 4.6, cy - 3.6, cx - 5.6, cy - 1.0, 1.5, color);
+        r.draw_line(cx - 5.6, cy - 1.0, cx, cy + 5.0, 1.5, color);
+        r.draw_line(cx, cy - 1.8, cx + 2.0, cy - 4.0, 1.5, color);
+        r.draw_line(cx + 2.0, cy - 4.0, cx + 4.6, cy - 3.6, 1.5, color);
+        r.draw_line(cx + 4.6, cy - 3.6, cx + 5.6, cy - 1.0, 1.5, color);
+        r.draw_line(cx + 5.6, cy - 1.0, cx, cy + 5.0, 1.5, color);
+    }
 }
 
 fn draw_folder_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
@@ -9083,10 +9541,11 @@ fn draw_wrapped_block(
     if count == 1 {
         draw_line(r, &block.lines[0], block.widths[0], y, h);
     } else {
-        let line_h = (sz * 1.15).max(12.0);
+        let line_h = (sz * 1.26).max(13.5);
         let top = y + (h - line_h * count as f32) * 0.5;
         for (i, (line, &lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
-            draw_line(r, line, lw, top + line_h * i as f32, line_h);
+            // Give 4 DIP extra vertical headroom so D2D1_DRAW_TEXT_OPTIONS_CLIP never slices descenders/diacritics
+            draw_line(r, line, lw, top + line_h * i as f32 - 2.0, line_h + 4.0);
         }
     }
 }
@@ -9126,7 +9585,7 @@ fn draw_wrapped_block_karaoke(
     let line_h = if count == 1 {
         h
     } else {
-        (sz * 1.15).max(12.0)
+        (sz * 1.26).max(13.5)
     };
     let top = if count == 1 {
         y
@@ -9157,19 +9616,18 @@ fn draw_wrapped_block_karaoke(
             TextAlign::Right => x + (w - lw).max(0.0),
             TextAlign::Center => x + ((w - lw) * 0.5).max(0.0),
         };
-        let clip_y = if count == 1 { dy + 1.0 } else { dy - 1.5 };
-        let clip_h = if count == 1 {
-            (line_h - 2.0).max(1.0)
+        let (clip_y, clip_h, text_y, text_h) = if count == 1 {
+            (dy + 1.0, (line_h - 2.0).max(1.0), dy, line_h)
         } else {
-            line_h + 3.0
+            (dy - 2.0, line_h + 4.0, dy - 2.0, line_h + 4.0)
         };
         r.push_rect_clip(line_left, clip_y, sub_lit, clip_h);
         r.draw_text(
             line,
             draw_x,
-            dy,
+            text_y,
             box_w,
-            line_h,
+            text_h,
             family,
             sz,
             weight,
@@ -9511,6 +9969,7 @@ mod tests {
             tab_index: Some(0),
             tab_title: "Nếu Những Tiếc Nuối - YouTube Music".to_string(),
             video_id: Some("e5Td3zrVdX4".to_string()),
+            is_spotify_web: false,
         });
         assert_eq!(
             ui.active_song_offset_key().as_deref(),
@@ -9584,9 +10043,13 @@ mod tests {
         let hit = ui.hover_hit_rect();
         assert!(hit.y <= 0.1 && hit.h >= 14.0 && hit.w >= 140.0);
 
+        ui.media.has_session = true;
         ui.on_hover_enter();
+        // With hover_open_delay_ms > 0, Island stays tucked until expanded (skipping compact pill)
+        assert!(ui.is_edge_tucked());
+        ui.expanded = true;
         assert!(!ui.is_edge_tucked());
-        // Once revealed (pill at y=12, h=36), top-edge cursor (y=4) MUST stay inside hover_hit_rect
+        // Once revealed (e.g. expanded at y=12, h=164), top-edge cursor (y=4) MUST stay inside hover_hit_rect
         // so holding the cursor at the top monitor bezel never oscillates open/closed!
         ui.capsule_rect = RectF {
             x: ui.target_x(210.0),
@@ -9599,6 +10062,47 @@ mod tests {
         assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 4.0));
         assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 30.0));
         assert!(!revealed_hit.contains(ui.capsule_rect.x + 105.0, 56.0));
+    }
+
+    #[test]
+    fn auto_hide_edge_skips_idle_rustamic_pill() {
+        let cfg = AppConfig {
+            auto_hide_edge: true,
+            instant_collapse: true,
+            show_clock: false,
+            show_battery: false,
+            show_sys_stats: false,
+            show_media_in_idle: false,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.set_anchor(false, 1);
+        // Stays tucked on hover until expanded, even when media is active
+        ui.on_hover_enter();
+        assert!(ui.is_edge_tucked());
+        ui.media.has_session = true;
+        assert!(ui.is_edge_tucked());
+        ui.media.has_session = false;
+        ui.expanded = true;
+        assert!(!ui.is_edge_tucked());
+        // Collapsing tucks straight back to top edge without lingering on any compact pill
+        ui.on_hover_leave();
+        assert!(!ui.expanded);
+        assert!(ui.is_edge_tucked());
+
+        // When auto_hide_edge is off and nothing is shown in idle, target_size() is a clean circle
+        ui.config.auto_hide_edge = false;
+        let (cw, ch, cr) = ui.target_size();
+        assert!((cw - ch).abs() < 0.01);
+        assert!((cr - ch * 0.5).abs() < 0.01);
     }
 
     #[test]
@@ -9616,5 +10120,64 @@ mod tests {
         assert_eq!(free.preset, None);
         assert!((free.left - 420.0).abs() < 0.01);
         assert!((free.top - 360.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn keep_expanded_prevents_auto_collapse_on_leave_and_tick() {
+        let cfg = AppConfig {
+            keep_expanded: true,
+            instant_collapse: true,
+            auto_collapse_ms: 500,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        assert!(ui.expanded);
+        ui.on_hover_enter();
+        ui.on_hover_leave();
+        assert!(ui.expanded);
+        ui.collapse_at = Some(Instant::now() - std::time::Duration::from_secs(1));
+        ui.tick(1.0 / 60.0);
+        assert!(ui.expanded);
+    }
+
+    #[test]
+    fn two_subline_compact_lyric_pill_has_descender_clearance() {
+        let cfg = AppConfig {
+            show_lyrics: true,
+            lyrics_idle_lines: 1,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.media.has_session = true;
+        ui.media.is_playing = true;
+        ui.media.title = "Song".to_string();
+        ui.media.artist = "Artist".to_string();
+        ui.lyrics.track_key = "Song|Artist".to_string();
+        ui.lyrics.status = LyricStatus::Ready;
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 1.0,
+            text: "Nếu lời nói mày không thể giữ thì còn giá trị gì lời thề?".to_string(),
+        });
+        ui.lyric_is_real = true;
+        ui.lyric_active_sublines = 2;
+        let (_w, h, _r) = ui.target_size();
+        // 2 * 16.128 + 22.0 = ~54 DIP (ample room for Vietnamese descenders & dot-below diacritics)
+        assert!(h >= 52.0, "expected >= 52.0 DIP for 2-subline lyric pill, got {h}");
     }
 }

@@ -59,6 +59,7 @@ pub struct AppConfig {
     pub ctrl_click_through: bool,     // hold Ctrl while hovering to pass clicks through Island
     pub show_system_huds: bool,       // CapsLock/NumLock, laptop brightness, USB/Bluetooth device HUDs
     pub lock_position: bool,          // lock Island position in place (prevent accidental drag-move)
+    pub keep_expanded: bool,          // keep Dynamic Island pinned in expanded view until toggled off
     pub auto_hide_edge: bool,         // auto-tuck pill into top screen edge when idle, reveal on hover
     pub magnetic_snap: bool,          // magnetically snap pill to top-center/corners/edges while dragging
     pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
@@ -91,6 +92,7 @@ pub struct AppConfig {
     pub notif_duration_ms: u32,     // 2000..15000ms auto-dismiss delay for notifications
     pub start_with_windows: bool,   // launch automatically on Windows login
     pub language: String,           // "en" | "vi" | "zh"
+    pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -140,6 +142,7 @@ impl Default for AppConfig {
             ctrl_click_through: true,
             show_system_huds: true,
             lock_position: false,
+            keep_expanded: false,
             auto_hide_edge: false,
             magnetic_snap: true,
             pinned_files: Vec::new(),
@@ -171,6 +174,7 @@ impl Default for AppConfig {
             notif_duration_ms: 5000,
             start_with_windows: false,
             language: "en".to_string(),
+            spotify_client_id: String::new(),
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),
@@ -204,7 +208,7 @@ impl Default for AppConfig {
     }
 }
 
-fn config_file_path() -> &'static Path {
+pub fn config_file_path() -> &'static Path {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(build_config_file_path)
 }
