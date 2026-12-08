@@ -222,6 +222,7 @@ Huge thanks to everyone who reported bugs and suggested features (see full detai
 Huge thanks to everyone who has supported **Rustamic** with a donation — your support keeps this project going! ❤️
 
 - **NGUYEN NAM KHANH**
+- **NGUYEN DAC TOAN THANG**
 
 ---
 
