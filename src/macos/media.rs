@@ -25,6 +25,7 @@ pub struct MediaInfo {
     pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
     pub thumbnail_id: u64,
     pub browser_tab_hint: Option<crate::notifications::BrowserTabHint>,
+    pub spotify_liked: Option<bool>,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -42,6 +43,7 @@ impl PartialEq for MediaInfo {
             && self.duration_secs == other.duration_secs
             && (self.playback_rate - other.playback_rate).abs() < 0.001
             && self.thumbnail_id == other.thumbnail_id
+            && self.spotify_liked == other.spotify_liked
             && self.session_index == other.session_index
             && self.session_count == other.session_count
     }
@@ -64,6 +66,7 @@ pub enum MediaCommand {
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    ToggleLike,
 }
 
 enum MediaMsg {
@@ -554,7 +557,7 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
                 MediaCommand::Next => vec!["next-track".to_string()],
                 MediaCommand::Previous => vec!["previous-track".to_string()],
                 MediaCommand::Seek(pos) => vec!["seek".to_string(), format!("{:.2}", pos.max(0.0))],
-                MediaCommand::SwitchSession(_) => return,
+                MediaCommand::SwitchSession(_) | MediaCommand::ToggleLike => return,
             };
             let _ = Command::new(bin).args(&args).status();
             return;
@@ -576,7 +579,7 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
         MediaCommand::Seek(pos) => {
             format!(r#"tell application "{app}" to set player position to {:.2}"#, pos.max(0.0))
         }
-        MediaCommand::SwitchSession(_) => return,
+        MediaCommand::SwitchSession(_) | MediaCommand::ToggleLike => return,
     };
     let _ = run_osascript(&script);
 }
@@ -677,6 +680,7 @@ fn run_media_loop(
                 thumbnail_bytes,
                 thumbnail_id,
                 browser_tab_hint: tab_hint,
+                spotify_liked: None,
                 session_index: last_idx,
                 session_count: last_sessions.len(),
             }

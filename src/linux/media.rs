@@ -26,6 +26,7 @@ pub struct MediaInfo {
     pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
     pub thumbnail_id: u64,
     pub browser_tab_hint: Option<crate::notifications::BrowserTabHint>,
+    pub spotify_liked: Option<bool>,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -43,6 +44,7 @@ impl PartialEq for MediaInfo {
             && self.duration_secs == other.duration_secs
             && (self.playback_rate - other.playback_rate).abs() < 0.001
             && self.thumbnail_id == other.thumbnail_id
+            && self.spotify_liked == other.spotify_liked
             && self.session_index == other.session_index
             && self.session_count == other.session_count
     }
@@ -65,6 +67,7 @@ pub enum MediaCommand {
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    ToggleLike,
 }
 
 enum MediaMsg {
@@ -665,6 +668,7 @@ fn execute_mpris_cmd(
                 }
             }
         }
+        MediaCommand::ToggleLike => {}
     }
 }
 
@@ -815,6 +819,7 @@ pub fn start_media_service(
                                     thumbnail_bytes: None,
                                     thumbnail_id: g.thumbnail_id,
                                     browser_tab_hint: None,
+                                    spotify_liked: None,
                                     session_index: idx,
                                     session_count: players.len(),
                                 };
@@ -880,6 +885,7 @@ pub fn start_media_service(
                             thumbnail_bytes: fresh_thumb,
                             thumbnail_id: cached_art_id,
                             browser_tab_hint: None,
+                            spotify_liked: None,
                             session_index: idx,
                             session_count: players.len(),
                         };

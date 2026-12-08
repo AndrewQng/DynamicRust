@@ -48,6 +48,7 @@ pub struct MediaInfo {
     pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
     pub thumbnail_id: u64,
     pub browser_tab_hint: Option<crate::notifications::BrowserTabHint>,
+    pub spotify_liked: Option<bool>,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -65,6 +66,7 @@ impl PartialEq for MediaInfo {
             && self.duration_secs == other.duration_secs
             && (self.playback_rate - other.playback_rate).abs() < 0.001
             && self.thumbnail_id == other.thumbnail_id
+            && self.spotify_liked == other.spotify_liked
             && self.session_index == other.session_index
             && self.session_count == other.session_count
     }
@@ -88,6 +90,7 @@ pub enum MediaCommand {
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    ToggleLike,
 }
 
 enum MediaMsg {
@@ -273,6 +276,7 @@ fn detect_youtube_window_fallback() -> Option<MediaInfo> {
         thumbnail_bytes: None,
         thumbnail_id: 0,
         browser_tab_hint: None,
+        spotify_liked: None,
         session_index: 0,
         session_count: 1,
     })
@@ -916,7 +920,7 @@ fn execute_command(
                                 }
                             }
                         }
-                        MediaCommand::SwitchSession(_) => {}
+                        MediaCommand::SwitchSession(_) | MediaCommand::ToggleLike => {}
                     }
                 }
             }
@@ -939,7 +943,9 @@ fn execute_command(
 #[derive(Debug, Clone)]
 struct AppleMusicSyncState {
     track_key: String,
+    track_started_at: Instant,
     last_uia_pos: Option<f64>,
+    prev_poll_at: Option<Instant>,
     anchor_pos: f64,
     anchor_at: Instant,
     duration_secs: f64,
@@ -951,7 +957,9 @@ impl AppleMusicSyncState {
     fn new(now: Instant) -> Self {
         Self {
             track_key: String::new(),
+            track_started_at: now,
             last_uia_pos: None,
+            prev_poll_at: None,
             anchor_pos: 0.0,
             anchor_at: now,
             duration_secs: 0.0,
@@ -962,7 +970,9 @@ impl AppleMusicSyncState {
 
     fn reset(&mut self, track_key: String, dur_secs: f64, is_playing: bool, now: Instant) {
         self.track_key = track_key;
+        self.track_started_at = now;
         self.last_uia_pos = None;
+        self.prev_poll_at = None;
         self.anchor_pos = 0.0;
         self.anchor_at = now;
         self.duration_secs = dur_secs.max(0.0);
@@ -1012,16 +1022,37 @@ impl AppleMusicSyncState {
             };
 
             if let Some(pos) = sample_pos {
-                let step_changed = self
-                    .last_uia_pos
-                    .map(|prev| (pos - prev).abs() >= 0.5)
-                    .unwrap_or(true);
-                let big_drift = (pos - predicted).abs() >= 1.8;
-                if step_changed || big_drift {
-                    self.anchor_pos = pos;
+                let is_integer_tick = pos.fract().abs() < 0.01;
+                let est_pos = if is_integer_tick && is_playing {
+                    if self.last_uia_pos.is_none() {
+                        if pos > 0.0 { pos + 0.35 } else { 0.0 }
+                    } else {
+                        let poll_half_lag = self
+                            .prev_poll_at
+                            .map(|t| now.duration_since(t).as_secs_f64().min(0.6) * 0.5)
+                            .unwrap_or(0.2);
+                        pos + poll_half_lag
+                    }
+                } else {
+                    pos
+                };
+                let est_pos = if self.duration_secs > 0.0 {
+                    est_pos.min(self.duration_secs)
+                } else {
+                    est_pos
+                };
+
+                let big_drift = (est_pos - predicted).abs() >= 1.5;
+                if self.last_uia_pos.is_none() || big_drift || !is_playing {
+                    self.anchor_pos = est_pos;
                     self.anchor_at = now;
-                    self.last_uia_pos = Some(pos);
+                } else if est_pos > predicted + 0.20 {
+                    // Blend smoothly forward without ever snapping backwards on integer-second UIA ticks
+                    self.anchor_pos = predicted + (est_pos - predicted) * 0.5;
+                    self.anchor_at = now;
                 }
+                self.last_uia_pos = Some(pos);
+                self.prev_poll_at = Some(now);
             }
         }
 
@@ -1169,6 +1200,7 @@ fn spawn_media_thread(
             let mut cached_tab_hint: Option<crate::notifications::BrowserTabHint> = None;
             let mut tab_hint_attempts: u8 = 0;
             let mut am_sync = AppleMusicSyncState::new(Instant::now());
+            let mut spotify_liked_override: Option<(String, bool)> = None;
 
             loop {
                 if manager.is_none() {
@@ -1187,7 +1219,15 @@ fn spawn_media_thread(
                 let mut handle_msg = |msg: MediaMsg,
                                       mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>,
                                       pinned: &mut Option<String>,
-                                      active_id: Option<&str>| match msg {
+                                      active_id: Option<&str>,
+                                      track_key: &str,
+                                      liked_ov: &mut Option<(String, bool)>| match msg {
+                    MediaMsg::Cmd(MediaCommand::ToggleLike) => {
+                        if let Some(liked) = crate::notifications::toggle_spotify_like_uia() {
+                            *liked_ov = Some((track_key.to_string(), liked));
+                        }
+                        had_smtc_event = true;
+                    }
                     MediaMsg::Cmd(cmd) => {
                         execute_command(cmd, mgr, pinned, active_id);
                         had_command = true;
@@ -1204,10 +1244,24 @@ fn spawn_media_thread(
                 };
 
                 if let Some(msg) = pending_msg.take() {
-                    handle_msg(msg, &manager, &mut pinned_app_id, active_app_id.as_deref());
+                    handle_msg(
+                        msg,
+                        &manager,
+                        &mut pinned_app_id,
+                        active_app_id.as_deref(),
+                        &cached_track_key,
+                        &mut spotify_liked_override,
+                    );
                 }
                 while let Ok(msg) = rx.try_recv() {
-                    handle_msg(msg, &manager, &mut pinned_app_id, active_app_id.as_deref());
+                    handle_msg(
+                        msg,
+                        &manager,
+                        &mut pinned_app_id,
+                        active_app_id.as_deref(),
+                        &cached_track_key,
+                        &mut spotify_liked_override,
+                    );
                 }
                 if had_command {
                     std::thread::sleep(Duration::from_millis(45));
@@ -1577,16 +1631,22 @@ fn spawn_media_thread(
                                             if !next_info.has_valid_position
                                                 || next_info.duration_secs <= 0.0
                                             {
+                                                let poll_interval = if am_sync
+                                                    .track_started_at
+                                                    .elapsed()
+                                                    < Duration::from_millis(2500)
+                                                {
+                                                    Duration::from_millis(250)
+                                                } else {
+                                                    Duration::from_millis(850)
+                                                };
                                                 let poll_due = track_changed
                                                     || props_changed
                                                     || had_command
                                                     || (next_info.is_playing
                                                         && am_sync
                                                             .last_uia_poll
-                                                            .map(|t| {
-                                                                t.elapsed()
-                                                                    >= Duration::from_millis(450)
-                                                            })
+                                                            .map(|t| t.elapsed() >= poll_interval)
                                                             .unwrap_or(true));
                                                 let uia_sample = if poll_due {
                                                     am_sync.last_uia_poll = Some(now_inst);
@@ -1670,6 +1730,18 @@ fn spawn_media_thread(
                                         }
                                         next_info.thumbnail_bytes = fresh_thumb;
                                         next_info.thumbnail_id = thumb_tracker.current_id;
+                                        if track_changed {
+                                            spotify_liked_override = None;
+                                        }
+                                        next_info.spotify_liked = spotify_liked_override
+                                            .as_ref()
+                                            .and_then(|(k, liked)| {
+                                                if k == &cached_track_key {
+                                                    Some(*liked)
+                                                } else {
+                                                    None
+                                                }
+                                            });
 
                                         // Maintain the single-track PlayingMusicGuard ONLY for actively
                                         // playing real browser music; only clear THIS browser's guard
@@ -1786,6 +1858,7 @@ fn spawn_media_thread(
                             || guard.duration_secs != next_info.duration_secs
                             || (guard.effective_rate() - next_info.effective_rate()).abs() > 0.005
                             || guard.thumbnail_id != next_info.thumbnail_id
+                            || guard.spotify_liked != next_info.spotify_liked
                             || guard.browser_tab_hint != next_info.browser_tab_hint
                             || guard.session_index != next_info.session_index
                             || guard.session_count != next_info.session_count;
@@ -2108,7 +2181,7 @@ mod tests {
         let mut st = AppleMusicSyncState::new(t0);
         st.reset("Song|Artist".to_string(), 0.0, true, t0);
 
-        // First UIA sample at 12s / 210s anchors immediately
+        // First UIA sample at 12s / 210s applies +0.35s midpoint offset to eliminate integer-truncation lag
         let (p1, at1, d1) = st.update(
             t0 + Duration::from_millis(200),
             true,
@@ -2119,11 +2192,11 @@ mod tests {
                 progress_ratio: None,
             }),
         );
-        assert_eq!(p1, 12.0);
+        assert!((p1 - 12.35).abs() < 0.01);
         assert_eq!(at1, t0 + Duration::from_millis(200));
         assert_eq!(d1, 210.0);
 
-        // Same UIA integer second 450ms later must NOT snap anchor backwards!
+        // Same UIA integer second 450ms later must NEVER snap anchor backwards!
         let (p2, at2, _) = st.update(
             t0 + Duration::from_millis(650),
             true,
@@ -2134,11 +2207,11 @@ mod tests {
                 progress_ratio: None,
             }),
         );
-        assert_eq!(p2, 12.0);
+        assert_eq!(p2, p1);
         assert_eq!(at2, at1);
 
-        // Next integer second (13s) updates anchor cleanly
-        let (p3, at3, _) = st.update(
+        // Next integer second (13s) stays monotonic (no backward jump)
+        let (p3, _, _) = st.update(
             t0 + Duration::from_millis(1200),
             true,
             1.0,
@@ -2148,11 +2221,24 @@ mod tests {
                 progress_ratio: None,
             }),
         );
-        assert_eq!(p3, 13.0);
-        assert_eq!(at3, t0 + Duration::from_millis(1200));
+        assert!(p3 >= p2);
 
-        // Window minimized (UIA = None) + paused after 2s freezes at ~15s cleanly
-        let (p4, _, _) = st.update(t0 + Duration::from_millis(3200), false, 1.0, None);
-        assert!((p4 - 15.0).abs() < 0.05);
+        // User seek (>= 1.5s jump) snaps immediately
+        let (p_seek, at_seek, _) = st.update(
+            t0 + Duration::from_millis(2000),
+            true,
+            1.0,
+            Some(AppleMusicTimeline {
+                position_secs: 45.0,
+                duration_secs: 210.0,
+                progress_ratio: None,
+            }),
+        );
+        assert!((45.0..=45.5).contains(&p_seek));
+        assert_eq!(at_seek, t0 + Duration::from_millis(2000));
+
+        // Window minimized (UIA = None) + paused after 1.5s freezes at ~46.5s cleanly
+        let (p4, _, _) = st.update(t0 + Duration::from_millis(3500), false, 1.0, None);
+        assert!((p4 - (p_seek + 1.5)).abs() < 0.05);
     }
 }

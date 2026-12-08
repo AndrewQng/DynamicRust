@@ -24,12 +24,13 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
     IUIAutomationCondition, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    TreeScope_Descendants, TreeScope_Element, UIA_AutomationIdPropertyId,
-    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
-    UIA_RangeValuePatternId, UIA_SelectionItemPatternId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_ValuePatternId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, ToggleState_On, TreeScope_Descendants, TreeScope_Element,
+    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId,
+    UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId, UIA_RangeValuePatternId,
+    UIA_SelectionItemPatternId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
@@ -2240,6 +2241,125 @@ pub fn read_apple_music_uia_timeline() -> Option<AppleMusicTimeline> {
 /// WinRT SMTC `TryChangePlaybackPositionAsync` is ignored by Apple Music.
 pub fn seek_apple_music_uia(secs: f64, duration_hint: f64) -> bool {
     APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().seek(secs, duration_hint))
+}
+
+/// Finds the running Spotify Desktop window without stealing focus and toggles the current
+/// track's Like / Save to Your Library button via Win32 UI Automation.
+/// Returns `Some(true)` if the track is now liked/saved, `Some(false)` if unliked, or `None`
+/// if Spotify's button could not be located.
+pub fn toggle_spotify_like_uia() -> Option<bool> {
+    struct SpotifyHwndSearch {
+        own_pid: u32,
+        hwnd: Option<HWND>,
+    }
+    unsafe extern "system" fn find_spotify_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut SpotifyHwndSearch);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        if let Some(exe) = window_exe_name(hwnd) {
+            if exe == "spotify.exe" && GetWindowTextLengthW(hwnd) > 0 {
+                ctx.hwnd = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut search = SpotifyHwndSearch {
+        own_pid: unsafe { GetCurrentProcessId() },
+        hwnd: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(find_spotify_cb), LPARAM(&mut search as *mut _ as isize));
+    }
+    let hwnd = search.hwnd?;
+
+    unsafe {
+        let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let res = (|| -> Option<bool> {
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                    .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                    .ok()?;
+            let root = uia.ElementFromHandle(hwnd).ok()?;
+            let btn_val = VARIANT::from(UIA_ButtonControlTypeId.0);
+            let btn_cond = uia
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &btn_val)
+                .ok()?;
+            let arr = root.FindAll(TreeScope_Descendants, &btn_cond).ok()?;
+            let len = arr.Length().ok()?;
+
+            for i in 0..len.min(256) {
+                let Ok(el) = arr.GetElement(i) else { continue };
+                let name = el
+                    .CurrentName()
+                    .map(|s| s.to_string().to_lowercase())
+                    .unwrap_or_default();
+                let aid = el
+                    .CurrentAutomationId()
+                    .map(|s| s.to_string().to_lowercase())
+                    .unwrap_or_default();
+
+                let is_save = name.contains("save to your library")
+                    || name.contains("add to liked")
+                    || name.contains("save to liked")
+                    || name.contains("lưu vào thư viện")
+                    || name.contains("thêm vào bài hát đã thích")
+                    || name == "like"
+                    || name.contains("like song");
+                let is_remove = name.contains("remove from your library")
+                    || name.contains("remove from liked")
+                    || name.contains("saved to your library")
+                    || name.contains("xóa khỏi thư viện")
+                    || name.contains("gỡ khỏi thư viện")
+                    || name.contains("xóa khỏi bài hát đã thích")
+                    || name == "unlike";
+                let is_aid = aid.contains("add-button")
+                    || aid.contains("like-button")
+                    || aid.contains("heart");
+
+                if !is_save && !is_remove && !is_aid {
+                    continue;
+                }
+
+                if let Ok(tog) =
+                    el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                {
+                    let was_on = tog
+                        .CurrentToggleState()
+                        .map(|s| s == ToggleState_On)
+                        .unwrap_or(is_remove);
+                    if tog.Toggle().is_ok() {
+                        return Some(!was_on);
+                    }
+                }
+                if let Ok(inv) =
+                    el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                {
+                    if inv.Invoke().is_ok() {
+                        return if is_save {
+                            Some(true)
+                        } else if is_remove {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+            None
+        })();
+        if com_ok {
+            CoUninitialize();
+        }
+        res
+    }
 }
 
 #[cfg(test)]

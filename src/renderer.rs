@@ -1707,11 +1707,11 @@ impl NativeRenderer {
             } else {
                 let h = if hovered { 0.11 } else { 0.0 };
                 (
-                    Rgba::new(1.0, 1.0, 1.0, 0.22 + h),
-                    Rgba::new(1.0, 1.0, 1.0, 0.11 + h * 0.7),
-                    Rgba::new(1.0, 1.0, 1.0, 0.06 + h * 0.5),
-                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.52 } else { 0.34 }),
-                    Rgba::new(1.0, 1.0, 1.0, 0.10),
+                    Rgba::new(1.0, 1.0, 1.0, 0.14 + h),
+                    Rgba::new(1.0, 1.0, 1.0, 0.07 + h * 0.6),
+                    Rgba::new(1.0, 1.0, 1.0, 0.04 + h * 0.4),
+                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.44 } else { 0.24 }),
+                    Rgba::new(1.0, 1.0, 1.0, 0.07),
                 )
             };
 
@@ -1794,10 +1794,10 @@ impl NativeRenderer {
             } else {
                 let hv = if hovered { 0.10 } else { 0.0 };
                 (
-                    Rgba::new(1.0, 1.0, 1.0, 0.18 + hv),
-                    Rgba::new(1.0, 1.0, 1.0, 0.07 + hv * 0.6),
-                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.44 } else { 0.28 }),
-                    Rgba::new(1.0, 1.0, 1.0, 0.10),
+                    Rgba::new(1.0, 1.0, 1.0, 0.12 + hv),
+                    Rgba::new(1.0, 1.0, 1.0, 0.04 + hv * 0.6),
+                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.38 } else { 0.20 }),
+                    Rgba::new(1.0, 1.0, 1.0, 0.07),
                 )
             };
             let fill_b = self.make_linear_brush(&[
@@ -1880,13 +1880,13 @@ impl NativeRenderer {
                         0.72 + tint.r * 0.28,
                         0.76 + tint.g * 0.24,
                         0.82 + tint.b * 0.18,
-                        0.15 + 0.05 * spec,
+                        0.06 + 0.02 * spec,
                     )
                     .to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 0.48,
-                    color: Rgba::new(tint.r * 0.18, tint.g * 0.18, tint.b * 0.22, 0.22).to_d2d(),
+                    color: Rgba::new(tint.r * 0.22, tint.g * 0.22, tint.b * 0.26, 0.08).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
@@ -1894,7 +1894,7 @@ impl NativeRenderer {
                         0.50 + tint.r * 0.50,
                         0.55 + tint.g * 0.45,
                         0.62 + tint.b * 0.38,
-                        0.11 + 0.04 * spec,
+                        0.05 + 0.02 * spec,
                     )
                     .to_d2d(),
                 },
@@ -1902,11 +1902,11 @@ impl NativeRenderer {
             let sheen = self.make_radial_brush(&[
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.22 * spec).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.10 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 0.55,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.06 * spec).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.03 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
@@ -1916,7 +1916,7 @@ impl NativeRenderer {
             let caustic = self.make_radial_brush(&[
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: tint.with_alpha(0.18 * (0.4 + 0.6 * spec)).to_d2d(),
+                    color: tint.with_alpha(0.10 * (0.4 + 0.6 * spec)).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
@@ -1926,7 +1926,7 @@ impl NativeRenderer {
             let bevel = self.make_linear_brush(&[
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.22 * spec).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.10 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 0.35,
@@ -1934,25 +1934,25 @@ impl NativeRenderer {
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: Rgba::new(0.0, 0.0, 0.0, 0.12).to_d2d(),
+                    color: Rgba::new(0.0, 0.0, 0.0, 0.05).to_d2d(),
                 },
             ]);
             let rim = self.make_linear_brush(&[
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.16 + 0.36 * spec).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.09 + 0.18 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 0.45,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.08 + 0.06 * spec).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.04 + 0.03 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 0.80,
-                    color: tint.with_alpha(0.12 + 0.18 * spec).to_d2d(),
+                    color: tint.with_alpha(0.07 + 0.10 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.14 + 0.22 * spec).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.08 + 0.12 * spec).to_d2d(),
                 },
             ]);
             self.glass_panel_brushes = Some(GlassPanelCache {
