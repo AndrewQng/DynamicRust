@@ -470,12 +470,23 @@ impl UiState {
         self.config.island_shape == "notch" && !self.expand_up
     }
 
-    /// True when the compact pill would otherwise fall back to the standalone `"Rustamic"` brand
-    /// pill (no active media session, no lyric pill, and no right-side compact widgets).
+    /// True when the compact pill would otherwise fall back to the empty/idle state
+    /// (no visible media in idle, no lyric pill, and no right-side compact widgets).
     fn is_idle_brand_pill(&self) -> bool {
-        !self.media.has_session
+        !(self.config.show_media_in_idle && self.media.has_session)
             && !self.is_lyric_pill_active()
             && self.idle_metrics.right_total <= 0.5
+    }
+
+    fn is_spotify_active(&self) -> bool {
+        self.media.has_session
+            && !self.media.is_apple_music
+            && (self.media.app_name.eq_ignore_ascii_case("Spotify")
+                || self
+                    .media
+                    .browser_tab_hint
+                    .as_ref()
+                    .is_some_and(|h| h.is_spotify_web))
     }
 
     /// True when "Auto-Hide at Top Edge" is active and the Island should tuck into a slim edge lip
@@ -1081,10 +1092,13 @@ impl UiState {
                 h.min(CANVAS_H - 20.0),
                 r,
             )
+        } else if self.is_idle_brand_pill() {
+            let h = self.compact_pill_h(scale).round();
+            (h, h, h * 0.5)
         } else {
             // idle_measured_w already includes exact `scale`!
             let h = self.compact_pill_h(scale).round();
-            (self.idle_measured_w.clamp(92.0, 420.0), h, h * 0.5)
+            (self.idle_measured_w.clamp(h, 420.0), h, h * 0.5)
         }
     }
 
@@ -3249,10 +3263,10 @@ impl UiState {
         } else if has_right {
             (right_w + 28.0 * s).ceil()
         } else {
-            (120.0 * s).ceil()
+            self.compact_pill_h(s).round()
         };
 
-        self.idle_measured_w = total.clamp(84.0, 410.0);
+        self.idle_measured_w = total.clamp(self.compact_pill_h(s).round(), 410.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3960,21 +3974,6 @@ impl UiState {
             );
         } else if has_right {
             draw_right_group(r, mid_x - right_total * 0.5);
-        } else if !self.config.auto_hide_edge || self.expand_up {
-            let s_tr = i18n::tr(Lang::from_code(&self.config.language));
-            r.draw_text(
-                s_tr.app_name,
-                cx,
-                cy,
-                cw,
-                ch,
-                family,
-                13.0 * eff_fscale,
-                600,
-                accent,
-                TextAlign::Center,
-                crisp,
-            );
         }
     }
 
@@ -5922,8 +5921,7 @@ impl UiState {
             action: WidgetAction::MediaNext,
         });
 
-        let is_spotify =
-            self.media.has_session && self.media.app_name.eq_ignore_ascii_case("Spotify");
+        let is_spotify = self.is_spotify_active();
         if is_spotify {
             let like_rect = RectF {
                 x: cx + pad_x + 122.0,
@@ -9701,6 +9699,7 @@ mod tests {
             tab_index: Some(0),
             tab_title: "Nếu Những Tiếc Nuối - YouTube Music".to_string(),
             video_id: Some("e5Td3zrVdX4".to_string()),
+            is_spotify_web: false,
         });
         assert_eq!(
             ui.active_song_offset_key().as_deref(),
@@ -9800,6 +9799,7 @@ mod tests {
             show_clock: false,
             show_battery: false,
             show_sys_stats: false,
+            show_media_in_idle: false,
             ..Default::default()
         };
         let hw = HardwareProfile {
@@ -9815,12 +9815,23 @@ mod tests {
         // Idle with no media/widgets: stays tucked even on hover until expanded
         ui.on_hover_enter();
         assert!(ui.is_edge_tucked());
+        // Even with an active media session, turning off show_media_in_idle keeps it tucked!
+        ui.media.has_session = true;
+        assert!(ui.is_idle_brand_pill());
+        assert!(ui.is_edge_tucked());
+        ui.media.has_session = false;
         ui.expanded = true;
         assert!(!ui.is_edge_tucked());
-        // Collapsing tucks straight back to top edge without lingering on the "Rustamic" pill
+        // Collapsing tucks straight back to top edge without lingering on the idle pill
         ui.on_hover_leave();
         assert!(!ui.expanded);
         assert!(ui.is_edge_tucked());
+
+        // When auto_hide_edge is off and nothing is shown in idle, target_size() is a clean circle
+        ui.config.auto_hide_edge = false;
+        let (cw, ch, cr) = ui.target_size();
+        assert!((cw - ch).abs() < 0.01);
+        assert!((cr - ch * 0.5).abs() < 0.01);
     }
 
     #[test]

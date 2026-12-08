@@ -38,6 +38,7 @@ pub struct BrowserTabHint {
     pub tab_index: Option<usize>,
     pub tab_title: String,
     pub video_id: Option<String>,
+    pub is_spotify_web: bool,
 }
 
 fn sanitize_notif_text(raw: &str, max_chars: usize) -> String {

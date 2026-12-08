@@ -658,6 +658,7 @@ fn run_media_loop(
                     tab_index: None,
                     tab_title: active.tab_title.clone(),
                     video_id: None,
+                    is_spotify_web: false,
                 })
             } else {
                 None

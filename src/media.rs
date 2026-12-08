@@ -1223,7 +1223,9 @@ fn spawn_media_thread(
                                       track_key: &str,
                                       liked_ov: &mut Option<(String, bool)>| match msg {
                     MediaMsg::Cmd(MediaCommand::ToggleLike) => {
-                        if let Some(liked) = crate::notifications::toggle_spotify_like_uia() {
+                        if let Some(liked) =
+                            crate::notifications::toggle_spotify_like_uia(cached_tab_hint.as_ref())
+                        {
                             *liked_ov = Some((track_key.to_string(), liked));
                         }
                         had_smtc_event = true;

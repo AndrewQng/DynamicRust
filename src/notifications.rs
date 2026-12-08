@@ -773,6 +773,8 @@ pub struct BrowserTabHint {
     /// Optional 11-char YouTube / YouTube Music video ID read from the active browser address bar
     /// (used for privacy-preserving SponsorBlock intro-offset alignment on Official MVs).
     pub video_id: Option<String>,
+    /// True when the matched browser tab is Spotify Web (`open.spotify.com`).
+    pub is_spotify_web: bool,
 }
 
 /// Extracts an 11-character YouTube / YouTube Music video ID from a browser address-bar URL
@@ -1184,11 +1186,16 @@ pub fn inspect_browser_media_tab(
                         "",
                         false,
                     );
+                    let tab_title_clean = strip_browser_suffix(&name_str);
+                    let is_spotify_web = !is_am
+                        && (tab_lower.contains("spotify")
+                            || tab_title_clean.contains(" \u{2022} "));
                     let hint = BrowserTabHint {
                         hwnd: hwnd.0 as isize,
                         tab_index: Some(i as usize),
-                        tab_title: strip_browser_suffix(&name_str),
+                        tab_title: tab_title_clean,
                         video_id: None,
+                        is_spotify_web,
                     };
                     if is_am && is_audio_playing && is_playing {
                         active_am_hint = Some(hint.clone());
@@ -2243,11 +2250,134 @@ pub fn seek_apple_music_uia(secs: f64, duration_hint: f64) -> bool {
     APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().seek(secs, duration_hint))
 }
 
-/// Finds the running Spotify Desktop window without stealing focus and toggles the current
-/// track's Like / Save to Your Library button via Win32 UI Automation.
-/// Returns `Some(true)` if the track is now liked/saved, `Some(false)` if unliked, or `None`
-/// if Spotify's button could not be located.
-pub fn toggle_spotify_like_uia() -> Option<bool> {
+unsafe fn find_and_toggle_like_button_in_root(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+) -> Option<bool> {
+    let btn_val = VARIANT::from(UIA_ButtonControlTypeId.0);
+    let btn_cond = uia
+        .CreatePropertyCondition(UIA_ControlTypePropertyId, &btn_val)
+        .ok()?;
+    let arr = root.FindAll(TreeScope_Descendants, &btn_cond).ok()?;
+    let len = arr.Length().ok()?;
+
+    for i in 0..len.min(320) {
+        let Ok(el) = arr.GetElement(i) else { continue };
+        let name = el
+            .CurrentName()
+            .map(|s| s.to_string().to_lowercase())
+            .unwrap_or_default();
+        let aid = el
+            .CurrentAutomationId()
+            .map(|s| s.to_string().to_lowercase())
+            .unwrap_or_default();
+
+        let is_save = name.contains("save to your library")
+            || name.contains("add to liked")
+            || name.contains("save to liked")
+            || name.contains("lưu vào thư viện")
+            || name.contains("thêm vào bài hát đã thích")
+            || name == "like"
+            || name.contains("like song");
+        let is_remove = name.contains("remove from your library")
+            || name.contains("remove from liked")
+            || name.contains("saved to your library")
+            || name.contains("xóa khỏi thư viện")
+            || name.contains("gỡ khỏi thư viện")
+            || name.contains("xóa khỏi bài hát đã thích")
+            || name == "unlike";
+        let is_aid = aid.contains("add-button")
+            || aid.contains("like-button")
+            || aid.contains("heart");
+
+        if !is_save && !is_remove && !is_aid {
+            continue;
+        }
+
+        if let Ok(tog) = el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId) {
+            let was_on = tog
+                .CurrentToggleState()
+                .map(|s| s == ToggleState_On)
+                .unwrap_or(is_remove);
+            if tog.Toggle().is_ok() {
+                return Some(!was_on);
+            }
+        }
+        if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
+            if inv.Invoke().is_ok() {
+                return if is_save {
+                    Some(true)
+                } else if is_remove {
+                    Some(false)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    None
+}
+
+/// Toggles the current track's Like / Save to Your Library button via Win32 UI Automation
+/// on either Spotify Web (using `tab_hint`, without stealing window focus) or Spotify Desktop.
+pub fn toggle_spotify_like_uia(tab_hint: Option<&BrowserTabHint>) -> Option<bool> {
+    if let Some(hint) = tab_hint {
+        if hint.is_spotify_web && hint.hwnd != 0 {
+            let hwnd = HWND(hint.hwnd as *mut _);
+            unsafe {
+                let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let res = (|| -> Option<bool> {
+                    let uia: IUIAutomation =
+                        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                            .ok()?;
+                    let root = uia.ElementFromHandle(hwnd).ok()?;
+                    if let Some(liked) = find_and_toggle_like_button_in_root(&uia, &root) {
+                        return Some(liked);
+                    }
+                    // If Spotify Web is in a background tab, briefly activate it inside its browser
+                    // window, toggle the Like button, and immediately restore the active tab.
+                    let tab_idx = hint.tab_index?;
+                    let scanner = UiaTabScanner::new()?;
+                    let (tabs, _) = find_browser_tab_items(&scanner, &root)?;
+                    let len = tabs.Length().ok()?;
+                    if tab_idx as i32 >= len {
+                        return None;
+                    }
+                    let mut prev_tab: Option<IUIAutomationElement> = None;
+                    for i in 0..len {
+                        if let Ok(t) = tabs.GetElement(i) {
+                            if let Ok(sel) = t.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                                UIA_SelectionItemPatternId,
+                            ) {
+                                if sel.CurrentIsSelected().map(|b| b.as_bool()).unwrap_or(false) {
+                                    prev_tab = Some(t);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let target_tab = tabs.GetElement(tab_idx as i32).ok()?;
+                    if !activate_uia_tab(&target_tab) {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    let liked = find_and_toggle_like_button_in_root(&uia, &root);
+                    if let Some(prev) = prev_tab {
+                        let _ = activate_uia_tab(&prev);
+                    }
+                    liked
+                })();
+                if com_ok {
+                    CoUninitialize();
+                }
+                if res.is_some() {
+                    return res;
+                }
+            }
+        }
+    }
+
     struct SpotifyHwndSearch {
         own_pid: u32,
         hwnd: Option<HWND>,
@@ -2288,72 +2418,7 @@ pub fn toggle_spotify_like_uia() -> Option<bool> {
                     .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
                     .ok()?;
             let root = uia.ElementFromHandle(hwnd).ok()?;
-            let btn_val = VARIANT::from(UIA_ButtonControlTypeId.0);
-            let btn_cond = uia
-                .CreatePropertyCondition(UIA_ControlTypePropertyId, &btn_val)
-                .ok()?;
-            let arr = root.FindAll(TreeScope_Descendants, &btn_cond).ok()?;
-            let len = arr.Length().ok()?;
-
-            for i in 0..len.min(256) {
-                let Ok(el) = arr.GetElement(i) else { continue };
-                let name = el
-                    .CurrentName()
-                    .map(|s| s.to_string().to_lowercase())
-                    .unwrap_or_default();
-                let aid = el
-                    .CurrentAutomationId()
-                    .map(|s| s.to_string().to_lowercase())
-                    .unwrap_or_default();
-
-                let is_save = name.contains("save to your library")
-                    || name.contains("add to liked")
-                    || name.contains("save to liked")
-                    || name.contains("lưu vào thư viện")
-                    || name.contains("thêm vào bài hát đã thích")
-                    || name == "like"
-                    || name.contains("like song");
-                let is_remove = name.contains("remove from your library")
-                    || name.contains("remove from liked")
-                    || name.contains("saved to your library")
-                    || name.contains("xóa khỏi thư viện")
-                    || name.contains("gỡ khỏi thư viện")
-                    || name.contains("xóa khỏi bài hát đã thích")
-                    || name == "unlike";
-                let is_aid = aid.contains("add-button")
-                    || aid.contains("like-button")
-                    || aid.contains("heart");
-
-                if !is_save && !is_remove && !is_aid {
-                    continue;
-                }
-
-                if let Ok(tog) =
-                    el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
-                {
-                    let was_on = tog
-                        .CurrentToggleState()
-                        .map(|s| s == ToggleState_On)
-                        .unwrap_or(is_remove);
-                    if tog.Toggle().is_ok() {
-                        return Some(!was_on);
-                    }
-                }
-                if let Ok(inv) =
-                    el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                {
-                    if inv.Invoke().is_ok() {
-                        return if is_save {
-                            Some(true)
-                        } else if is_remove {
-                            Some(false)
-                        } else {
-                            None
-                        };
-                    }
-                }
-            }
-            None
+            find_and_toggle_like_button_in_root(&uia, &root)
         })();
         if com_ok {
             CoUninitialize();
