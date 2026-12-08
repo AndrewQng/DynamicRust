@@ -490,19 +490,15 @@ impl UiState {
     }
 
     /// True when "Auto-Hide at Top Edge" is active and the Island should tuck into a slim edge lip
-    /// until hovered, expanded, or woken by a HUD/notification.
+    /// directly, skipping the compact pill until expanded or woken by a HUD/notification.
     pub fn is_edge_tucked(&self) -> bool {
         self.config.auto_hide_edge
             && !self.expand_up
-            && (!self.hovered || self.is_idle_brand_pill())
             && !self.expanded
             && !self.settings_open
             && !self.show_vol_hud()
             && !self.show_system_hud()
             && !self.show_notif_banner()
-            && self
-                .edge_reveal_until
-                .is_none_or(|until| Instant::now() >= until)
     }
 
     /// Interactive hover hit-box: widens along the top monitor edge while tucked AND bridges the
@@ -1597,7 +1593,6 @@ impl UiState {
             self.dirty = true;
         }
 
-        let was_expanded = self.expanded;
         if self.expanded && !self.config.keep_expanded {
             if self.config.instant_collapse {
                 // Instant 0ms collapse the exact moment cursor exits Dynamic Island border!
@@ -1613,14 +1608,8 @@ impl UiState {
             self.dirty = true;
         }
         if self.config.auto_hide_edge && !self.expand_up {
-            // Skip lingering on the idle "Rustamic" brand pill when collapsing or idle;
-            // only keep the brief 650ms grace when unhovering an active media/widget compact pill.
-            if !was_expanded && !self.is_idle_brand_pill() {
-                self.edge_reveal_until =
-                    Some(Instant::now() + std::time::Duration::from_millis(650));
-            } else {
-                self.edge_reveal_until = None;
-            }
+            // Tuck straight back to the top-edge lip without lingering on any compact pill
+            self.edge_reveal_until = None;
             self.dirty = true;
         }
     }
@@ -3283,6 +3272,9 @@ impl UiState {
         _base_w: u16,
         crisp: bool,
     ) {
+        if self.config.auto_hide_edge && !self.expand_up {
+            return;
+        }
         let s = self.config.scale.clamp(0.85, 1.25);
         let eff_fscale = fscale * s;
         let mid_y = cy + ch * 0.5;
@@ -9775,8 +9767,11 @@ mod tests {
 
         ui.media.has_session = true;
         ui.on_hover_enter();
+        // With hover_open_delay_ms > 0, Island stays tucked until expanded (skipping compact pill)
+        assert!(ui.is_edge_tucked());
+        ui.expanded = true;
         assert!(!ui.is_edge_tucked());
-        // Once revealed (pill at y=12, h=36), top-edge cursor (y=4) MUST stay inside hover_hit_rect
+        // Once revealed (e.g. expanded at y=12, h=164), top-edge cursor (y=4) MUST stay inside hover_hit_rect
         // so holding the cursor at the top monitor bezel never oscillates open/closed!
         ui.capsule_rect = RectF {
             x: ui.target_x(210.0),
@@ -9812,17 +9807,15 @@ mod tests {
         };
         let mut ui = UiState::new(cfg, hw);
         ui.set_anchor(false, 1);
-        // Idle with no media/widgets: stays tucked even on hover until expanded
+        // Stays tucked on hover until expanded, even when media is active
         ui.on_hover_enter();
         assert!(ui.is_edge_tucked());
-        // Even with an active media session, turning off show_media_in_idle keeps it tucked!
         ui.media.has_session = true;
-        assert!(ui.is_idle_brand_pill());
         assert!(ui.is_edge_tucked());
         ui.media.has_session = false;
         ui.expanded = true;
         assert!(!ui.is_edge_tucked());
-        // Collapsing tucks straight back to top edge without lingering on the idle pill
+        // Collapsing tucks straight back to top edge without lingering on any compact pill
         ui.on_hover_leave();
         assert!(!ui.expanded);
         assert!(ui.is_edge_tucked());
