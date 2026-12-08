@@ -2263,7 +2263,7 @@ unsafe fn find_and_toggle_like_button_in_root(
     let len = arr.Length().ok()?;
 
     // Scan in reverse so the bottom Now Playing bar's Like button is hit before top playlist rows.
-    for i in (0..len).rev().take(180) {
+    for i in (0..len).rev().take(320) {
         let Ok(el) = arr.GetElement(i) else { continue };
         let name = el
             .CurrentName()
@@ -2273,21 +2273,37 @@ unsafe fn find_and_toggle_like_button_in_root(
             .CurrentAutomationId()
             .map(|s| s.to_string().to_lowercase())
             .unwrap_or_default();
+        let leg = el
+            .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            )
+            .ok();
+        let desc = leg
+            .as_ref()
+            .and_then(|l| l.CurrentDescription().ok())
+            .map(|s| s.to_string().to_lowercase())
+            .unwrap_or_default();
 
-        let is_save = name.contains("save to your library")
-            || name.contains("add to liked")
-            || name.contains("save to liked")
-            || name.contains("lưu vào thư viện")
-            || name.contains("thêm vào bài hát đã thích")
-            || name == "like"
-            || name.contains("like song");
-        let is_remove = name.contains("remove from your library")
-            || name.contains("remove from liked")
-            || name.contains("saved to your library")
-            || name.contains("xóa khỏi thư viện")
-            || name.contains("gỡ khỏi thư viện")
-            || name.contains("xóa khỏi bài hát đã thích")
-            || name == "unlike";
+        let is_remove = [name.as_str(), desc.as_str()].iter().any(|s| {
+            s.contains("remove from your library")
+                || s.contains("remove from liked")
+                || s.contains("saved to your library")
+                || s.contains("xóa khỏi thư viện")
+                || s.contains("gỡ khỏi thư viện")
+                || s.contains("xóa khỏi bài hát đã thích")
+                || s.contains("gỡ khỏi bài hát đã thích")
+                || *s == "unlike"
+        });
+        let is_save = [name.as_str(), desc.as_str()].iter().any(|s| {
+            s.contains("save to your library")
+                || s.contains("add to liked")
+                || s.contains("save to liked")
+                || s.contains("lưu vào thư viện")
+                || s.contains("thêm vào bài hát đã thích")
+                || s.contains("thêm vào thư viện")
+                || *s == "like"
+                || s.contains("like song")
+        });
         let is_aid = aid.contains("add-button")
             || aid.contains("like-button")
             || aid.contains("heart");
@@ -2307,6 +2323,17 @@ unsafe fn find_and_toggle_like_button_in_root(
         }
         if let Ok(inv) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
             if inv.Invoke().is_ok() {
+                return if is_save {
+                    Some(true)
+                } else if is_remove {
+                    Some(false)
+                } else {
+                    None
+                };
+            }
+        }
+        if let Some(ref l) = leg {
+            if l.DoDefaultAction().is_ok() {
                 return if is_save {
                     Some(true)
                 } else if is_remove {
@@ -2363,8 +2390,14 @@ pub fn toggle_spotify_like_uia(tab_hint: Option<&BrowserTabHint>) -> Option<bool
                     if !activate_uia_tab(&target_tab) {
                         return None;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(80));
-                    let liked = find_and_toggle_like_button_in_root(&uia, &root);
+                    let mut liked = None;
+                    for _ in 0..6 {
+                        std::thread::sleep(std::time::Duration::from_millis(45));
+                        liked = find_and_toggle_like_button_in_root(&uia, &root);
+                        if liked.is_some() {
+                            break;
+                        }
+                    }
                     if let Some(prev) = prev_tab {
                         let _ = activate_uia_tab(&prev);
                     }

@@ -6392,42 +6392,6 @@ impl UiState {
 
         match self.studio_tab {
             StudioTab::Engine => {
-                // Hardware Telemetry Strip (TRUE Total RAM!)
-                let strip_h = 36.0;
-                r.fill_rounded_rect(inner_x, y, row_w, strip_h, 12.0, accent.with_alpha(0.14));
-                r.draw_rounded_rect(inner_x, y, row_w, strip_h, 12.0, 1.0, accent.with_alpha(0.32));
-                let fps_label = if self.live_fps > 0 {
-                    format!("{} FPS", self.live_fps)
-                } else {
-                    match lang {
-                        Lang::Vi => "Nghỉ (0% GPU)".to_string(),
-                        Lang::Zh => "休眠 (0% GPU)".to_string(),
-                        Lang::En => "Idle (0% GPU)".to_string(),
-                    }
-                };
-                let hw_txt = format!(
-                    "{}Hz · {}  |  RAM: {:.1} MB  |  {}C · {:.0}GB",
-                    self.hardware.detected_refresh_hz,
-                    fps_label,
-                    self.hardware.app_ram_mb,
-                    self.hardware.cpu_cores,
-                    self.hardware.total_ram_gb,
-                );
-                r.draw_text(
-                    &hw_txt,
-                    inner_x + 12.0,
-                    y,
-                    row_w - 24.0,
-                    strip_h,
-                    family,
-                    11.5 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.95),
-                    TextAlign::Left,
-                    crisp,
-                );
-                y += strip_h + 8.0;
-
                 // Target Refresh Rate (Hz)
                 let det = self.hardware.detected_refresh_hz;
                 let fps_sub = i18n::target_fps_sub(lang, self.config.target_fps, det);
