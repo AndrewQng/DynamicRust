@@ -9,7 +9,7 @@
     "storage"
   ],
   "host_permissions": [
-    "http://127.0.0.1/*",
+    "http://127.0.0.1:27184/*",
     "*://www.youtube.com/*",
     "*://music.youtube.com/*",
     "*://soundcloud.com/*",

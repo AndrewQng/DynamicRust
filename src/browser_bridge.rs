@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,16 @@ const BRIDGE_ADDR: &str = "127.0.0.1:27184";
 const MAX_STATE_AGE: Duration = Duration::from_secs(18);
 const MAX_POLL_AGE: Duration = Duration::from_secs(30);
 const LONG_POLL_WAIT: Duration = Duration::from_secs(20);
+const MAX_CONCURRENT_CONNS: usize = 8;
+
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+struct ConnGuard;
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserMediaState {
@@ -118,9 +129,19 @@ fn is_origin_allowed(origin_header: Option<&str>) -> bool {
     };
     let o = raw.trim().to_ascii_lowercase();
     if o.is_empty() {
-        return true;
+        return false;
     }
-    !(o.starts_with("http://") || o.starts_with("https://"))
+    o.starts_with("chrome-extension://")
+        || o.starts_with("moz-extension://")
+        || o.starts_with("extension://")
+}
+
+fn is_host_allowed(host_header: Option<&str>) -> bool {
+    let Some(raw) = host_header else {
+        return true;
+    };
+    let h = raw.trim().to_ascii_lowercase();
+    h == "127.0.0.1:27184" || h == "127.0.0.1"
 }
 
 fn parse_poll_after(path: &str) -> u64 {
@@ -137,9 +158,21 @@ fn parse_poll_after(path: &str) -> u64 {
     0
 }
 
-fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) {
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+    allowed_origin: Option<&str>,
+) {
+    let cors_hdr = match allowed_origin {
+        Some(o) if !o.trim().is_empty() => format!(
+            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n",
+            o.trim()
+        ),
+        _ => String::new(),
+    };
     let resp = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\n{cors_hdr}Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -164,29 +197,32 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
     let path = parts.next().unwrap_or("");
 
     let mut origin: Option<&str> = None;
+    let mut host: Option<&str> = None;
     let mut content_len: usize = 0;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("Origin") {
                 origin = Some(v.trim());
+            } else if k.eq_ignore_ascii_case("Host") {
+                host = Some(v.trim());
             } else if k.eq_ignore_ascii_case("Content-Length") {
                 content_len = v.trim().parse::<usize>().unwrap_or(0).min(16_384);
             }
         }
     }
 
-    if method.eq_ignore_ascii_case("OPTIONS") {
-        write_http_response(&mut stream, "204 No Content", "");
+    if !is_host_allowed(host) || !is_origin_allowed(origin) {
+        write_http_response(&mut stream, "403 Forbidden", r#"{"ok":false}"#, None);
         return;
     }
 
-    if !is_origin_allowed(origin) {
-        write_http_response(&mut stream, "403 Forbidden", r#"{"ok":false}"#);
+    if method.eq_ignore_ascii_case("OPTIONS") {
+        write_http_response(&mut stream, "204 No Content", "", origin);
         return;
     }
 
     if method.eq_ignore_ascii_case("GET") && path.starts_with("/status") {
-        write_http_response(&mut stream, "200 OK", r#"{"ok":true,"app":"rustamic"}"#);
+        write_http_response(&mut stream, "200 OK", r#"{"ok":true,"app":"rustamic"}"#, origin);
         return;
     }
 
@@ -214,7 +250,7 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
         };
         drop(g);
         let json = format!(r#"{{"seq":{resp_seq},"cmd":{cmd_json}}}"#);
-        write_http_response(&mut stream, "200 OK", &json);
+        write_http_response(&mut stream, "200 OK", &json, origin);
         return;
     }
 
@@ -242,14 +278,14 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
                     on_state_change();
                 }
             }
-            write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#);
+            write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#, origin);
         } else {
-            write_http_response(&mut stream, "400 Bad Request", r#"{"ok":false}"#);
+            write_http_response(&mut stream, "400 Bad Request", r#"{"ok":false}"#, origin);
         }
         return;
     }
 
-    write_http_response(&mut stream, "404 Not Found", r#"{"ok":false}"#);
+    write_http_response(&mut stream, "404 Not Found", r#"{"ok":false}"#, origin);
 }
 
 fn run_server(on_state_change: Arc<dyn Fn() + Send + Sync>) {
@@ -260,11 +296,23 @@ fn run_server(on_state_change: Arc<dyn Fn() + Send + Sync>) {
         let Ok(stream) = incoming else {
             break;
         };
+        if ACTIVE_CONNS.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
+            drop(stream);
+            continue;
+        }
+        ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
         let cb = on_state_change.clone();
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("bridge-req".to_string())
             .stack_size(128 * 1024)
-            .spawn(move || handle_client(stream, cb));
+            .spawn(move || {
+                let _guard = ConnGuard;
+                handle_client(stream, cb);
+            })
+            .is_err()
+        {
+            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -280,11 +328,24 @@ mod tests {
     }
 
     #[test]
-    fn origin_guard_blocks_web_origins_and_allows_extensions() {
+    fn origin_guard_strictly_allows_only_extensions_and_rejects_null_and_web() {
         assert!(!is_origin_allowed(Some("https://evil.example.com")));
         assert!(!is_origin_allowed(Some("http://localhost:3000")));
+        assert!(!is_origin_allowed(Some("null")));
+        assert!(!is_origin_allowed(Some("file:///C:/test.html")));
+        assert!(!is_origin_allowed(Some("")));
         assert!(is_origin_allowed(Some("chrome-extension://abcdef123456")));
         assert!(is_origin_allowed(Some("moz-extension://abcdef123456")));
+        assert!(is_origin_allowed(Some("extension://abcdef123456")));
         assert!(is_origin_allowed(None));
+    }
+
+    #[test]
+    fn host_guard_blocks_dns_rebinding() {
+        assert!(is_host_allowed(Some("127.0.0.1:27184")));
+        assert!(is_host_allowed(Some("127.0.0.1")));
+        assert!(is_host_allowed(None));
+        assert!(!is_host_allowed(Some("evil.attacker.com:27184")));
+        assert!(!is_host_allowed(Some("localhost:27184")));
     }
 }
