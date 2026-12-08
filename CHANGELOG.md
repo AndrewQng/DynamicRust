@@ -2,7 +2,7 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
-## [Unreleased]
+## [v1.7.0] - 2026-12-09
 
 ### Added
 - **Spotify Like / Favorite Button (Premium Only)** (#25): Added a Liquid Glass heart button directly inside expanded Now Playing media controls when Spotify (Desktop or Web) is active, powered by a pure-Rust OAuth 2.0 PKCE client and Spotify's `/v1/me/library` endpoints, with a 1-click **Copy URI** & login card pinned at the top of **Rustamic Studio → Island Behavior**.
