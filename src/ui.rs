@@ -95,6 +95,8 @@ pub enum WidgetAction {
     MediaPrev,
     MediaToggle,
     MediaNext,
+    MediaShuffle,
+    MediaRepeat,
     MediaLike,
     MediaSwitch,
     ActivateMediaSource,
@@ -325,6 +327,8 @@ pub struct UiState {
     pub max_scroll: f32,
     edge_reveal_until: Option<Instant>,
     spotify_liked_local: Option<bool>,
+    shuffle_local: Option<bool>,
+    repeat_local: Option<u8>,
 
     // Live FPS measurement
     pub live_fps: u32,
@@ -445,6 +449,8 @@ impl UiState {
             max_scroll: 0.0,
             edge_reveal_until: None,
             spotify_liked_local: None,
+            shuffle_local: None,
+            repeat_local: None,
             live_fps: 0,
             fps_frames: 0,
             fps_last_sample: Instant::now(),
@@ -1686,6 +1692,8 @@ impl UiState {
         }
         if track_changed {
             self.spotify_liked_local = None;
+            self.shuffle_local = None;
+            self.repeat_local = None;
             self.art = None;
             self.art_id = 0;
             self.lyric_line_idx = None;
@@ -1703,6 +1711,12 @@ impl UiState {
         }
         if let Some(liked) = media.spotify_liked {
             self.spotify_liked_local = Some(liked);
+        }
+        if media.shuffle_active != self.media.shuffle_active {
+            self.shuffle_local = Some(media.shuffle_active);
+        }
+        if media.repeat_mode != self.media.repeat_mode {
+            self.repeat_local = Some(media.repeat_mode);
         }
         self.media = media;
         self.sync_active_lyric(now, 0.0);
@@ -1775,6 +1789,16 @@ impl UiState {
                     effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay))
                 }
                 WidgetAction::MediaNext => effects.push(UiEffect::MediaCmd(MediaCommand::Next)),
+                WidgetAction::MediaShuffle => {
+                    let cur = self.shuffle_local.unwrap_or(self.media.shuffle_active);
+                    self.shuffle_local = Some(!cur);
+                    effects.push(UiEffect::MediaCmd(MediaCommand::ToggleShuffle));
+                }
+                WidgetAction::MediaRepeat => {
+                    let cur = self.repeat_local.unwrap_or(self.media.repeat_mode);
+                    self.repeat_local = Some((cur + 1) % 3);
+                    effects.push(UiEffect::MediaCmd(MediaCommand::CycleRepeat));
+                }
                 WidgetAction::MediaLike => {
                     self.spotify_liked_local = Some(!self.spotify_liked_local.unwrap_or(false));
                     effects.push(UiEffect::MediaCmd(MediaCommand::ToggleLike));
@@ -5838,38 +5862,38 @@ impl UiState {
             crisp,
         );
 
-        // Bottom controls row: Prev, Play/Pause, Next, EQ, and inline volume (all Liquid Glass!)
+        // Bottom controls row: Prev, Play/Pause, Next, Shuffle, Repeat, (Spotify Like), EQ, and inline volume
         let ctrl_y = cy + 131.0 * s + lyrics_extra_h;
         let prev_rect = RectF {
             x: cx + pad_x,
-            y: ctrl_y - 16.0,
-            w: 32.0,
-            h: 32.0,
+            y: ctrl_y - 15.0,
+            w: 30.0,
+            h: 30.0,
         };
         let play_rect = RectF {
-            x: cx + pad_x + 40.0,
-            y: ctrl_y - 18.0,
-            w: 36.0,
-            h: 36.0,
+            x: cx + pad_x + 36.0,
+            y: ctrl_y - 17.0,
+            w: 34.0,
+            h: 34.0,
         };
         let next_rect = RectF {
-            x: cx + pad_x + 84.0,
-            y: ctrl_y - 16.0,
-            w: 32.0,
-            h: 32.0,
+            x: cx + pad_x + 76.0,
+            y: ctrl_y - 15.0,
+            w: 30.0,
+            h: 30.0,
         };
 
         let prev_hov = prev_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            prev_rect.x + 16.0,
+            prev_rect.x + 15.0,
             ctrl_y,
-            16.0,
+            15.0,
             prev_hov,
             false,
             false,
             accent,
         );
-        draw_skip_icon(r, prev_rect.x + 16.0, ctrl_y, false, Rgba::new(1.0, 1.0, 1.0, 0.96));
+        draw_skip_icon(r, prev_rect.x + 15.0, ctrl_y, false, Rgba::new(1.0, 1.0, 1.0, 0.96));
         self.widgets.push(HitItem {
             rect: prev_rect,
             action: WidgetAction::MediaPrev,
@@ -5877,9 +5901,9 @@ impl UiState {
 
         let play_hov = play_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            play_rect.x + 18.0,
+            play_rect.x + 17.0,
             ctrl_y,
-            if play_hov { 19.0 } else { 18.0 },
+            if play_hov { 18.0 } else { 17.0 },
             play_hov,
             false,
             true,
@@ -5887,7 +5911,7 @@ impl UiState {
         );
         draw_play_pause_icon(
             r,
-            play_rect.x + 18.0,
+            play_rect.x + 17.0,
             ctrl_y,
             self.media.is_playing,
             Rgba::new(1.0, 1.0, 1.0, 0.98),
@@ -5899,27 +5923,94 @@ impl UiState {
 
         let next_hov = next_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            next_rect.x + 16.0,
+            next_rect.x + 15.0,
             ctrl_y,
-            16.0,
+            15.0,
             next_hov,
             false,
             false,
             accent,
         );
-        draw_skip_icon(r, next_rect.x + 16.0, ctrl_y, true, Rgba::new(1.0, 1.0, 1.0, 0.96));
+        draw_skip_icon(r, next_rect.x + 15.0, ctrl_y, true, Rgba::new(1.0, 1.0, 1.0, 0.96));
         self.widgets.push(HitItem {
             rect: next_rect,
             action: WidgetAction::MediaNext,
         });
 
+        // Shuffle & Repeat controls (synced with SMTC PlaybackInfo)
+        let shuf_rect = RectF {
+            x: cx + pad_x + 112.0,
+            y: ctrl_y - 13.5,
+            w: 27.0,
+            h: 27.0,
+        };
+        let shuf_active = self.shuffle_local.unwrap_or(self.media.shuffle_active);
+        let shuf_hov = shuf_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            shuf_rect.x + 13.5,
+            ctrl_y,
+            13.5,
+            shuf_hov,
+            shuf_active,
+            false,
+            accent,
+        );
+        draw_shuffle_icon(
+            r,
+            shuf_rect.x + 13.5,
+            ctrl_y,
+            if shuf_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.86)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: shuf_rect,
+            action: WidgetAction::MediaShuffle,
+        });
+
+        let rep_rect = RectF {
+            x: cx + pad_x + 144.0,
+            y: ctrl_y - 13.5,
+            w: 27.0,
+            h: 27.0,
+        };
+        let rep_mode = self.repeat_local.unwrap_or(self.media.repeat_mode);
+        let rep_active = rep_mode > 0;
+        let rep_hov = rep_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            rep_rect.x + 13.5,
+            ctrl_y,
+            13.5,
+            rep_hov,
+            rep_active,
+            false,
+            accent,
+        );
+        draw_repeat_icon(
+            r,
+            rep_rect.x + 13.5,
+            ctrl_y,
+            rep_mode,
+            if rep_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.86)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: rep_rect,
+            action: WidgetAction::MediaRepeat,
+        });
+
         let is_spotify = self.is_spotify_active();
         if is_spotify {
             let like_rect = RectF {
-                x: cx + pad_x + 122.0,
-                y: ctrl_y - 16.0,
-                w: 32.0,
-                h: 32.0,
+                x: cx + pad_x + 176.0,
+                y: ctrl_y - 13.5,
+                w: 27.0,
+                h: 27.0,
             };
             let liked = self
                 .spotify_liked_local
@@ -5927,9 +6018,9 @@ impl UiState {
                 .unwrap_or(false);
             let like_hov = like_rect.contains(self.mouse_x, self.mouse_y);
             r.draw_glass_circle_btn(
-                like_rect.x + 16.0,
+                like_rect.x + 13.5,
                 ctrl_y,
-                16.0,
+                13.5,
                 like_hov,
                 liked,
                 false,
@@ -5937,13 +6028,13 @@ impl UiState {
             );
             draw_heart_icon(
                 r,
-                like_rect.x + 16.0,
+                like_rect.x + 13.5,
                 ctrl_y,
                 liked,
                 if liked {
-                    Rgba::u8(29, 185, 84, 0.98)
+                    accent
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.90)
+                    Rgba::new(1.0, 1.0, 1.0, 0.88)
                 },
             );
             self.widgets.push(HitItem {
@@ -5952,26 +6043,28 @@ impl UiState {
             });
         }
 
-        draw_visualizer_scaled(
-            r,
-            cx + pad_x + if is_spotify { 164.0 } else { 128.0 },
-            ctrl_y,
-            1.0,
-            self.media.is_playing,
-            self.eq_phase,
-            &self.config.visualizer_style,
-            &self.viz_smooth,
-            self.spectrum_beat,
-            accent,
-        );
-
         // Inline Volume (Liquid Glass mute button)
         let vol_btn = RectF {
-            x: cx + cw - pad_r - 134.0,
+            x: cx + cw - pad_r - 122.0,
             y: ctrl_y - 13.5,
             w: 27.0,
             h: 27.0,
         };
+        let viz_x = cx + pad_x + if is_spotify { 210.0 } else { 178.0 };
+        if vol_btn.x - viz_x >= 24.0 {
+            draw_visualizer_scaled(
+                r,
+                viz_x,
+                ctrl_y,
+                1.0,
+                self.media.is_playing,
+                self.eq_phase,
+                &self.config.visualizer_style,
+                &self.viz_smooth,
+                self.spectrum_beat,
+                accent,
+            );
+        }
         let vol_hov = vol_btn.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
             vol_btn.x + 13.5,
@@ -5995,9 +6088,9 @@ impl UiState {
         });
 
         let vol_track = RectF {
-            x: vol_btn.x + 34.0,
+            x: vol_btn.x + 32.0,
             y: ctrl_y - 10.0,
-            w: 100.0,
+            w: 90.0,
             h: 20.0,
         };
         let vol_pct = if self.volume.muted {
@@ -8526,6 +8619,35 @@ fn draw_pin_icon(r: &NativeRenderer, cx: f32, cy: f32, pinned: bool, color: Rgba
     r.fill_rounded_rect(cx - 2.2, cy - 2.8, 4.4, 3.4, 1.0, color);
     r.fill_rounded_rect(cx - 4.4, cy + 0.4, 8.8, 1.8, 0.9, color);
     r.draw_line(cx, cy + 2.2, cx, cy + 5.8, 1.5, color);
+}
+
+fn draw_shuffle_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Two crossing shuffle paths with small right arrowheads
+    r.draw_line(cx - 5.2, cy + 2.8, cx - 1.6, cy + 2.8, 1.4, color);
+    r.draw_line(cx - 1.6, cy + 2.8, cx + 1.8, cy - 2.8, 1.4, color);
+    r.draw_line(cx + 1.8, cy - 2.8, cx + 5.0, cy - 2.8, 1.4, color);
+    r.fill_triangle((cx + 3.4, cy - 4.8), (cx + 3.4, cy - 0.8), (cx + 6.0, cy - 2.8), color);
+
+    r.draw_line(cx - 5.2, cy - 2.8, cx - 1.6, cy - 2.8, 1.4, color);
+    r.draw_line(cx - 1.6, cy - 2.8, cx + 1.8, cy + 2.8, 1.4, color);
+    r.draw_line(cx + 1.8, cy + 2.8, cx + 5.0, cy + 2.8, 1.4, color);
+    r.fill_triangle((cx + 3.4, cy + 0.8), (cx + 3.4, cy + 4.8), (cx + 6.0, cy + 2.8), color);
+}
+
+fn draw_repeat_icon(r: &NativeRenderer, cx: f32, cy: f32, mode: u8, color: Rgba) {
+    // Top loop left -> right with arrowhead, bottom loop right -> left with arrowhead
+    r.draw_line(cx - 4.8, cy - 0.8, cx - 4.8, cy - 3.2, 1.4, color);
+    r.draw_line(cx - 4.8, cy - 3.2, cx + 3.8, cy - 3.2, 1.4, color);
+    r.fill_triangle((cx + 2.4, cy - 5.2), (cx + 2.4, cy - 1.2), (cx + 5.2, cy - 3.2), color);
+
+    r.draw_line(cx + 4.8, cy + 0.8, cx + 4.8, cy + 3.2, 1.4, color);
+    r.draw_line(cx + 4.8, cy + 3.2, cx - 3.8, cy + 3.2, 1.4, color);
+    r.fill_triangle((cx - 2.4, cy + 1.2), (cx - 2.4, cy + 5.2), (cx - 5.2, cy + 3.2), color);
+
+    if mode == 2 {
+        // Subtle "1" bar in center for Repeat Track
+        r.draw_line(cx, cy - 1.6, cx, cy + 1.8, 1.5, color);
+    }
 }
 
 fn draw_heart_icon(r: &NativeRenderer, cx: f32, cy: f32, filled: bool, color: Rgba) {

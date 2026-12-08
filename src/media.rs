@@ -14,6 +14,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
     PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Storage::Streams::{DataReader, DataReaderLoadOperation};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -49,6 +50,8 @@ pub struct MediaInfo {
     pub thumbnail_id: u64,
     pub browser_tab_hint: Option<crate::notifications::BrowserTabHint>,
     pub spotify_liked: Option<bool>,
+    pub shuffle_active: bool,
+    pub repeat_mode: u8,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -67,6 +70,8 @@ impl PartialEq for MediaInfo {
             && (self.playback_rate - other.playback_rate).abs() < 0.001
             && self.thumbnail_id == other.thumbnail_id
             && self.spotify_liked == other.spotify_liked
+            && self.shuffle_active == other.shuffle_active
+            && self.repeat_mode == other.repeat_mode
             && self.session_index == other.session_index
             && self.session_count == other.session_count
     }
@@ -91,6 +96,8 @@ pub enum MediaCommand {
     Seek(f64),
     SwitchSession(i32),
     ToggleLike,
+    ToggleShuffle,
+    CycleRepeat,
 }
 
 enum MediaMsg {
@@ -277,6 +284,8 @@ fn detect_youtube_window_fallback() -> Option<MediaInfo> {
         thumbnail_id: 0,
         browser_tab_hint: None,
         spotify_liked: None,
+        shuffle_active: false,
+        repeat_mode: 0,
         session_index: 0,
         session_count: 1,
     })
@@ -920,6 +929,37 @@ fn execute_command(
                                 }
                             }
                         }
+                        MediaCommand::ToggleShuffle => {
+                            let cur = s
+                                .GetPlaybackInfo()
+                                .ok()
+                                .and_then(|pb| pb.IsShuffleActive().ok())
+                                .and_then(|v| v.Value().ok())
+                                .unwrap_or(false);
+                            if let Ok(op) = s.TryChangeShuffleActiveAsync(!cur) {
+                                let _ = await_op(&op, Duration::from_millis(400));
+                            }
+                        }
+                        MediaCommand::CycleRepeat => {
+                            let cur = s
+                                .GetPlaybackInfo()
+                                .ok()
+                                .and_then(|pb| pb.AutoRepeatMode().ok())
+                                .and_then(|v| v.Value().ok())
+                                .unwrap_or(MediaPlaybackAutoRepeatMode::None);
+                            let next = match cur {
+                                MediaPlaybackAutoRepeatMode::None => {
+                                    MediaPlaybackAutoRepeatMode::List
+                                }
+                                MediaPlaybackAutoRepeatMode::List => {
+                                    MediaPlaybackAutoRepeatMode::Track
+                                }
+                                _ => MediaPlaybackAutoRepeatMode::None,
+                            };
+                            if let Ok(op) = s.TryChangeAutoRepeatModeAsync(next) {
+                                let _ = await_op(&op, Duration::from_millis(400));
+                            }
+                        }
                         MediaCommand::SwitchSession(_) | MediaCommand::ToggleLike => {}
                     }
                 }
@@ -1341,6 +1381,20 @@ fn spawn_media_thread(
                                             }
                                         }
                                     }
+                                    next_info.shuffle_active = pb
+                                        .IsShuffleActive()
+                                        .ok()
+                                        .and_then(|v| v.Value().ok())
+                                        .unwrap_or(false);
+                                    next_info.repeat_mode = match pb
+                                        .AutoRepeatMode()
+                                        .ok()
+                                        .and_then(|v| v.Value().ok())
+                                    {
+                                        Some(MediaPlaybackAutoRepeatMode::List) => 1,
+                                        Some(MediaPlaybackAutoRepeatMode::Track) => 2,
+                                        _ => 0,
+                                    };
                                 }
                                 next_info.playback_rate = playback_rate;
                                 let media_props = session
@@ -1861,6 +1915,8 @@ fn spawn_media_thread(
                             || (guard.effective_rate() - next_info.effective_rate()).abs() > 0.005
                             || guard.thumbnail_id != next_info.thumbnail_id
                             || guard.spotify_liked != next_info.spotify_liked
+                            || guard.shuffle_active != next_info.shuffle_active
+                            || guard.repeat_mode != next_info.repeat_mode
                             || guard.browser_tab_hint != next_info.browser_tab_hint
                             || guard.session_index != next_info.session_index
                             || guard.session_count != next_info.session_count;

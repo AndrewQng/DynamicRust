@@ -26,6 +26,8 @@ pub struct MediaInfo {
     pub thumbnail_id: u64,
     pub browser_tab_hint: Option<crate::notifications::BrowserTabHint>,
     pub spotify_liked: Option<bool>,
+    pub shuffle_active: bool,
+    pub repeat_mode: u8,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -44,6 +46,8 @@ impl PartialEq for MediaInfo {
             && (self.playback_rate - other.playback_rate).abs() < 0.001
             && self.thumbnail_id == other.thumbnail_id
             && self.spotify_liked == other.spotify_liked
+            && self.shuffle_active == other.shuffle_active
+            && self.repeat_mode == other.repeat_mode
             && self.session_index == other.session_index
             && self.session_count == other.session_count
     }
@@ -67,6 +71,8 @@ pub enum MediaCommand {
     Seek(f64),
     SwitchSession(i32),
     ToggleLike,
+    ToggleShuffle,
+    CycleRepeat,
 }
 
 enum MediaMsg {
@@ -557,7 +563,10 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
                 MediaCommand::Next => vec!["next-track".to_string()],
                 MediaCommand::Previous => vec!["previous-track".to_string()],
                 MediaCommand::Seek(pos) => vec!["seek".to_string(), format!("{:.2}", pos.max(0.0))],
-                MediaCommand::SwitchSession(_) | MediaCommand::ToggleLike => return,
+                MediaCommand::SwitchSession(_)
+                | MediaCommand::ToggleLike
+                | MediaCommand::ToggleShuffle
+                | MediaCommand::CycleRepeat => return,
             };
             let _ = Command::new(bin).args(&args).status();
             return;
@@ -579,7 +588,10 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
         MediaCommand::Seek(pos) => {
             format!(r#"tell application "{app}" to set player position to {:.2}"#, pos.max(0.0))
         }
-        MediaCommand::SwitchSession(_) | MediaCommand::ToggleLike => return,
+        MediaCommand::SwitchSession(_)
+        | MediaCommand::ToggleLike
+        | MediaCommand::ToggleShuffle
+        | MediaCommand::CycleRepeat => return,
     };
     let _ = run_osascript(&script);
 }
@@ -682,6 +694,8 @@ fn run_media_loop(
                 thumbnail_id,
                 browser_tab_hint: tab_hint,
                 spotify_liked: None,
+                shuffle_active: false,
+                repeat_mode: 0,
                 session_index: last_idx,
                 session_count: last_sessions.len(),
             }
