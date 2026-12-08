@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Rustamic Media Bridge</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    }
+    body {
+      margin: 0;
+      width: 280px;
+      padding: 12px;
+      background: #0d1320;
+      color: #f8fafc;
+      font-size: 13px;
+    }
+    .card {
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0 0 8px 0;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #64748b;
+    }
+    .dot.on {
+      background: #38bdf8;
+    }
+    .hint {
+      color: rgba(255, 255, 255, 0.68);
+      line-height: 1.4;
+      margin: 0 0 10px 0;
+    }
+    button {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 9px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.16);
+      color: #7dd3fc;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="title">Rustamic Media Bridge</div>
+    <div class="row">
+      <span id="dot" class="dot"></span>
+      <span id="status">Checking connection...</span>
+    </div>
+    <p class="hint">Syncs Shuffle, Repeat & Like for YouTube, YouTube Music, SoundCloud & Spotify Web.</p>
+    <button id="reconnect">Reconnect</button>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

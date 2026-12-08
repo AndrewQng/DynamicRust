@@ -401,6 +401,7 @@ struct AppContext {
     pending_gpu_trim: bool,
     pending_manual_trim: bool,
     idle_trimmed: bool,
+    startup_trimmed: bool,
     raw_mouse_registered: bool,
     last_tray_menu_at: Instant,
     pending_tray_pt: Option<POINT>,
@@ -2285,6 +2286,7 @@ pub fn run() {
             pending_gpu_trim: false,
             pending_manual_trim: false,
             idle_trimmed: false,
+            startup_trimmed: false,
             raw_mouse_registered: true,
             last_tray_menu_at: Instant::now() - std::time::Duration::from_secs(5),
             pending_tray_pt: None,
@@ -2342,10 +2344,15 @@ pub fn run() {
                     ctx.pending_gpu_trim = false;
                     let manual = ctx.pending_manual_trim;
                     ctx.pending_manual_trim = false;
+                    let first_startup_trim = !ctx.startup_trimmed;
+                    ctx.startup_trimmed = true;
                     if let Some(renderer) = renderer_opt.as_mut() {
                         if ctx.ui.media.is_playing && !manual {
                             // Playing music/lyrics: drop only transient WIC decoder (0ms, zero stutter!)
                             renderer.trim_transient_caches();
+                            if first_startup_trim {
+                                perf::trim_process_working_set();
+                            }
                         } else {
                             renderer.trim_gpu_memory();
                             perf::trim_process_working_set();
@@ -2353,7 +2360,7 @@ pub fn run() {
                                 ctx.idle_trimmed = true;
                             }
                         }
-                    } else if manual || !ctx.ui.media.is_playing {
+                    } else if manual || first_startup_trim || !ctx.ui.media.is_playing {
                         perf::trim_process_working_set();
                     }
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();

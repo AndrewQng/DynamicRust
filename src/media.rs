@@ -52,6 +52,9 @@ pub struct MediaInfo {
     pub spotify_liked: Option<bool>,
     pub shuffle_active: bool,
     pub repeat_mode: u8,
+    pub can_shuffle: bool,
+    pub can_repeat: bool,
+    pub can_like: bool,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -72,6 +75,9 @@ impl PartialEq for MediaInfo {
             && self.spotify_liked == other.spotify_liked
             && self.shuffle_active == other.shuffle_active
             && self.repeat_mode == other.repeat_mode
+            && self.can_shuffle == other.can_shuffle
+            && self.can_repeat == other.can_repeat
+            && self.can_like == other.can_like
             && self.session_index == other.session_index
             && self.session_count == other.session_count
     }
@@ -307,6 +313,9 @@ fn detect_youtube_window_fallback() -> Option<MediaInfo> {
         spotify_liked: None,
         shuffle_active: false,
         repeat_mode: 0,
+        can_shuffle: false,
+        can_repeat: false,
+        can_like: false,
         session_index: 0,
         session_count: 1,
     })
@@ -951,34 +960,60 @@ fn execute_command(
                             }
                         }
                         MediaCommand::ToggleShuffle => {
-                            let cur = s
-                                .GetPlaybackInfo()
-                                .ok()
-                                .and_then(|pb| pb.IsShuffleActive().ok())
-                                .and_then(|v| v.Value().ok())
-                                .unwrap_or(false);
-                            if let Ok(op) = s.TryChangeShuffleActiveAsync(!cur) {
-                                let _ = await_op(&op, Duration::from_millis(400));
+                            let app_id = s
+                                .SourceAppUserModelId()
+                                .map(|v| v.to_string())
+                                .unwrap_or_default();
+                            if prettify_app_id(&app_id) == "Apple Music" {
+                                let _ = crate::notifications::toggle_apple_music_shuffle_uia();
+                            } else if is_browser_app_id(&app_id)
+                                && crate::browser_bridge::live_state()
+                                    .is_some_and(|st| st.can_shuffle)
+                            {
+                                let _ = crate::browser_bridge::send_command("toggle_shuffle");
+                            } else {
+                                let cur = s
+                                    .GetPlaybackInfo()
+                                    .ok()
+                                    .and_then(|pb| pb.IsShuffleActive().ok())
+                                    .and_then(|v| v.Value().ok())
+                                    .unwrap_or(false);
+                                if let Ok(op) = s.TryChangeShuffleActiveAsync(!cur) {
+                                    let _ = await_op(&op, Duration::from_millis(400));
+                                }
                             }
                         }
                         MediaCommand::CycleRepeat => {
-                            let cur = s
-                                .GetPlaybackInfo()
-                                .ok()
-                                .and_then(|pb| pb.AutoRepeatMode().ok())
-                                .and_then(|v| v.Value().ok())
-                                .unwrap_or(MediaPlaybackAutoRepeatMode::None);
-                            let next = match cur {
-                                MediaPlaybackAutoRepeatMode::None => {
-                                    MediaPlaybackAutoRepeatMode::List
+                            let app_id = s
+                                .SourceAppUserModelId()
+                                .map(|v| v.to_string())
+                                .unwrap_or_default();
+                            if prettify_app_id(&app_id) == "Apple Music" {
+                                let _ = crate::notifications::cycle_apple_music_repeat_uia();
+                            } else if is_browser_app_id(&app_id)
+                                && crate::browser_bridge::live_state()
+                                    .is_some_and(|st| st.can_repeat)
+                            {
+                                let _ = crate::browser_bridge::send_command("cycle_repeat");
+                            } else {
+                                let cur = s
+                                    .GetPlaybackInfo()
+                                    .ok()
+                                    .and_then(|pb| pb.AutoRepeatMode().ok())
+                                    .and_then(|v| v.Value().ok())
+                                    .unwrap_or(MediaPlaybackAutoRepeatMode::None);
+                                let next = match cur {
+                                    MediaPlaybackAutoRepeatMode::None => {
+                                        MediaPlaybackAutoRepeatMode::List
+                                    }
+                                    MediaPlaybackAutoRepeatMode::List => {
+                                        MediaPlaybackAutoRepeatMode::Track
+                                    }
+                                    _ => MediaPlaybackAutoRepeatMode::None,
+                                };
+                                if let Ok(op) = s.TryChangeAutoRepeatModeAsync(next) {
+                                    let _ = await_op(&op, Duration::from_millis(400));
                                 }
-                                MediaPlaybackAutoRepeatMode::List => {
-                                    MediaPlaybackAutoRepeatMode::Track
-                                }
-                                _ => MediaPlaybackAutoRepeatMode::None,
-                            };
-                            if let Ok(op) = s.TryChangeAutoRepeatModeAsync(next) {
-                                let _ = await_op(&op, Duration::from_millis(400));
                             }
                         }
                         MediaCommand::SwitchSession(_) | MediaCommand::ToggleLike => {}
@@ -1238,6 +1273,12 @@ fn spawn_media_thread(
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
+            {
+                let tx_bridge = tx_events.clone();
+                crate::browser_bridge::start(Arc::new(move || {
+                    let _ = tx_bridge.send(MediaMsg::SmcEvent);
+                }));
+            }
 
             let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
             let mut mgr_events_ok = false;
@@ -1289,50 +1330,65 @@ fn spawn_media_thread(
                                       tid_cache: &mut Option<(String, String)>,
                                       checked_key: &mut String| match msg {
                     MediaMsg::Cmd(MediaCommand::ToggleLike) => {
-                        let cid = spotify_client_id
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        if !cid.is_empty() && crate::spotify_auth::is_connected() {
-                            let tk = track_key.to_string();
-                            let cached_tid = tid_cache
-                                .as_ref()
-                                .and_then(|(k, id)| if k == &tk { Some(id.clone()) } else { None });
-                            let cur_liked = liked_ov
-                                .as_ref()
-                                .and_then(|(k, l)| if k == &tk { Some(*l) } else { None });
-                            let tx_done = tx_events.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("spotify-like-toggle".to_string())
-                                .stack_size(256 * 1024)
-                                .spawn(move || {
-                                    let (tid, now_liked) = if let (Some(id), Some(cur)) =
-                                        (cached_tid, cur_liked)
-                                    {
-                                        (id, cur)
-                                    } else if let Some((id, cur)) =
-                                        crate::spotify_auth::fetch_current_track_liked(&cid)
-                                    {
-                                        (id, cur)
+                        let browser_like = active_id
+                            .is_some_and(is_browser_app_id)
+                            && crate::browser_bridge::live_state().is_some_and(|st| st.can_like);
+                        if browser_like {
+                            let _ = crate::browser_bridge::send_command("toggle_like");
+                            had_smtc_event = true;
+                        } else {
+                            let cid = spotify_client_id
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            if !cid.is_empty() && crate::spotify_auth::is_connected() {
+                                let tk = track_key.to_string();
+                                let cached_tid = tid_cache.as_ref().and_then(|(k, id)| {
+                                    if k == &tk {
+                                        Some(id.clone())
                                     } else {
-                                        return;
-                                    };
-                                    let target = !now_liked;
-                                    let liked = if crate::spotify_auth::set_track_liked(
-                                        &cid, &tid, target,
-                                    ) {
-                                        target
-                                    } else {
-                                        now_liked
-                                    };
-                                    let _ = tx_done.send(MediaMsg::SpotifyLikedResult {
-                                        track_key: tk,
-                                        track_id: tid,
-                                        liked,
-                                    });
+                                        None
+                                    }
                                 });
+                                let cur_liked = liked_ov.as_ref().and_then(|(k, l)| {
+                                    if k == &tk {
+                                        Some(*l)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let tx_done = tx_events.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("spotify-like-toggle".to_string())
+                                    .stack_size(256 * 1024)
+                                    .spawn(move || {
+                                        let (tid, now_liked) =
+                                            if let (Some(id), Some(cur)) = (cached_tid, cur_liked) {
+                                                (id, cur)
+                                            } else if let Some((id, cur)) =
+                                                crate::spotify_auth::fetch_current_track_liked(&cid)
+                                            {
+                                                (id, cur)
+                                            } else {
+                                                return;
+                                            };
+                                        let target = !now_liked;
+                                        let liked = if crate::spotify_auth::set_track_liked(
+                                            &cid, &tid, target,
+                                        ) {
+                                            target
+                                        } else {
+                                            now_liked
+                                        };
+                                        let _ = tx_done.send(MediaMsg::SpotifyLikedResult {
+                                            track_key: tk,
+                                            track_id: tid,
+                                            liked,
+                                        });
+                                    });
+                            }
+                            had_smtc_event = true;
                         }
-                        had_smtc_event = true;
                     }
                     MediaMsg::Cmd(cmd) => {
                         execute_command(cmd, mgr, pinned, active_id);
@@ -1462,6 +1518,12 @@ fn spawn_media_thread(
                                             }
                                         }
                                     }
+                                    if let Ok(ctrls) = pb.Controls() {
+                                        next_info.can_shuffle =
+                                            ctrls.IsShuffleEnabled().unwrap_or(false);
+                                        next_info.can_repeat =
+                                            ctrls.IsRepeatEnabled().unwrap_or(false);
+                                    }
                                     next_info.shuffle_active = pb
                                         .IsShuffleActive()
                                         .ok()
@@ -1476,6 +1538,20 @@ fn spawn_media_thread(
                                         Some(MediaPlaybackAutoRepeatMode::Track) => 2,
                                         _ => 0,
                                     };
+                                }
+                                if next_info.is_apple_music {
+                                    next_info.can_shuffle = true;
+                                    next_info.can_repeat = true;
+                                    if let Some(am_ctrl) =
+                                        crate::notifications::read_apple_music_uia_controls()
+                                    {
+                                        if let Some(sh) = am_ctrl.shuffle {
+                                            next_info.shuffle_active = sh;
+                                        }
+                                        if let Some(rp) = am_ctrl.repeat_mode {
+                                            next_info.repeat_mode = rp;
+                                        }
+                                    }
                                 }
                                 next_info.playback_rate = playback_rate;
                                 let media_props = session
@@ -1922,6 +1998,22 @@ fn spawn_media_thread(
                                                     None
                                                 }
                                             });
+                                        if is_browser_app_id(&next_info.raw_app_id) {
+                                            if let Some(bs) = crate::browser_bridge::live_state() {
+                                                next_info.can_shuffle = bs.can_shuffle;
+                                                next_info.can_repeat = bs.can_repeat;
+                                                next_info.can_like = bs.can_like;
+                                                if let Some(sh) = bs.shuffle {
+                                                    next_info.shuffle_active = sh;
+                                                }
+                                                if let Some(rp) = bs.repeat {
+                                                    next_info.repeat_mode = rp;
+                                                }
+                                                if let Some(lk) = bs.liked {
+                                                    next_info.spotify_liked = Some(lk);
+                                                }
+                                            }
+                                        }
 
                                         // Maintain the single-track PlayingMusicGuard ONLY for actively
                                         // playing real browser music; only clear THIS browser's guard
@@ -2041,6 +2133,9 @@ fn spawn_media_thread(
                             || guard.spotify_liked != next_info.spotify_liked
                             || guard.shuffle_active != next_info.shuffle_active
                             || guard.repeat_mode != next_info.repeat_mode
+                            || guard.can_shuffle != next_info.can_shuffle
+                            || guard.can_repeat != next_info.can_repeat
+                            || guard.can_like != next_info.can_like
                             || guard.browser_tab_hint != next_info.browser_tab_hint
                             || guard.session_index != next_info.session_index
                             || guard.session_count != next_info.session_count;

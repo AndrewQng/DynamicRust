@@ -1,0 +1,220 @@
+(() => {
+  const host = location.hostname.toLowerCase();
+
+  function isPressed(el) {
+    if (!el) return false;
+    const aria = (el.getAttribute('aria-pressed') || '').toLowerCase();
+    if (aria === 'true') return true;
+    if (aria === 'false') return false;
+    const cls = (el.className || '').toString().toLowerCase();
+    return cls.includes('active') || cls.includes('selected') || cls.includes('m-active');
+  }
+
+  function clickVisible(el) {
+    if (!el) return false;
+    el.click();
+    return true;
+  }
+
+  function getSpotifyState() {
+    const shuf = document.querySelector('[data-testid="control-button-shuffle"]');
+    const rep = document.querySelector('[data-testid="control-button-repeat"]');
+    const like =
+      document.querySelector('[data-testid="add-button"][aria-checked]') ||
+      document.querySelector('[data-testid="NowPlayingBar"] button[aria-checked]') ||
+      document.querySelector('footer button[aria-label*="Like"], footer button[aria-label*="Save"], footer button[aria-label*="Remove from"]');
+
+    const shufActive = shuf ? (shuf.getAttribute('aria-checked') === 'true' || isPressed(shuf)) : false;
+    let repeat = 0;
+    if (rep) {
+      const ariaChecked = (rep.getAttribute('aria-checked') || '').toLowerCase();
+      const label = (rep.getAttribute('aria-label') || '').toLowerCase();
+      if (ariaChecked === 'mixed' || label.includes('repeat one') || label.includes('lặp lại một') || label.includes('1')) {
+        repeat = 2;
+      } else if (ariaChecked === 'true' || isPressed(rep)) {
+        repeat = 1;
+      }
+    }
+    const liked = like
+      ? like.getAttribute('aria-checked') === 'true' || isPressed(like)
+      : null;
+
+    return {
+      source: 'spotify',
+      can_shuffle: Boolean(shuf),
+      can_repeat: Boolean(rep),
+      can_like: Boolean(like),
+      shuffle: shuf ? shufActive : null,
+      repeat: rep ? repeat : null,
+      liked,
+      shufEl: shuf,
+      repEl: rep,
+      likeEl: like,
+    };
+  }
+
+  function getYtmState() {
+    const shuf = document.querySelector('ytmusic-player-bar tp-yt-paper-icon-button.shuffle, ytmusic-player-bar button[aria-label*="Shuffle"], ytmusic-player-bar button[aria-label*="Trộn"]');
+    const rep = document.querySelector('ytmusic-player-bar tp-yt-paper-icon-button.repeat, ytmusic-player-bar button[aria-label*="Repeat"], ytmusic-player-bar button[aria-label*="Lặp"]');
+    const like = document.querySelector('ytmusic-player-bar #like-button-renderer #button-shape-like button, ytmusic-player-bar yt-button-shape#button-shape-like button');
+
+    let repeat = 0;
+    const bar = document.querySelector('ytmusic-player-bar');
+    const repMode = (bar?.getAttribute('repeat-mode_') || bar?.getAttribute('repeat-mode') || '').toUpperCase();
+    if (repMode === 'ONE') {
+      repeat = 2;
+    } else if (repMode === 'ALL') {
+      repeat = 1;
+    } else if (rep) {
+      const lbl = (rep.getAttribute('aria-label') || '').toLowerCase();
+      if (lbl.includes('one') || lbl.includes('một')) repeat = 2;
+      else if (isPressed(rep)) repeat = 1;
+    }
+
+    const liked = like ? isPressed(like) : null;
+    return {
+      source: 'ytmusic',
+      can_shuffle: Boolean(shuf),
+      can_repeat: Boolean(rep),
+      can_like: Boolean(like),
+      shuffle: shuf ? isPressed(shuf) : null,
+      repeat: rep ? repeat : null,
+      liked,
+      shufEl: shuf,
+      repEl: rep,
+      likeEl: like,
+    };
+  }
+
+  function getYouTubeState() {
+    const shuf = document.querySelector('#playlist-actions button[aria-label*="Shuffle"], #playlist button[aria-label*="Shuffle"], #playlist button[aria-label*="Trộn"]');
+    const repBtn = document.querySelector('#playlist-actions button[aria-label*="Loop"], #playlist button[aria-label*="Loop"], #playlist button[aria-label*="Lặp"]');
+    const like = document.querySelector('ytd-watch-metadata like-button-view-model button, #segmented-like-button button');
+    const video = document.querySelector('video.html5-main-video');
+
+    let repeat = 0;
+    if (video?.loop) {
+      repeat = 2;
+    } else if (repBtn && isPressed(repBtn)) {
+      repeat = 1;
+    }
+
+    const liked = like ? isPressed(like) : null;
+    return {
+      source: 'youtube',
+      can_shuffle: Boolean(shuf),
+      can_repeat: Boolean(repBtn || video),
+      can_like: Boolean(like),
+      shuffle: shuf ? isPressed(shuf) : null,
+      repeat,
+      liked,
+      shufEl: shuf,
+      repEl: repBtn,
+      likeEl: like,
+      videoEl: video,
+    };
+  }
+
+  function getSoundCloudState() {
+    const shuf = document.querySelector('.playControls__shuffle .shuffleControl, button.shuffleControl');
+    const rep = document.querySelector('.playControls__repeat .repeatControl, button.repeatControl');
+    const like = document.querySelector('.playControls__soundBadge .playbackSoundBadge__like, .playControls button.sc-button-like');
+
+    let repeat = 0;
+    if (rep) {
+      const cls = (rep.className || '').toLowerCase();
+      if (cls.includes('m-one')) repeat = 2;
+      else if (cls.includes('m-all') || cls.includes('m-active') || isPressed(rep)) repeat = 1;
+    }
+
+    const liked = like
+      ? like.classList.contains('sc-button-selected') || isPressed(like)
+      : null;
+
+    return {
+      source: 'soundcloud',
+      can_shuffle: Boolean(shuf),
+      can_repeat: Boolean(rep),
+      can_like: Boolean(like),
+      shuffle: shuf ? isPressed(shuf) : null,
+      repeat: rep ? repeat : null,
+      liked,
+      shufEl: shuf,
+      repEl: rep,
+      likeEl: like,
+    };
+  }
+
+  function readSiteState() {
+    if (host.includes('open.spotify.com')) return getSpotifyState();
+    if (host.includes('music.youtube.com')) return getYtmState();
+    if (host.includes('youtube.com')) return getYouTubeState();
+    if (host.includes('soundcloud.com')) return getSoundCloudState();
+    return null;
+  }
+
+  let lastJson = '';
+  async function pushState(force = false) {
+    if (!chrome?.runtime?.id) return;
+    const raw = readSiteState();
+    if (!raw) return;
+    const payload = {
+      source: raw.source,
+      shuffle: raw.shuffle,
+      repeat: raw.repeat,
+      liked: raw.liked,
+      can_shuffle: raw.can_shuffle,
+      can_repeat: raw.can_repeat,
+      can_like: raw.can_like,
+    };
+    const json = JSON.stringify(payload);
+    if (!force && json === lastJson) return;
+    lastJson = json;
+    try {
+      await chrome.runtime.sendMessage({ type: 'rustamic-state', payload });
+    } catch {
+      // Service worker asleep or reloading
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type !== 'rustamic-cmd') return false;
+    const st = readSiteState();
+    if (!st) {
+      sendResponse({ ok: false });
+      return true;
+    }
+    let ok = false;
+    if (msg.cmd === 'toggle_shuffle') {
+      ok = clickVisible(st.shufEl);
+    } else if (msg.cmd === 'cycle_repeat') {
+      if (st.repEl) {
+        ok = clickVisible(st.repEl);
+      } else if (st.videoEl) {
+        st.videoEl.loop = !st.videoEl.loop;
+        ok = true;
+      }
+    } else if (msg.cmd === 'toggle_like') {
+      ok = clickVisible(st.likeEl);
+    }
+    setTimeout(() => void pushState(true), 180);
+    sendResponse({ ok });
+    return true;
+  });
+
+  let debounceTimer = null;
+  const observer = new MutationObserver(() => {
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => void pushState(false), 300);
+  });
+  if (document.body) {
+    observer.observe(document.body, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-pressed', 'aria-checked', 'aria-label', 'class', 'repeat-mode_'],
+    });
+  }
+
+  void pushState(true);
+  setInterval(() => void pushState(false), 5000);
+})();

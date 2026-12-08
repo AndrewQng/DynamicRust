@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "Rustamic Media Bridge",
+  "version": "1.0.0",
+  "description": "Sync & control Shuffle, Repeat, and Like on YouTube, YouTube Music, SoundCloud, and Spotify Web (including Free) from Rustamic.",
+  "permissions": [
+    "tabs",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "*://www.youtube.com/*",
+    "*://music.youtube.com/*",
+    "*://soundcloud.com/*",
+    "*://open.spotify.com/*"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_title": "Rustamic Media Bridge",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://www.youtube.com/*",
+        "*://music.youtube.com/*",
+        "*://soundcloud.com/*",
+        "*://open.spotify.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

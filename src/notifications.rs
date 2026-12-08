@@ -24,12 +24,12 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
     IUIAutomationCondition, IUIAutomationElement, IUIAutomationInvokePattern,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-    TreeScope_Descendants, TreeScope_Element, UIA_AutomationIdPropertyId,
-    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
-    UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, ToggleState_On, TreeScope_Descendants, TreeScope_Element,
+    UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
     UIA_RangeValuePatternId, UIA_SelectionItemPatternId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_ValuePatternId,
+    UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
@@ -1978,6 +1978,12 @@ fn combine_current_and_duration(
     Some((cur, total))
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AppleMusicControlsState {
+    pub shuffle: Option<bool>,
+    pub repeat_mode: Option<u8>,
+}
+
 #[derive(Default)]
 struct AppleMusicUiaReader {
     uia: Option<IUIAutomation>,
@@ -1985,6 +1991,8 @@ struct AppleMusicUiaReader {
     current_time_el: Option<IUIAutomationElement>,
     duration_el: Option<IUIAutomationElement>,
     scrubber_el: Option<IUIAutomationElement>,
+    shuffle_el: Option<IUIAutomationElement>,
+    repeat_el: Option<IUIAutomationElement>,
     last_discover_at: Option<Instant>,
 }
 
@@ -1994,6 +2002,8 @@ impl AppleMusicUiaReader {
         self.current_time_el = None;
         self.duration_el = None;
         self.scrubber_el = None;
+        self.shuffle_el = None;
+        self.repeat_el = None;
     }
 
     fn ensure_uia(&mut self) -> Option<&IUIAutomation> {
@@ -2097,25 +2107,36 @@ impl AppleMusicUiaReader {
                 return false;
             };
             // Narrow main-window searches to TransportBar -> LCD so we only scan ~15 nodes.
-            let container = if is_mini {
-                root
-            } else if let Some(tb) = Self::find_by_automation_id(&uia, &root, "TransportBar") {
-                Self::find_by_automation_id(&uia, &tb, "LCD").unwrap_or(tb)
+            let transport_root = if is_mini {
+                root.clone()
             } else {
-                Self::find_by_automation_id(&uia, &root, "LCD").unwrap_or(root)
+                Self::find_by_automation_id(&uia, &root, "TransportBar").unwrap_or(root)
+            };
+            let lcd_container = if is_mini {
+                transport_root.clone()
+            } else {
+                Self::find_by_automation_id(&uia, &transport_root, "LCD")
+                    .unwrap_or_else(|| transport_root.clone())
             };
 
-            self.current_time_el = Self::find_by_automation_id(&uia, &container, "CurrentTime");
-            self.duration_el = Self::find_by_automation_id(&uia, &container, "Duration");
+            self.current_time_el =
+                Self::find_by_automation_id(&uia, &lcd_container, "CurrentTime");
+            self.duration_el = Self::find_by_automation_id(&uia, &lcd_container, "Duration");
             self.scrubber_el = if is_mini {
-                Self::find_by_automation_id(&uia, &container, "Scrubber")
-                    .or_else(|| Self::find_by_automation_id(&uia, &container, "LCDScrubber"))
+                Self::find_by_automation_id(&uia, &lcd_container, "Scrubber")
+                    .or_else(|| Self::find_by_automation_id(&uia, &lcd_container, "LCDScrubber"))
             } else {
-                Self::find_by_automation_id(&uia, &container, "LCDScrubber")
-                    .or_else(|| Self::find_by_automation_id(&uia, &container, "Scrubber"))
+                Self::find_by_automation_id(&uia, &lcd_container, "LCDScrubber")
+                    .or_else(|| Self::find_by_automation_id(&uia, &lcd_container, "Scrubber"))
             };
+            self.shuffle_el =
+                Self::find_by_automation_id(&uia, &transport_root, "ShuffleButton");
+            self.repeat_el = Self::find_by_automation_id(&uia, &transport_root, "RepeatButton");
         }
-        self.current_time_el.is_some() || self.scrubber_el.is_some()
+        self.current_time_el.is_some()
+            || self.scrubber_el.is_some()
+            || self.shuffle_el.is_some()
+            || self.repeat_el.is_some()
     }
 
     fn read_timeline(&mut self) -> Option<AppleMusicTimeline> {
@@ -2231,6 +2252,106 @@ impl AppleMusicUiaReader {
             pat.SetValue(target).is_ok()
         }
     }
+
+    fn read_controls(&mut self) -> Option<AppleMusicControlsState> {
+        if !self.ensure_elements() {
+            return None;
+        }
+        let shuffle = self.shuffle_el.as_ref().and_then(|el| unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .ok()
+                .and_then(|p| p.CurrentToggleState().ok())
+                .map(|st| st == ToggleState_On)
+        });
+        let repeat_mode = self.repeat_el.as_ref().and_then(|el| unsafe {
+            let name = el
+                .CurrentName()
+                .ok()
+                .map(|b| b.to_string().to_lowercase())
+                .unwrap_or_default();
+            if name.contains("one") || name.contains("một") || name.contains('1') {
+                Some(2)
+            } else if name.contains("all")
+                || name.contains("tất cả")
+                || name.contains("on")
+                || name.contains("bật")
+            {
+                Some(1)
+            } else if name.contains("off") || name.contains("tắt") || name.contains("none") {
+                Some(0)
+            } else {
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .ok()
+                    .and_then(|p| p.CurrentToggleState().ok())
+                    .map(|st| if st == ToggleState_On { 1 } else { 0 })
+            }
+        });
+        if shuffle.is_none() && repeat_mode.is_none() {
+            None
+        } else {
+            Some(AppleMusicControlsState {
+                shuffle,
+                repeat_mode,
+            })
+        }
+    }
+
+    fn toggle_shuffle(&mut self) -> bool {
+        if !self.ensure_elements() {
+            return false;
+        }
+        let Some(ref el) = self.shuffle_el else {
+            return false;
+        };
+        unsafe {
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                if pat.Toggle().is_ok() {
+                    return true;
+                }
+            }
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            {
+                return pat.Invoke().is_ok();
+            }
+            false
+        }
+    }
+
+    fn cycle_repeat(&mut self) -> bool {
+        if !self.ensure_elements() {
+            return false;
+        }
+        let Some(ref el) = self.repeat_el else {
+            return false;
+        };
+        unsafe {
+            if let Ok(pat) = el
+                .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                )
+            {
+                if pat.DoDefaultAction().is_ok() {
+                    return true;
+                }
+            }
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            {
+                if pat.Invoke().is_ok() {
+                    return true;
+                }
+            }
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                return pat.Toggle().is_ok();
+            }
+            false
+        }
+    }
 }
 
 thread_local! {
@@ -2248,6 +2369,21 @@ pub fn read_apple_music_uia_timeline() -> Option<AppleMusicTimeline> {
 /// WinRT SMTC `TryChangePlaybackPositionAsync` is ignored by Apple Music.
 pub fn seek_apple_music_uia(secs: f64, duration_hint: f64) -> bool {
     APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().seek(secs, duration_hint))
+}
+
+/// Reads Apple Music Windows `ShuffleButton` and `RepeatButton` state via UI Automation.
+pub fn read_apple_music_uia_controls() -> Option<AppleMusicControlsState> {
+    APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().read_controls())
+}
+
+/// Toggles Apple Music Windows `ShuffleButton` in the background via UI Automation.
+pub fn toggle_apple_music_shuffle_uia() -> bool {
+    APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().toggle_shuffle())
+}
+
+/// Cycles Apple Music Windows `RepeatButton` (Off -> All -> One) in the background via UI Automation.
+pub fn cycle_apple_music_repeat_uia() -> bool {
+    APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().cycle_repeat())
 }
 
 #[cfg(test)]
