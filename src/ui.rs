@@ -163,6 +163,7 @@ pub enum WidgetAction {
     SetLanguage(&'static str),
     SpotifyConnect,
     SpotifyDisconnect,
+    CopySpotifyUri,
     FocusField(FieldId),
     DragSlider {
         id: SliderId,
@@ -199,6 +200,8 @@ pub enum UiEffect {
     TrimRam,
     ResetConfig,
     PasteFocusedField,
+    #[allow(dead_code)]
+    CopyText(String),
     SpotifyConnect,
     SpotifyDisconnect,
 }
@@ -331,6 +334,7 @@ pub struct UiState {
     pub scroll_y: f32,
     pub max_scroll: f32,
     pub spotify_connected: bool,
+    spotify_uri_copied_until: Option<Instant>,
     edge_reveal_until: Option<Instant>,
     pub spotify_liked_local: Option<bool>,
     was_spotify_track: bool,
@@ -455,6 +459,7 @@ impl UiState {
             scroll_y: 0.0,
             max_scroll: 0.0,
             spotify_connected: crate::spotify_auth::is_connected(),
+            spotify_uri_copied_until: None,
             edge_reveal_until: None,
             spotify_liked_local: None,
             was_spotify_track: false,
@@ -2147,6 +2152,13 @@ impl UiState {
                 }
                 WidgetAction::SpotifyDisconnect => {
                     effects.push(UiEffect::SpotifyDisconnect);
+                }
+                WidgetAction::CopySpotifyUri => {
+                    self.spotify_uri_copied_until =
+                        Some(Instant::now() + std::time::Duration::from_secs(2));
+                    effects.push(UiEffect::CopyText(
+                        crate::spotify_auth::REDIRECT_URI.to_string(),
+                    ));
                 }
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
@@ -6961,6 +6973,225 @@ impl UiState {
             }
 
             StudioTab::Island => {
+                // Spotify Login (OAuth PKCE) — pinned at the very top of Island Behavior
+                {
+                    let card_h = 116.0;
+                    if y + card_h > view_y && y < view_y + view_h {
+                        r.fill_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            14.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.08),
+                        );
+                        r.draw_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            14.0,
+                            1.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.14),
+                        );
+                        r.draw_text(
+                            tr.spotify_auth_title,
+                            inner_x + 12.0,
+                            y + 7.0,
+                            row_w - 130.0,
+                            17.0,
+                            family,
+                            12.5 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        if self.spotify_connected {
+                            let status_txt = format!("\u{25CF} {}", tr.spotify_connected);
+                            r.draw_text(
+                                &status_txt,
+                                inner_x + row_w - 122.0,
+                                y + 7.0,
+                                110.0,
+                                17.0,
+                                family,
+                                10.5 * fscale,
+                                700,
+                                accent,
+                                TextAlign::Right,
+                                crisp,
+                            );
+                        }
+                        r.draw_text(
+                            tr.spotify_step1,
+                            inner_x + 12.0,
+                            y + 26.0,
+                            row_w - 24.0,
+                            15.0,
+                            family,
+                            10.2 * fscale,
+                            base_w,
+                            Rgba::new(1.0, 1.0, 1.0, 0.72),
+                            TextAlign::Left,
+                            crisp,
+                        );
+
+                        // Redirect URI box + 1-click Copy URI button
+                        let copy_w = 82.0;
+                        let uri_w = (row_w - copy_w - 30.0).max(120.0);
+                        let uri_y = y + 43.0;
+                        r.fill_rounded_rect(
+                            inner_x + 12.0,
+                            uri_y,
+                            uri_w,
+                            21.0,
+                            7.0,
+                            Rgba::new(0.0, 0.0, 0.0, 0.24),
+                        );
+                        r.draw_text(
+                            crate::spotify_auth::REDIRECT_URI,
+                            inner_x + 19.0,
+                            uri_y,
+                            uri_w - 14.0,
+                            21.0,
+                            family,
+                            10.0 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.86),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let copy_rect = RectF {
+                            x: inner_x + row_w - copy_w - 10.0,
+                            y: uri_y,
+                            w: copy_w,
+                            h: 21.0,
+                        };
+                        let copied_active = self
+                            .spotify_uri_copied_until
+                            .is_some_and(|t| Instant::now() < t);
+                        let copy_hov = copy_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            copy_rect.x,
+                            copy_rect.y,
+                            copy_rect.w,
+                            copy_rect.h,
+                            10.5,
+                            copy_hov,
+                            copied_active,
+                            accent,
+                        );
+                        r.draw_text(
+                            if copied_active {
+                                tr.spotify_copied
+                            } else {
+                                tr.spotify_copy_uri
+                            },
+                            copy_rect.x,
+                            copy_rect.y,
+                            copy_rect.w,
+                            copy_rect.h,
+                            family,
+                            10.0 * fscale,
+                            600,
+                            if copied_active {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.92)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: copy_rect,
+                            action: WidgetAction::CopySpotifyUri,
+                        });
+
+                        // Step 2 + Client ID input + Connect/Disconnect
+                        r.draw_text(
+                            tr.spotify_step2,
+                            inner_x + 12.0,
+                            y + 68.0,
+                            row_w - 24.0,
+                            15.0,
+                            family,
+                            10.2 * fscale,
+                            base_w,
+                            Rgba::new(1.0, 1.0, 1.0, 0.72),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let btn_w = 96.0;
+                        let input_y = y + 85.0;
+                        let btn_rect = RectF {
+                            x: inner_x + row_w - btn_w - 10.0,
+                            y: input_y,
+                            w: btn_w,
+                            h: 23.0,
+                        };
+                        let id_rect = RectF {
+                            x: inner_x + 12.0,
+                            y: input_y,
+                            w: (row_w - btn_w - 30.0).max(120.0),
+                            h: 23.0,
+                        };
+                        self.draw_field_box(
+                            r,
+                            id_rect,
+                            FieldId::SpotifyClientId,
+                            "",
+                            view_y,
+                            view_h,
+                            accent,
+                            family,
+                            fscale,
+                            crisp,
+                        );
+                        let btn_hov = btn_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            btn_rect.x,
+                            btn_rect.y,
+                            btn_rect.w,
+                            btn_rect.h,
+                            11.5,
+                            btn_hov,
+                            self.spotify_connected,
+                            accent,
+                        );
+                        r.draw_text(
+                            if self.spotify_connected {
+                                tr.spotify_disconnect
+                            } else {
+                                tr.spotify_connect
+                            },
+                            btn_rect.x,
+                            btn_rect.y,
+                            btn_rect.w,
+                            btn_rect.h,
+                            family,
+                            11.0 * fscale,
+                            600,
+                            if self.spotify_connected {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.94)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: btn_rect,
+                            action: if self.spotify_connected {
+                                WidgetAction::SpotifyDisconnect
+                            } else {
+                                WidgetAction::SpotifyConnect
+                            },
+                        });
+                    }
+                    y += card_h + 8.0;
+                }
+
                 let pos = self.config.dock_position.clone();
                 y = self.draw_pills_row(
                     r,
@@ -7584,122 +7815,6 @@ impl UiState {
                     base_w,
                     crisp,
                 );
-
-                // Spotify Like Sync (OAuth PKCE Client ID + Connect/Disconnect)
-                {
-                    let card_h = 68.0;
-                    if y + card_h > view_y && y < view_y + view_h {
-                        r.fill_rounded_rect(
-                            inner_x,
-                            y,
-                            row_w,
-                            card_h,
-                            12.0,
-                            Rgba::new(1.0, 1.0, 1.0, 0.065),
-                        );
-                        r.draw_rounded_rect(
-                            inner_x,
-                            y,
-                            row_w,
-                            card_h,
-                            12.0,
-                            1.0,
-                            Rgba::new(1.0, 1.0, 1.0, 0.12),
-                        );
-                        r.draw_text(
-                            tr.spotify_auth_title,
-                            inner_x + 12.0,
-                            y + 6.0,
-                            row_w - 24.0,
-                            17.0,
-                            family,
-                            12.2 * fscale,
-                            600,
-                            Rgba::new(1.0, 1.0, 1.0, 0.95),
-                            TextAlign::Left,
-                            crisp,
-                        );
-                        r.draw_text(
-                            tr.spotify_auth_sub,
-                            inner_x + 12.0,
-                            y + 22.0,
-                            row_w - 24.0,
-                            14.0,
-                            family,
-                            10.0 * fscale,
-                            base_w,
-                            Rgba::new(1.0, 1.0, 1.0, 0.58),
-                            TextAlign::Left,
-                            crisp,
-                        );
-                        let btn_w = 96.0;
-                        let btn_rect = RectF {
-                            x: inner_x + row_w - btn_w - 10.0,
-                            y: y + 38.0,
-                            w: btn_w,
-                            h: 23.0,
-                        };
-                        let id_rect = RectF {
-                            x: inner_x + 12.0,
-                            y: y + 38.0,
-                            w: (row_w - btn_w - 30.0).max(120.0),
-                            h: 23.0,
-                        };
-                        self.draw_field_box(
-                            r,
-                            id_rect,
-                            FieldId::SpotifyClientId,
-                            "",
-                            view_y,
-                            view_h,
-                            accent,
-                            family,
-                            fscale,
-                            crisp,
-                        );
-                        let btn_hov = btn_rect.contains(self.mouse_x, self.mouse_y);
-                        r.draw_glass_pill_btn(
-                            btn_rect.x,
-                            btn_rect.y,
-                            btn_rect.w,
-                            btn_rect.h,
-                            11.5,
-                            btn_hov,
-                            self.spotify_connected,
-                            accent,
-                        );
-                        r.draw_text(
-                            if self.spotify_connected {
-                                tr.spotify_disconnect
-                            } else {
-                                tr.spotify_connect
-                            },
-                            btn_rect.x,
-                            btn_rect.y,
-                            btn_rect.w,
-                            btn_rect.h,
-                            family,
-                            11.0 * fscale,
-                            600,
-                            if self.spotify_connected {
-                                accent
-                            } else {
-                                Rgba::new(1.0, 1.0, 1.0, 0.94)
-                            },
-                            TextAlign::Center,
-                            crisp,
-                        );
-                        self.widgets.push(HitItem {
-                            rect: btn_rect,
-                            action: if self.spotify_connected {
-                                WidgetAction::SpotifyDisconnect
-                            } else {
-                                WidgetAction::SpotifyConnect
-                            },
-                        });
-                    }
-                    y += card_h + 7.0;
-                }
 
                 let magnetic_snap = self.config.magnetic_snap;
                 y = self.draw_toggle_row(
@@ -8472,6 +8587,11 @@ impl UiState {
         };
 
         let unit_w = if unit.is_empty() { 0.0 } else { 20.0 };
+        let align = if field == FieldId::SpotifyClientId {
+            TextAlign::Left
+        } else {
+            TextAlign::Right
+        };
         r.draw_text(
             &text,
             rect.x + 8.0,
@@ -8482,7 +8602,7 @@ impl UiState {
             12.0 * fscale,
             600,
             Rgba::new(1.0, 1.0, 1.0, 0.98),
-            TextAlign::Right,
+            align,
             crisp,
         );
         if !unit.is_empty() {

@@ -814,6 +814,7 @@ impl MacApp {
                     self.ui.dirty = true;
                 }
                 UiEffect::PasteFocusedField
+                | UiEffect::CopyText(_)
                 | UiEffect::SpotifyConnect
                 | UiEffect::SpotifyDisconnect => {}
             }

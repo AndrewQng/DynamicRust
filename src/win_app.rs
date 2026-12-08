@@ -1294,6 +1294,30 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     }
                 }
             }
+            UiEffect::CopyText(text) => {
+                unsafe {
+                    use windows::Win32::Foundation::HANDLE;
+                    use windows::Win32::System::DataExchange::{
+                        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+                    };
+                    use windows::Win32::System::Memory::{
+                        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+                    };
+                    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                    if OpenClipboard(ctx.hwnd).is_ok() {
+                        let _ = EmptyClipboard();
+                        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+                            let ptr = GlobalLock(hmem) as *mut u16;
+                            if !ptr.is_null() {
+                                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                                let _ = GlobalUnlock(hmem);
+                                let _ = SetClipboardData(13, HANDLE(hmem.0));
+                            }
+                        }
+                        let _ = CloseClipboard();
+                    }
+                }
+            }
             UiEffect::SpotifyConnect => {
                 let cid = if ctx.ui.focused_field == Some(crate::ui::FieldId::SpotifyClientId) {
                     ctx.ui.edit_buffer.trim().to_string()
