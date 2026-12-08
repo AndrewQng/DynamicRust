@@ -74,6 +74,7 @@ const WM_APP_LYRICS: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
+const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -1105,6 +1106,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 }
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
+                ctx.media_ctrl
+                    .set_spotify_client_id(&ctx.ui.config.spotify_client_id);
                 if (ctx.ui.config.show_sys_stats && !prev_sys)
                     || (ctx.ui.config.show_battery && !prev_bat)
                     || (ctx.ui.config.show_privacy_dots && !prev_priv)
@@ -1265,6 +1268,62 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.ui.set_anchor(expand_up, align);
                 refresh_monitor_hz(ctx);
                 sync_timers(ctx);
+            }
+            UiEffect::PasteFocusedField => {
+                unsafe {
+                    use windows::Win32::System::DataExchange::{
+                        CloseClipboard, GetClipboardData, OpenClipboard,
+                    };
+                    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+                    if OpenClipboard(ctx.hwnd).is_ok() {
+                        if let Ok(handle) = GetClipboardData(13) {
+                            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+                            let ptr = GlobalLock(hmem) as *const u16;
+                            if !ptr.is_null() {
+                                let mut len = 0usize;
+                                while len < 256 && *ptr.add(len) != 0 {
+                                    len += 1;
+                                }
+                                let text =
+                                    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                                ctx.ui.paste_into_focused_field(&text);
+                                let _ = GlobalUnlock(hmem);
+                            }
+                        }
+                        let _ = CloseClipboard();
+                    }
+                }
+            }
+            UiEffect::SpotifyConnect => {
+                let cid = if ctx.ui.focused_field == Some(crate::ui::FieldId::SpotifyClientId) {
+                    ctx.ui.edit_buffer.trim().to_string()
+                } else {
+                    ctx.ui.config.spotify_client_id.trim().to_string()
+                };
+                if !cid.is_empty() {
+                    ctx.ui.config.spotify_client_id = cid.clone();
+                    ctx.ui.focused_field = None;
+                    let _ = config::save_config(&ctx.ui.config);
+                    ctx.media_ctrl.set_spotify_client_id(&cid);
+                    let hwnd_raw = ctx.hwnd.0 as isize;
+                    crate::spotify_auth::start_oauth_login(
+                        cid,
+                        Box::new(move |_| unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_APP_SPOTIFY_AUTH,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }),
+                    );
+                }
+            }
+            UiEffect::SpotifyDisconnect => {
+                crate::spotify_auth::disconnect();
+                ctx.ui.spotify_connected = false;
+                ctx.ui.spotify_liked_local = None;
+                ctx.ui.dirty = true;
             }
         }
     }
@@ -1770,6 +1829,14 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_SPOTIFY_AUTH => {
+            with_ctx(|ctx| {
+                ctx.ui.spotify_connected = crate::spotify_auth::is_connected();
+                ctx.ui.dirty = true;
+                ctx.media_ctrl.trigger_spotify_sync();
+            });
+            LRESULT(0)
+        }
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
@@ -2156,7 +2223,10 @@ pub fn run() {
             win_rect: init_rect,
             ui: ui_state,
             perf: perf_state,
-            media_ctrl,
+            media_ctrl: {
+                media_ctrl.set_spotify_client_id(&config::load_config().spotify_client_id);
+                media_ctrl
+            },
             lyrics_ctrl,
             notif_ctrl,
             sys_ctrl,

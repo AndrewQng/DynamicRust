@@ -550,6 +550,9 @@ impl CoreRuntime {
                     self.reposition_requested = true;
                     self.ui.dirty = true;
                 }
+                UiEffect::PasteFocusedField
+                | UiEffect::SpotifyConnect
+                | UiEffect::SpotifyDisconnect => {}
             }
         }
     }

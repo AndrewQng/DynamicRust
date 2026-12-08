@@ -104,12 +104,19 @@ enum MediaMsg {
     Cmd(MediaCommand),
     PropsChanged,
     SmcEvent,
+    TriggerSpotifySync,
+    SpotifyLikedResult {
+        track_key: String,
+        track_id: String,
+        liked: bool,
+    },
 }
 
 pub struct MediaController {
     pub latest: Arc<Mutex<MediaInfo>>,
     tx: Sender<MediaMsg>,
     web_browsing_mode: Arc<AtomicBool>,
+    spotify_client_id: Arc<Mutex<String>>,
 }
 
 impl MediaController {
@@ -122,6 +129,20 @@ impl MediaController {
         if prev != enabled {
             let _ = self.tx.send(MediaMsg::PropsChanged);
         }
+    }
+
+    pub fn set_spotify_client_id(&self, id: &str) {
+        if let Ok(mut g) = self.spotify_client_id.lock() {
+            let trimmed = id.trim().to_string();
+            if *g != trimmed {
+                *g = trimmed;
+                let _ = self.tx.send(MediaMsg::TriggerSpotifySync);
+            }
+        }
+    }
+
+    pub fn trigger_spotify_sync(&self) {
+        let _ = self.tx.send(MediaMsg::TriggerSpotifySync);
     }
 }
 
@@ -1208,6 +1229,7 @@ fn spawn_media_thread(
     tx_events: Sender<MediaMsg>,
     rx: Receiver<MediaMsg>,
     web_browsing_mode: Arc<AtomicBool>,
+    spotify_client_id: Arc<Mutex<String>>,
 ) {
     let _ = std::thread::Builder::new()
         .name("media-smtc".to_string())
@@ -1241,6 +1263,8 @@ fn spawn_media_thread(
             let mut tab_hint_attempts: u8 = 0;
             let mut am_sync = AppleMusicSyncState::new(Instant::now());
             let mut spotify_liked_override: Option<(String, bool)> = None;
+            let mut cached_spotify_track_id: Option<(String, String)> = None;
+            let mut spotify_checked_key = String::new();
 
             loop {
                 if manager.is_none() {
@@ -1261,12 +1285,47 @@ fn spawn_media_thread(
                                       pinned: &mut Option<String>,
                                       active_id: Option<&str>,
                                       track_key: &str,
-                                      liked_ov: &mut Option<(String, bool)>| match msg {
+                                      liked_ov: &mut Option<(String, bool)>,
+                                      tid_cache: &mut Option<(String, String)>,
+                                      checked_key: &mut String| match msg {
                     MediaMsg::Cmd(MediaCommand::ToggleLike) => {
-                        if let Some(liked) =
-                            crate::notifications::toggle_spotify_like_uia(cached_tab_hint.as_ref())
-                        {
-                            *liked_ov = Some((track_key.to_string(), liked));
+                        let cid = spotify_client_id
+                            .lock()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        if !cid.is_empty() && crate::spotify_auth::is_connected() {
+                            let tk = track_key.to_string();
+                            let cached_tid = tid_cache
+                                .as_ref()
+                                .and_then(|(k, id)| if k == &tk { Some(id.clone()) } else { None });
+                            let cur_liked = liked_ov
+                                .as_ref()
+                                .and_then(|(k, l)| if k == &tk { Some(*l) } else { None });
+                            let tx_done = tx_events.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("spotify-like-toggle".to_string())
+                                .stack_size(256 * 1024)
+                                .spawn(move || {
+                                    let (tid, now_liked) = if let (Some(id), Some(cur)) =
+                                        (cached_tid, cur_liked)
+                                    {
+                                        (id, cur)
+                                    } else if let Some((id, cur)) =
+                                        crate::spotify_auth::fetch_current_track_liked(&cid)
+                                    {
+                                        (id, cur)
+                                    } else {
+                                        return;
+                                    };
+                                    let target = !now_liked;
+                                    if crate::spotify_auth::set_track_liked(&cid, &tid, target) {
+                                        let _ = tx_done.send(MediaMsg::SpotifyLikedResult {
+                                            track_key: tk,
+                                            track_id: tid,
+                                            liked: target,
+                                        });
+                                    }
+                                });
                         }
                         had_smtc_event = true;
                     }
@@ -1283,6 +1342,19 @@ fn spawn_media_thread(
                     MediaMsg::SmcEvent => {
                         had_smtc_event = true;
                     }
+                    MediaMsg::TriggerSpotifySync => {
+                        checked_key.clear();
+                        had_smtc_event = true;
+                    }
+                    MediaMsg::SpotifyLikedResult {
+                        track_key: tk,
+                        track_id,
+                        liked,
+                    } => {
+                        *tid_cache = Some((tk.clone(), track_id));
+                        *liked_ov = Some((tk, liked));
+                        had_smtc_event = true;
+                    }
                 };
 
                 if let Some(msg) = pending_msg.take() {
@@ -1293,6 +1365,8 @@ fn spawn_media_thread(
                         active_app_id.as_deref(),
                         &cached_track_key,
                         &mut spotify_liked_override,
+                        &mut cached_spotify_track_id,
+                        &mut spotify_checked_key,
                     );
                 }
                 while let Ok(msg) = rx.try_recv() {
@@ -1303,6 +1377,8 @@ fn spawn_media_thread(
                         active_app_id.as_deref(),
                         &cached_track_key,
                         &mut spotify_liked_override,
+                        &mut cached_spotify_track_id,
+                        &mut spotify_checked_key,
                     );
                 }
                 if had_command {
@@ -1788,6 +1864,45 @@ fn spawn_media_thread(
                                         next_info.thumbnail_id = thumb_tracker.current_id;
                                         if track_changed {
                                             spotify_liked_override = None;
+                                            cached_spotify_track_id = None;
+                                            spotify_checked_key.clear();
+                                        }
+                                        let is_spotify_session = next_info
+                                            .app_name
+                                            .eq_ignore_ascii_case("Spotify")
+                                            || cached_tab_hint
+                                                .as_ref()
+                                                .is_some_and(|h| h.is_spotify_web);
+                                        if is_spotify_session
+                                            && !cached_track_key.is_empty()
+                                            && spotify_checked_key != cached_track_key
+                                            && crate::spotify_auth::is_connected()
+                                        {
+                                            let cid = spotify_client_id
+                                                .lock()
+                                                .map(|g| g.clone())
+                                                .unwrap_or_default();
+                                            if !cid.is_empty() {
+                                                spotify_checked_key = cached_track_key.clone();
+                                                let tk = cached_track_key.clone();
+                                                let tx_done = tx_events.clone();
+                                                let _ = std::thread::Builder::new()
+                                                    .name("spotify-like-sync".to_string())
+                                                    .stack_size(256 * 1024)
+                                                    .spawn(move || {
+                                                        if let Some((tid, liked)) =
+                                                            crate::spotify_auth::fetch_current_track_liked(&cid)
+                                                        {
+                                                            let _ = tx_done.send(
+                                                                MediaMsg::SpotifyLikedResult {
+                                                                    track_key: tk,
+                                                                    track_id: tid,
+                                                                    liked,
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                            }
                                         }
                                         next_info.spotify_liked = spotify_liked_override
                                             .as_ref()
@@ -2014,6 +2129,7 @@ pub fn start_media_service(
     let latest = Arc::new(Mutex::new(MediaInfo::default()));
     let (tx, rx) = mpsc::channel();
     let web_browsing_mode = Arc::new(AtomicBool::new(initial_web_browsing_mode));
+    let spotify_client_id = Arc::new(Mutex::new(String::new()));
     spawn_media_thread(
         hwnd_raw,
         msg_id,
@@ -2021,11 +2137,13 @@ pub fn start_media_service(
         tx.clone(),
         rx,
         web_browsing_mode.clone(),
+        spotify_client_id.clone(),
     );
     MediaController {
         latest,
         tx,
         web_browsing_mode,
+        spotify_client_id,
     }
 }
 

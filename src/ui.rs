@@ -69,6 +69,7 @@ pub enum FieldId {
     AutoCollapse,
     NotifDuration,
     IslandScale,
+    SpotifyClientId,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,6 +161,8 @@ pub enum WidgetAction {
     ToggleGhostMode,
     ToggleStartWithWindows,
     SetLanguage(&'static str),
+    SpotifyConnect,
+    SpotifyDisconnect,
     FocusField(FieldId),
     DragSlider {
         id: SliderId,
@@ -195,6 +198,9 @@ pub enum UiEffect {
     StartFileDragOut(String),
     TrimRam,
     ResetConfig,
+    PasteFocusedField,
+    SpotifyConnect,
+    SpotifyDisconnect,
 }
 
 #[derive(Default)]
@@ -324,8 +330,9 @@ pub struct UiState {
     pub edit_buffer: String,
     pub scroll_y: f32,
     pub max_scroll: f32,
+    pub spotify_connected: bool,
     edge_reveal_until: Option<Instant>,
-    spotify_liked_local: Option<bool>,
+    pub spotify_liked_local: Option<bool>,
     was_spotify_track: bool,
     shuffle_local: Option<bool>,
     repeat_local: Option<u8>,
@@ -447,6 +454,7 @@ impl UiState {
             edit_buffer: String::new(),
             scroll_y: 0.0,
             max_scroll: 0.0,
+            spotify_connected: crate::spotify_auth::is_connected(),
             edge_reveal_until: None,
             spotify_liked_local: None,
             was_spotify_track: false,
@@ -1807,8 +1815,14 @@ impl UiState {
                     effects.push(UiEffect::MediaCmd(MediaCommand::CycleRepeat));
                 }
                 WidgetAction::MediaLike => {
-                    self.spotify_liked_local = Some(!self.spotify_liked_local.unwrap_or(false));
-                    effects.push(UiEffect::MediaCmd(MediaCommand::ToggleLike));
+                    if !self.spotify_connected || self.config.spotify_client_id.trim().is_empty() {
+                        self.settings_open = true;
+                        self.studio_tab = StudioTab::Island;
+                        self.scroll_y = 0.0;
+                    } else {
+                        self.spotify_liked_local = Some(!self.spotify_liked_local.unwrap_or(false));
+                        effects.push(UiEffect::MediaCmd(MediaCommand::ToggleLike));
+                    }
                 }
                 WidgetAction::MediaSwitch => {
                     effects.push(UiEffect::MediaCmd(MediaCommand::SwitchSession(1)))
@@ -2128,6 +2142,12 @@ impl UiState {
                     self.config.language = code.to_string();
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::SpotifyConnect => {
+                    effects.push(UiEffect::SpotifyConnect);
+                }
+                WidgetAction::SpotifyDisconnect => {
+                    effects.push(UiEffect::SpotifyDisconnect);
+                }
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
                     self.edit_buffer = self.read_field_text(field);
@@ -2252,10 +2272,15 @@ impl UiState {
             self.dirty = true;
             return effects;
         }
+        if ch == '\x16' {
+            effects.push(UiEffect::PasteFocusedField);
+            return effects;
+        }
         if ch.is_control() {
             return effects;
         }
         let allowed = match field {
+            FieldId::SpotifyClientId => ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64,
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -2270,6 +2295,32 @@ impl UiState {
             self.dirty = true;
         }
         effects
+    }
+
+    #[allow(dead_code)]
+    pub fn paste_into_focused_field(&mut self, text: &str) {
+        let Some(field) = self.focused_field else {
+            return;
+        };
+        for ch in text.trim().chars() {
+            let ok = match field {
+                FieldId::SpotifyClientId => {
+                    ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64
+                }
+                FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
+                    (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
+                }
+                FieldId::LyricsOffset | FieldId::LyricsBtOffset => {
+                    (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+')
+                        && self.edit_buffer.len() < 6
+                }
+                _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
+            };
+            if ok {
+                self.edit_buffer.push(ch);
+            }
+        }
+        self.dirty = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2399,6 +2450,7 @@ impl UiState {
                 .clamp(2, 15)
                 .to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
+            FieldId::SpotifyClientId => self.config.spotify_client_id.clone(),
         }
     }
 
@@ -2511,6 +2563,9 @@ impl UiState {
                 } else {
                     changed = false;
                 }
+            }
+            FieldId::SpotifyClientId => {
+                self.config.spotify_client_id = raw;
             }
         }
         if changed {
@@ -7530,6 +7585,122 @@ impl UiState {
                     crisp,
                 );
 
+                // Spotify Like Sync (OAuth PKCE Client ID + Connect/Disconnect)
+                {
+                    let card_h = 68.0;
+                    if y + card_h > view_y && y < view_y + view_h {
+                        r.fill_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            12.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.065),
+                        );
+                        r.draw_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            12.0,
+                            1.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.12),
+                        );
+                        r.draw_text(
+                            tr.spotify_auth_title,
+                            inner_x + 12.0,
+                            y + 6.0,
+                            row_w - 24.0,
+                            17.0,
+                            family,
+                            12.2 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.95),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        r.draw_text(
+                            tr.spotify_auth_sub,
+                            inner_x + 12.0,
+                            y + 22.0,
+                            row_w - 24.0,
+                            14.0,
+                            family,
+                            10.0 * fscale,
+                            base_w,
+                            Rgba::new(1.0, 1.0, 1.0, 0.58),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let btn_w = 96.0;
+                        let btn_rect = RectF {
+                            x: inner_x + row_w - btn_w - 10.0,
+                            y: y + 38.0,
+                            w: btn_w,
+                            h: 23.0,
+                        };
+                        let id_rect = RectF {
+                            x: inner_x + 12.0,
+                            y: y + 38.0,
+                            w: (row_w - btn_w - 30.0).max(120.0),
+                            h: 23.0,
+                        };
+                        self.draw_field_box(
+                            r,
+                            id_rect,
+                            FieldId::SpotifyClientId,
+                            "",
+                            view_y,
+                            view_h,
+                            accent,
+                            family,
+                            fscale,
+                            crisp,
+                        );
+                        let btn_hov = btn_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            btn_rect.x,
+                            btn_rect.y,
+                            btn_rect.w,
+                            btn_rect.h,
+                            11.5,
+                            btn_hov,
+                            self.spotify_connected,
+                            accent,
+                        );
+                        r.draw_text(
+                            if self.spotify_connected {
+                                tr.spotify_disconnect
+                            } else {
+                                tr.spotify_connect
+                            },
+                            btn_rect.x,
+                            btn_rect.y,
+                            btn_rect.w,
+                            btn_rect.h,
+                            family,
+                            11.0 * fscale,
+                            600,
+                            if self.spotify_connected {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.94)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: btn_rect,
+                            action: if self.spotify_connected {
+                                WidgetAction::SpotifyDisconnect
+                            } else {
+                                WidgetAction::SpotifyConnect
+                            },
+                        });
+                    }
+                    y += card_h + 7.0;
+                }
+
                 let magnetic_snap = self.config.magnetic_snap;
                 y = self.draw_toggle_row(
                     r,
@@ -8292,7 +8463,12 @@ impl UiState {
                 self.edit_buffer.clone()
             }
         } else {
-            self.read_field_text(field)
+            let val = self.read_field_text(field);
+            if field == FieldId::SpotifyClientId && val.is_empty() {
+                "Client ID".to_string()
+            } else {
+                val
+            }
         };
 
         let unit_w = if unit.is_empty() { 0.0 } else { 20.0 };

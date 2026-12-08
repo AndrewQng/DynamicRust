@@ -813,6 +813,9 @@ impl MacApp {
                     self.reposition_window();
                     self.ui.dirty = true;
                 }
+                UiEffect::PasteFocusedField
+                | UiEffect::SpotifyConnect
+                | UiEffect::SpotifyDisconnect => {}
             }
         }
     }
