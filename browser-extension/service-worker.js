@@ -2,6 +2,8 @@ const BRIDGE_BASE = 'http://127.0.0.1:27184';
 const ALARM_NAME = 'rustamic-media-keepalive';
 
 let pollPromise = null;
+let cachedIconBitmap = null;
+let lastDotState = null;
 
 async function ensureAlarm() {
   const existing = await chrome.alarms.get(ALARM_NAME);
@@ -10,11 +12,62 @@ async function ensureAlarm() {
   }
 }
 
+async function getBaseIconBitmap() {
+  if (cachedIconBitmap) return cachedIconBitmap;
+  const res = await fetch(chrome.runtime.getURL('icons/icon-32.png'));
+  const blob = await res.blob();
+  cachedIconBitmap = await createImageBitmap(blob);
+  return cachedIconBitmap;
+}
+
+async function updateActionIcon(connected) {
+  await chrome.action.setBadgeText({ text: '' });
+  if (lastDotState === connected) return;
+  lastDotState = connected;
+
+  try {
+    const bmp = await getBaseIconBitmap();
+    const canvas = new OffscreenCanvas(32, 32);
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, 32, 32);
+    ctx.drawImage(bmp, 0, 0, 32, 32);
+
+    // Bottom-right status dot (green when connected, muted gray when waiting)
+    ctx.beginPath();
+    ctx.arc(25, 25, 6.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#0b1220';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(25, 25, 4.6, 0, Math.PI * 2);
+    ctx.fillStyle = connected ? '#22c55e' : '#64748b';
+    ctx.fill();
+
+    const imageData = ctx.getImageData(0, 0, 32, 32);
+    await chrome.action.setIcon({ imageData: { 32: imageData } });
+  } catch {
+    // Fallback to static manifest icon if OffscreenCanvas fails
+  }
+}
+
 async function setConnected(ok) {
   await chrome.storage.session.set({ connected: ok, updatedAt: Date.now() });
-  await chrome.action.setBadgeText({ text: ok ? 'ON' : '' });
-  if (ok) {
-    await chrome.action.setBadgeBackgroundColor({ color: '#0ea5e9' });
+  await updateActionIcon(ok);
+}
+
+async function pingBridgeStatus() {
+  try {
+    const res = await fetch(`${BRIDGE_BASE}/status`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(2500),
+    });
+    const ok = res.ok;
+    await setConnected(ok);
+    return ok;
+  } catch {
+    await setConnected(false);
+    return false;
   }
 }
 
@@ -108,11 +161,13 @@ function ensurePollLoop() {
 }
 
 chrome.runtime.onInstalled.addListener(() => {
+  void updateActionIcon(false);
   void ensureAlarm();
   void ensurePollLoop();
 });
 
 chrome.runtime.onStartup.addListener(() => {
+  void updateActionIcon(false);
   void ensureAlarm();
   void ensurePollLoop();
 });
@@ -131,10 +186,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ok: true });
       return;
     }
-    if (msg?.type === 'rustamic-get-status' || msg?.type === 'rustamic-reconnect') {
+    if (msg?.type === 'rustamic-reconnect') {
+      const connected = await pingBridgeStatus();
       void ensurePollLoop();
-      const st = await chrome.storage.session.get({ connected: false });
-      sendResponse(st);
+      sendResponse({ connected, checkedAt: Date.now() });
+      return;
+    }
+    if (msg?.type === 'rustamic-get-status') {
+      const connected = await pingBridgeStatus();
+      void ensurePollLoop();
+      sendResponse({ connected, checkedAt: Date.now() });
       return;
     }
     sendResponse({ ok: false });
@@ -142,5 +203,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true;
 });
 
+void updateActionIcon(false);
 void ensureAlarm();
 void ensurePollLoop();
