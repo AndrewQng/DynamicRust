@@ -56,11 +56,24 @@
 
   function getYtmState() {
     const shuf = document.querySelector(
-      'ytmusic-player-bar .shuffle button, ytmusic-player-bar yt-icon-button.shuffle, ytmusic-player-bar tp-yt-paper-icon-button.shuffle, ytmusic-player-bar button[aria-label*="Shuffle"], ytmusic-player-bar button[aria-label*="Phát ngẫu nhiên"], ytmusic-player-bar button[aria-label*="Trộn"]'
+      'ytmusic-player-bar .shuffle button, ytmusic-player-bar yt-icon-button.shuffle, ytmusic-player-bar tp-yt-paper-icon-button.shuffle, ytmusic-player-bar button[aria-label*="Shuffle" i], ytmusic-player-bar button[aria-label*="Phát ngẫu nhiên" i], ytmusic-player-bar button[aria-label*="Trộn" i]'
     );
-    const rep = document.querySelector(
-      'ytmusic-player-bar .repeat button, ytmusic-player-bar yt-icon-button.repeat, ytmusic-player-bar tp-yt-paper-icon-button.repeat, ytmusic-player-bar button[aria-label*="Repeat"], ytmusic-player-bar button[aria-label*="Lặp"]'
+    let rep = document.querySelector(
+      'ytmusic-player-bar .repeat button, ytmusic-player-bar yt-icon-button.repeat, ytmusic-player-bar tp-yt-paper-icon-button.repeat, ytmusic-player-bar button[aria-label*="Repeat" i], ytmusic-player-bar button[aria-label*="Phát lại" i], ytmusic-player-bar button[aria-label*="Lặp" i], ytmusic-player-bar button[aria-label*="循环"], ytmusic-player-bar button[aria-label*="重复"]'
     );
+    if (!rep && shuf) {
+      const btns = Array.from(
+        document.querySelectorAll('ytmusic-player-bar .right-controls-buttons button, ytmusic-player-bar .right-controls-buttons yt-icon-button')
+      );
+      const idx = btns.indexOf(shuf);
+      if (idx > 0) {
+        const cand = btns[idx - 1];
+        const lbl = (cand?.getAttribute('aria-label') || '').toLowerCase();
+        if (!lbl.includes('mute') && !lbl.includes('volume') && !lbl.includes('tắt tiếng') && !lbl.includes('âm lượng')) {
+          rep = cand;
+        }
+      }
+    }
     const like = document.querySelector(
       'ytmusic-player-bar #like-button-renderer #button-shape-like button, ytmusic-player-bar yt-button-shape#button-shape-like button'
     );
@@ -72,9 +85,13 @@
       repeat = 2;
     } else if (repMode === 'ALL') {
       repeat = 1;
+    } else if (repMode === 'NONE') {
+      repeat = 0;
     } else if (rep) {
       const lbl = (rep.getAttribute('aria-label') || '').toLowerCase();
-      if (lbl.includes('one') || lbl.includes('một')) repeat = 2;
+      if (lbl.includes('one') || lbl.includes('một') || lbl.includes('1')) repeat = 2;
+      else if (lbl.includes('all') || lbl.includes('tất cả')) repeat = 1;
+      else if (lbl.includes('off') || lbl.includes('tắt')) repeat = 0;
       else if (isPressed(rep)) repeat = 1;
     }
 
