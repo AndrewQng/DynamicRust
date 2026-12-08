@@ -21,6 +21,7 @@ impl Lang {
     }
 }
 
+#[allow(dead_code)]
 pub struct Strings {
     pub app_name: &'static str,
     pub mute: &'static str,

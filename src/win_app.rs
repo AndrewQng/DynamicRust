@@ -998,7 +998,9 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
         ctx.ui.config.fullscreen_auto_hide && system::is_fullscreen_app_active(ctx.hwnd);
     if should_hide && !ctx.hidden_by_fullscreen {
         ctx.hidden_by_fullscreen = true;
-        ctx.ui.expanded = false;
+        if !ctx.ui.config.keep_expanded {
+            ctx.ui.expanded = false;
+        }
         ctx.ui.audio_picker_open = false;
         unsafe {
             let _ = ShowWindow(ctx.hwnd, SW_HIDE);
@@ -1006,6 +1008,9 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
         sync_timers(ctx);
     } else if !should_hide && ctx.hidden_by_fullscreen {
         ctx.hidden_by_fullscreen = false;
+        if ctx.ui.config.keep_expanded {
+            ctx.ui.expanded = true;
+        }
         unsafe {
             let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1487,7 +1492,10 @@ unsafe extern "system" fn wnd_proc(
                                     ctx.ui.media.is_playing,
                                     ctx.ui.media.browser_tab_hint.clone(),
                                 );
-                                if was_collapsed && !ctx.ui.config.hover_to_open {
+                                if was_collapsed
+                                    && !ctx.ui.config.hover_to_open
+                                    && !ctx.ui.config.keep_expanded
+                                {
                                     ctx.ui.expanded = false;
                                     ctx.ui.dirty = true;
                                 }
@@ -1668,14 +1676,14 @@ unsafe extern "system" fn wnd_proc(
                     let _ = KillTimer(ctx.hwnd, TIMER_STARTUP_TRIM_ID);
                     ctx.pending_gpu_trim = true;
                 } else if wparam.0 == TIMER_RAM_TRIM_ID {
-                    // Only run heavy OS/DXGI page eviction once per idle stretch when paused/idle
-                    // so active lyric transitions NEVER suffer soft-page-faults or repeated GPU cache churn!
-                    if !ctx.idle_trimmed
-                        && !ctx.ui.expanded
-                        && !ctx.ui.media.is_playing
-                        && ctx.ui.config.memory_mode != "performance"
-                    {
-                        ctx.pending_gpu_trim = true;
+                    // Gently reclaim cold OS/COM/DLL pages in the background; run full GPU trim
+                    // once per idle stretch when paused/collapsed so active animations never stutter.
+                    if ctx.ui.config.memory_mode != "performance" {
+                        if !ctx.idle_trimmed && !ctx.ui.expanded && !ctx.ui.media.is_playing {
+                            ctx.pending_gpu_trim = true;
+                        } else {
+                            perf::trim_process_working_set();
+                        }
                     }
                 } else if wparam.0 == TIMER_TOPMOST_ID
                     && ctx.visible

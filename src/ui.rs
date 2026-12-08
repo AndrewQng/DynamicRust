@@ -107,7 +107,6 @@ pub enum WidgetAction {
     CloseStudio,
     CollapseAll,
     SelectTab(StudioTab),
-    TrimRam,
     ResetConfig,
     SetTargetFpsAuto,
     SetMemoryMode(&'static str),
@@ -327,6 +326,7 @@ pub struct UiState {
     pub max_scroll: f32,
     edge_reveal_until: Option<Instant>,
     spotify_liked_local: Option<bool>,
+    was_spotify_track: bool,
     shuffle_local: Option<bool>,
     repeat_local: Option<u8>,
 
@@ -449,6 +449,7 @@ impl UiState {
             max_scroll: 0.0,
             edge_reveal_until: None,
             spotify_liked_local: None,
+            was_spotify_track: false,
             shuffle_local: None,
             repeat_local: None,
             live_fps: 0,
@@ -487,7 +488,8 @@ impl UiState {
     fn is_spotify_active(&self) -> bool {
         self.media.has_session
             && !self.media.is_apple_music
-            && (self.media.app_name.eq_ignore_ascii_case("Spotify")
+            && (self.was_spotify_track
+                || self.media.app_name.eq_ignore_ascii_case("Spotify")
                 || self
                     .media
                     .browser_tab_hint
@@ -979,7 +981,8 @@ impl UiState {
         } else if self.show_now_playing() {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
-                ExpandedPanel::Focus | ExpandedPanel::Perf => 186.0 * scale,
+                ExpandedPanel::Focus => 186.0 * scale,
+                ExpandedPanel::Perf => 152.0 * scale,
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
                         164.0 * scale
@@ -1692,6 +1695,7 @@ impl UiState {
         }
         if track_changed {
             self.spotify_liked_local = None;
+            self.was_spotify_track = false;
             self.shuffle_local = None;
             self.repeat_local = None;
             self.art = None;
@@ -1719,6 +1723,9 @@ impl UiState {
             self.repeat_local = Some(media.repeat_mode);
         }
         self.media = media;
+        if self.is_spotify_active() {
+            self.was_spotify_track = true;
+        }
         self.sync_active_lyric(now, 0.0);
         self.dirty = true;
     }
@@ -1846,7 +1853,6 @@ impl UiState {
                     self.studio_tab = tab;
                     self.scroll_y = 0.0;
                 }
-                WidgetAction::TrimRam => effects.push(UiEffect::TrimRam),
                 WidgetAction::ResetConfig => effects.push(UiEffect::ResetConfig),
                 WidgetAction::SetTargetFpsAuto => {
                     self.config.target_fps = 0;
@@ -5132,73 +5138,6 @@ impl UiState {
                 );
             }
 
-            // Row 3: App footprint, display Hz / battery & Trim RAM action pill
-            let foot_y = panel_y + panel_h - 32.0;
-            let foot_txt = if self.stats.has_battery {
-                format!(
-                    "{}: {:.1} MB  \u{00B7}  {}Hz  \u{00B7}  {}%",
-                    tr.app_name,
-                    self.hardware.app_ram_mb,
-                    self.hardware.detected_refresh_hz,
-                    self.stats.battery_percent
-                )
-            } else {
-                format!(
-                    "{}: {:.1} MB  \u{00B7}  {}Hz",
-                    tr.app_name,
-                    self.hardware.app_ram_mb,
-                    self.hardware.detected_refresh_hz
-                )
-            };
-            r.draw_text(
-                &foot_txt,
-                bar_x,
-                foot_y,
-                (bar_w - 92.0).max(80.0),
-                24.0,
-                family,
-                11.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.72),
-                TextAlign::Left,
-                crisp,
-            );
-
-            let trim_rect = RectF {
-                x: panel_x + panel_w - 96.0,
-                y: foot_y,
-                w: 82.0,
-                h: 24.0,
-            };
-            let trim_hov = trim_rect.contains(self.mouse_x, self.mouse_y);
-            r.draw_glass_pill_btn(
-                trim_rect.x,
-                trim_rect.y,
-                trim_rect.w,
-                trim_rect.h,
-                12.0,
-                trim_hov,
-                false,
-                accent,
-            );
-            r.draw_text(
-                tr.trim_ram,
-                trim_rect.x,
-                trim_rect.y,
-                trim_rect.w,
-                trim_rect.h,
-                family,
-                11.0 * fscale,
-                600,
-                accent,
-                TextAlign::Center,
-                crisp,
-            );
-            self.widgets.push(HitItem {
-                rect: trim_rect,
-                action: WidgetAction::TrimRam,
-            });
-
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::Perf);
             return;
         }
@@ -6478,7 +6417,7 @@ impl UiState {
                     &hw_txt,
                     inner_x + 12.0,
                     y,
-                    row_w - 94.0,
+                    row_w - 24.0,
                     strip_h,
                     family,
                     11.5 * fscale,
@@ -6487,49 +6426,6 @@ impl UiState {
                     TextAlign::Left,
                     crisp,
                 );
-                let trim_btn = RectF {
-                    x: inner_x + row_w - 78.0,
-                    y: y + 6.0,
-                    w: 70.0,
-                    h: 24.0,
-                };
-                let hov = trim_btn.contains(self.mouse_x, self.mouse_y);
-                r.fill_rounded_rect(
-                    trim_btn.x,
-                    trim_btn.y,
-                    trim_btn.w,
-                    trim_btn.h,
-                    12.0,
-                    Rgba::u8(52, 211, 153, if hov { 0.36 } else { 0.22 }),
-                );
-                r.draw_rounded_rect(
-                    trim_btn.x,
-                    trim_btn.y,
-                    trim_btn.w,
-                    trim_btn.h,
-                    12.0,
-                    1.0,
-                    Rgba::u8(52, 211, 153, 0.5),
-                );
-                r.draw_text(
-                    tr.trim_ram,
-                    trim_btn.x,
-                    trim_btn.y,
-                    trim_btn.w,
-                    trim_btn.h,
-                    family,
-                    11.0 * fscale,
-                    700,
-                    Rgba::u8(167, 243, 208, 1.0),
-                    TextAlign::Center,
-                    crisp,
-                );
-                if trim_btn.y + trim_btn.h > view_y && trim_btn.y < view_y + view_h {
-                    self.widgets.push(HitItem {
-                        rect: trim_btn,
-                        action: WidgetAction::TrimRam,
-                    });
-                }
                 y += strip_h + 8.0;
 
                 // Target Refresh Rate (Hz)

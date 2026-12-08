@@ -1189,7 +1189,8 @@ pub fn inspect_browser_media_tab(
                     let tab_title_clean = strip_browser_suffix(&name_str);
                     let is_spotify_web = !is_am
                         && (tab_lower.contains("spotify")
-                            || tab_title_clean.contains(" \u{2022} "));
+                            || tab_title_clean.contains(" \u{2022} ")
+                            || tab_title_clean.contains(" \u{00B7} "));
                     let hint = BrowserTabHint {
                         hwnd: hwnd.0 as isize,
                         tab_index: Some(i as usize),
@@ -2261,7 +2262,8 @@ unsafe fn find_and_toggle_like_button_in_root(
     let arr = root.FindAll(TreeScope_Descendants, &btn_cond).ok()?;
     let len = arr.Length().ok()?;
 
-    for i in 0..len.min(320) {
+    // Scan in reverse so the bottom Now Playing bar's Like button is hit before top playlist rows.
+    for i in (0..len).rev().take(180) {
         let Ok(el) = arr.GetElement(i) else { continue };
         let name = el
             .CurrentName()
@@ -2361,7 +2363,7 @@ pub fn toggle_spotify_like_uia(tab_hint: Option<&BrowserTabHint>) -> Option<bool
                     if !activate_uia_tab(&target_tab) {
                         return None;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    std::thread::sleep(std::time::Duration::from_millis(80));
                     let liked = find_and_toggle_like_button_in_root(&uia, &root);
                     if let Some(prev) = prev_tab {
                         let _ = activate_uia_tab(&prev);
@@ -2371,6 +2373,7 @@ pub fn toggle_spotify_like_uia(tab_hint: Option<&BrowserTabHint>) -> Option<bool
                 if com_ok {
                     CoUninitialize();
                 }
+                crate::perf::trim_process_working_set();
                 if res.is_some() {
                     return res;
                 }
@@ -2423,6 +2426,7 @@ pub fn toggle_spotify_like_uia(tab_hint: Option<&BrowserTabHint>) -> Option<bool
         if com_ok {
             CoUninitialize();
         }
+        crate::perf::trim_process_working_set();
         res
     }
 }
