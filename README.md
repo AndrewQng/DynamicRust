@@ -31,7 +31,8 @@
   <a href="#-features">Features</a> ·
   <a href="#-architecture">Architecture</a> ·
   <a href="#-build-from-source">Build From Source</a> ·
-  <a href="#-community-credits">Credits</a>
+  <a href="#-community-credits">Credits</a> ·
+  <a href="#-support--donate">Donate</a>
 </p>
 
 </div>
@@ -202,6 +203,25 @@ Huge thanks to everyone who reported bugs and suggested features (see full detai
 - **t_hoang487** — double-click to jump straight to the playing tab/app suggestion (`v1.1.0`)
 - **quativated** — multi-monitor drag & persistence report (`v1.0.9`)
 - **mduc_28** — system tray menu crash report (`v1.0.8`)
+
+---
+
+## 💖 Support & Donate
+
+**Rustamic** is 100% free and open-source. If it makes your desktop feel smoother and you'd like to buy me a coffee to support ongoing development, any contribution is deeply appreciated!
+
+<div align="center">
+
+<img src="docs/donate-vietqr.jpg" alt="Donate via VietQR - MB Bank" width="240" />
+
+**MB Bank** · `0702043724` · **NGUYEN MANH QUYEN**
+
+</div>
+
+### 🙌 Thank You to Our Donors
+Huge thanks to everyone who has supported **Rustamic** with a donation — your support keeps this project going! ❤️
+
+- **NGUYEN NAM KHANH**
 
 ---
 
