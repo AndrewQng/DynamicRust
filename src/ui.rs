@@ -3090,7 +3090,9 @@ impl UiState {
             active_sub = blk_cur.lines.len().clamp(1, 4) as u8;
 
             let blk_next = if vis_lines >= 2 && !next_s.is_empty() {
-                score_wrap_lyric_dp(r, &next_s, col_w, fit_lim, &family, sub_sz, 500)
+                let raw =
+                    score_wrap_lyric_dp(r, &next_s, col_w, fit_lim, &family, active_sz, active_wt);
+                restyle_wrapped_block(r, raw, fit_lim, &family, sub_sz, 500)
             } else {
                 WrappedBlock::default()
             };
@@ -3098,12 +3100,14 @@ impl UiState {
             next_sub = blk_next.lines.len().clamp(1, 4) as u8;
 
             let blk_prev = if vis_lines >= 2 && !prev_s.is_empty() {
+                let raw =
+                    score_wrap_lyric_dp(r, &prev_s, col_w, fit_lim, &family, active_sz, active_wt);
                 let (psz, pwt) = if vis_lines == 2 {
                     (12.4 * eff_fscale, 700)
                 } else {
                     (sub_sz, 500)
                 };
-                score_wrap_lyric_dp(r, &prev_s, col_w, fit_lim, &family, psz, pwt)
+                restyle_wrapped_block(r, raw, fit_lim, &family, psz, pwt)
             } else {
                 WrappedBlock::default()
             };
@@ -3115,7 +3119,10 @@ impl UiState {
             prev_sub = blk_prev.lines.len().clamp(1, 4) as u8;
 
             let blk_prev2 = if vis_lines >= 3 && !prev2_s.is_empty() {
-                score_wrap_lyric_dp(r, &prev2_s, col_w, fit_lim, &family, sub_sz, 500)
+                let raw = score_wrap_lyric_dp(
+                    r, &prev2_s, col_w, fit_lim, &family, active_sz, active_wt,
+                );
+                restyle_wrapped_block(r, raw, fit_lim, &family, sub_sz, 500)
             } else {
                 WrappedBlock::default()
             };
@@ -5518,22 +5525,27 @@ impl UiState {
                     self.exp_lyr_next = WrappedBlock::default();
                 } else {
                     self.exp_lyr_intro = WrappedBlock::default();
-                    self.exp_lyr_prev2 =
-                        wrap_lyric_to_block(r, &prev2_s, tw, family, sub_sz, 500, lyr_align);
-                    self.exp_lyr_prev =
-                        wrap_lyric_to_block(r, &prev_s, tw, family, sub_sz, 500, lyr_align);
+                    self.exp_lyr_prev2 = wrap_lyric_to_block_with_layout(
+                        r, &prev2_s, tw, family, cur_sz, 700, sub_sz, 500, lyr_align,
+                    );
+                    self.exp_lyr_prev = wrap_lyric_to_block_with_layout(
+                        r, &prev_s, tw, family, cur_sz, 700, sub_sz, 500, lyr_align,
+                    );
                     self.exp_lyr_cur =
                         wrap_lyric_to_block(r, &cur_s, tw, family, cur_sz, 700, lyr_align);
-                    self.exp_lyr_next =
-                        wrap_lyric_to_block(r, &next_s, tw, family, sub_sz, 500, lyr_align);
+                    self.exp_lyr_next = wrap_lyric_to_block_with_layout(
+                        r, &next_s, tw, family, cur_sz, 700, sub_sz, 500, lyr_align,
+                    );
                 }
             }
 
+            let prev2_wraps = self.exp_lyr_prev2.lines.len() > 1;
             let prev_wraps = self.exp_lyr_prev.lines.len() > 1;
             let cur_wraps = self.exp_lyr_cur.lines.len() > 1;
             let next_wraps = self.exp_lyr_next.lines.len() > 1;
 
             let row_h = 16.5 * s;
+            let prev2_h = if prev2_wraps { 25.5 * s } else { row_h };
             let prev_h = if prev_wraps { 25.5 * s } else { row_h };
             let active_h = if cur_wraps { 29.0 * s } else { 19.0 * s };
             let next_h = if next_wraps { 25.5 * s } else { row_h };
@@ -5574,9 +5586,9 @@ impl UiState {
                             r,
                             &self.exp_lyr_prev2,
                             tx,
-                            prev_y - row_h + shift,
+                            prev_y - prev2_h - exp_gap + shift,
                             tw,
-                            row_h,
+                            prev2_h,
                             family,
                             500,
                             Rgba::new(1.0, 1.0, 1.0, a),
@@ -9649,6 +9661,82 @@ fn draw_wrapped_block_karaoke(
     }
 }
 
+fn restyle_wrapped_block(
+    r: &mut NativeRenderer,
+    mut block: WrappedBlock,
+    max_fit_w: f32,
+    family: &str,
+    render_size: f32,
+    render_weight: u16,
+) -> WrappedBlock {
+    if block.lines.is_empty() {
+        return block;
+    }
+    let max_fit = max_fit_w.max(20.0);
+    let mut widths = Vec::with_capacity(block.lines.len());
+    let mut widest = 0.0f32;
+    for line in &block.lines {
+        let pw = r
+            .measure_text_width(line, family, render_size, render_weight)
+            .ceil();
+        if pw > widest {
+            widest = pw;
+        }
+        widths.push(pw);
+    }
+    let fit_sz = if widest > max_fit - 2.0 && widest > 1.0 {
+        (render_size * ((max_fit - 2.0) / widest)).clamp(9.0, render_size)
+    } else {
+        render_size
+    };
+    if (fit_sz - render_size).abs() > 0.05 {
+        for (line, slot) in block.lines.iter().zip(widths.iter_mut()) {
+            *slot = r
+                .measure_text_width(line, family, fit_sz, render_weight)
+                .ceil();
+        }
+    }
+    block.widths = widths;
+    block.fit_sz = fit_sz;
+    block
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_lyric_to_block_with_layout(
+    r: &mut NativeRenderer,
+    text: &str,
+    max_w: f32,
+    family: &str,
+    layout_size: f32,
+    layout_weight: u16,
+    render_size: f32,
+    render_weight: u16,
+    align: TextAlign,
+) -> WrappedBlock {
+    if text.trim().is_empty() || max_w <= 2.0 {
+        return WrappedBlock::default();
+    }
+    let max_fit = max_w.max(20.0);
+    let (parts, count) = wrap_lyric_for_align(
+        r,
+        text,
+        (max_fit - 2.0).max(20.0),
+        family,
+        layout_size,
+        layout_weight,
+        align,
+    );
+    if count == 0 {
+        return WrappedBlock::default();
+    }
+    let block = WrappedBlock {
+        lines: parts.iter().take(count).map(|s| (*s).to_string()).collect(),
+        widths: Vec::new(),
+        fit_sz: render_size,
+    };
+    restyle_wrapped_block(r, block, max_fit, family, render_size, render_weight)
+}
+
 fn wrap_lyric_to_block(
     r: &mut NativeRenderer,
     text: &str,
@@ -9658,39 +9746,7 @@ fn wrap_lyric_to_block(
     weight: u16,
     align: TextAlign,
 ) -> WrappedBlock {
-    if text.trim().is_empty() || max_w <= 2.0 {
-        return WrappedBlock::default();
-    }
-    let max_fit = max_w.max(20.0);
-    let (parts, count) =
-        wrap_lyric_for_align(r, text, (max_fit - 2.0).max(20.0), family, size, weight, align);
-    if count == 0 {
-        return WrappedBlock::default();
-    }
-    let mut widths = Vec::with_capacity(count);
-    let mut widest = 0.0f32;
-    for part in parts.iter().take(count) {
-        let pw = r.measure_text_width(part, family, size, weight).ceil();
-        if pw > widest {
-            widest = pw;
-        }
-        widths.push(pw);
-    }
-    let fit_sz = if widest > max_fit - 2.0 && widest > 1.0 {
-        (size * ((max_fit - 2.0) / widest)).clamp(9.0, size)
-    } else {
-        size
-    };
-    if (fit_sz - size).abs() > 0.05 {
-        for (part, slot) in parts.iter().take(count).zip(widths.iter_mut()) {
-            *slot = r.measure_text_width(part, family, fit_sz, weight).ceil();
-        }
-    }
-    WrappedBlock {
-        lines: parts.iter().take(count).map(|s| (*s).to_string()).collect(),
-        widths,
-        fit_sz,
-    }
+    wrap_lyric_to_block_with_layout(r, text, max_w, family, size, weight, size, weight, align)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
