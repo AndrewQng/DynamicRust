@@ -125,7 +125,7 @@ impl Default for AppConfig {
             show_battery: true,
             show_sys_stats: false,
             show_media_in_idle: true,
-            web_browsing_mode: false,
+            web_browsing_mode: true,
             show_lyrics: true,
             lyrics_show_icon: false,
             lyrics_idle_lines: 1,

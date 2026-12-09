@@ -7,6 +7,9 @@ All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 ### Added
 - **Custom Focus Timer, Auto-Pause Music & Completion Chime** (#31): Added customizable focus duration (`1–180 min`) via `-5`/`-1`/`+1`/`+5` stepper pills and scroll wheel, automatic media pause when the focus timer finishes, and a 4.6-second native bell chime.
 
+### Changed
+- **Web Browsing Mode Enabled by Default**: `web_browsing_mode` now defaults to `true` out of the box so short social/feed video audio (TikTok, Reels, Threads, YouTube Shorts) is automatically ignored without manual configuration.
+
 ### Improved
 - **Softer Hover-In Spring Animation** (#32): Upgraded the capsule expand/collapse interpolation from 1st-order exponential lerp to a 2nd-order damped harmonic spring (`step_spring`) with subtle hover-anticipation pre-expand so hovering into the Dynamic Island feels soft and organic.
 
