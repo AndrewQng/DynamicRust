@@ -2,6 +2,17 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Apple Music Windows UIA Shuffle & Repeat**: Added background UI Automation control & live state reading for `ShuffleButton` and `RepeatButton` in Windows Apple Music without stealing focus.
+- **Browser Media Bridge Extension (`browser-extension/`)**: Added a zero-dependency Rust localhost long-poll bridge (`127.0.0.1:27184`, hardened with strict `Host` DNS-rebinding guard, extension-only `Origin`/CORS allowlist, and bounded concurrent connections) + Vanilla JS Manifest V3 extension supporting live Shuffle, Repeat/Loop, and Like/Favorite control on YouTube, YouTube Music, SoundCloud, and Spotify Web (including Free accounts).
+- **Spotify Premium Verification**: Verifies Spotify Web API access (`GET /v1/me`) during OAuth PKCE login before enabling the heart button so Free accounts never fail silently.
+
+### Changed
+- **SMTC Capability Gating for Shuffle & Repeat**: Automatically hides Shuffle/Repeat buttons when the active player does not expose `IsShuffleEnabled` / `IsRepeatEnabled` (e.g. browsers without the extension) so unsupported controls never appear broken.
+- **Startup Working-Set RAM Trim**: Ensures the one-shot 3s startup trim also reclaims cold startup DLL pages even if Rustamic launches during active playback, without stalling GPU playback.
+
 ## [v1.7.0] - 2026-12-09
 
 ### Added

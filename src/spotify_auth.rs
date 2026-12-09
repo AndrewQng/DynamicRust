@@ -18,6 +18,8 @@ struct SpotifyToken {
     access_token: String,
     refresh_token: String,
     expires_at_unix: u64,
+    #[serde(default)]
+    api_verified: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,7 +75,19 @@ fn save_token(tok: &SpotifyToken) -> Result<(), String> {
 }
 
 pub fn is_connected() -> bool {
-    load_token().is_some_and(|t| !t.refresh_token.trim().is_empty())
+    load_token().is_some_and(|t| t.api_verified && !t.refresh_token.trim().is_empty())
+}
+
+fn verify_api_access(access_token: &str) -> Result<(), String> {
+    let auth_hdr = format!("Authorization: Bearer {access_token}\r\n");
+    let (status, _) = https_request("GET", "api.spotify.com", "/v1/me", &auth_hdr, &[])?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else if status == 403 {
+        Err("Spotify Premium required".to_string())
+    } else {
+        Err(format!("Spotify API error ({status})"))
+    }
 }
 
 pub fn disconnect() {
@@ -492,14 +506,20 @@ pub fn start_oauth_login(
                 }
                 let parsed: TokenResponse =
                     serde_json::from_str(&body).map_err(|e| e.to_string())?;
-                let tok = SpotifyToken {
+                let mut tok = SpotifyToken {
                     access_token: parsed.access_token,
                     refresh_token: parsed.refresh_token.unwrap_or_default(),
                     expires_at_unix: now_unix() + parsed.expires_in,
+                    api_verified: false,
                 };
                 if tok.refresh_token.is_empty() {
                     return Err("Missing refresh_token".to_string());
                 }
+                if let Err(err) = verify_api_access(&tok.access_token) {
+                    disconnect();
+                    return Err(err);
+                }
+                tok.api_verified = true;
                 save_token(&tok)
             })();
             on_done(res);
@@ -539,6 +559,7 @@ pub fn ensure_access_token(client_id: &str) -> Option<String> {
         access_token: parsed.access_token.clone(),
         refresh_token: parsed.refresh_token.unwrap_or(tok.refresh_token),
         expires_at_unix: now_unix() + parsed.expires_in,
+        api_verified: tok.api_verified,
     };
     let _ = save_token(&updated);
     Some(updated.access_token)

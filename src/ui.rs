@@ -1820,7 +1820,10 @@ impl UiState {
                     effects.push(UiEffect::MediaCmd(MediaCommand::CycleRepeat));
                 }
                 WidgetAction::MediaLike => {
-                    if !self.spotify_connected || self.config.spotify_client_id.trim().is_empty() {
+                    if self.media.can_like {
+                        self.spotify_liked_local = Some(!self.spotify_liked_local.unwrap_or(false));
+                        effects.push(UiEffect::MediaCmd(MediaCommand::ToggleLike));
+                    } else if !self.spotify_connected || self.config.spotify_client_id.trim().is_empty() {
                         self.settings_open = true;
                         self.studio_tab = StudioTab::Island;
                         self.scroll_y = 0.0;
@@ -5943,77 +5946,83 @@ impl UiState {
             action: WidgetAction::MediaNext,
         });
 
-        // Shuffle & Repeat controls (synced with SMTC PlaybackInfo)
-        let shuf_rect = RectF {
-            x: cx + pad_x + 112.0,
-            y: ctrl_y - 13.5,
-            w: 27.0,
-            h: 27.0,
-        };
-        let shuf_active = self.shuffle_local.unwrap_or(self.media.shuffle_active);
-        let shuf_hov = shuf_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            shuf_rect.x + 13.5,
-            ctrl_y,
-            13.5,
-            shuf_hov,
-            shuf_active,
-            false,
-            accent,
-        );
-        draw_shuffle_icon(
-            r,
-            shuf_rect.x + 13.5,
-            ctrl_y,
-            if shuf_active {
-                accent
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.86)
-            },
-        );
-        self.widgets.push(HitItem {
-            rect: shuf_rect,
-            action: WidgetAction::MediaShuffle,
-        });
+        // Shuffle, Repeat & Like controls (gated by SMTC Controls / UIA / Browser Bridge capability)
+        let mut next_btn_x = cx + pad_x + 112.0;
+        if self.media.can_shuffle {
+            let shuf_rect = RectF {
+                x: next_btn_x,
+                y: ctrl_y - 13.5,
+                w: 27.0,
+                h: 27.0,
+            };
+            let shuf_active = self.shuffle_local.unwrap_or(self.media.shuffle_active);
+            let shuf_hov = shuf_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                shuf_rect.x + 13.5,
+                ctrl_y,
+                13.5,
+                shuf_hov,
+                shuf_active,
+                false,
+                accent,
+            );
+            draw_shuffle_icon(
+                r,
+                shuf_rect.x + 13.5,
+                ctrl_y,
+                if shuf_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.86)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: shuf_rect,
+                action: WidgetAction::MediaShuffle,
+            });
+            next_btn_x += 32.0;
+        }
 
-        let rep_rect = RectF {
-            x: cx + pad_x + 144.0,
-            y: ctrl_y - 13.5,
-            w: 27.0,
-            h: 27.0,
-        };
-        let rep_mode = self.repeat_local.unwrap_or(self.media.repeat_mode);
-        let rep_active = rep_mode > 0;
-        let rep_hov = rep_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            rep_rect.x + 13.5,
-            ctrl_y,
-            13.5,
-            rep_hov,
-            rep_active,
-            false,
-            accent,
-        );
-        draw_repeat_icon(
-            r,
-            rep_rect.x + 13.5,
-            ctrl_y,
-            rep_mode,
-            if rep_active {
-                accent
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.86)
-            },
-        );
-        self.widgets.push(HitItem {
-            rect: rep_rect,
-            action: WidgetAction::MediaRepeat,
-        });
+        if self.media.can_repeat {
+            let rep_rect = RectF {
+                x: next_btn_x,
+                y: ctrl_y - 13.5,
+                w: 27.0,
+                h: 27.0,
+            };
+            let rep_mode = self.repeat_local.unwrap_or(self.media.repeat_mode);
+            let rep_active = rep_mode > 0;
+            let rep_hov = rep_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                rep_rect.x + 13.5,
+                ctrl_y,
+                13.5,
+                rep_hov,
+                rep_active,
+                false,
+                accent,
+            );
+            draw_repeat_icon(
+                r,
+                rep_rect.x + 13.5,
+                ctrl_y,
+                rep_mode,
+                if rep_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.86)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: rep_rect,
+                action: WidgetAction::MediaRepeat,
+            });
+            next_btn_x += 32.0;
+        }
 
-        let is_spotify = self.is_spotify_active();
-        if is_spotify {
+        if self.media.can_like || (self.is_spotify_active() && self.spotify_connected) {
             let like_rect = RectF {
-                x: cx + pad_x + 176.0,
+                x: next_btn_x,
                 y: ctrl_y - 13.5,
                 w: 27.0,
                 h: 27.0,
@@ -6047,6 +6056,7 @@ impl UiState {
                 rect: like_rect,
                 action: WidgetAction::MediaLike,
             });
+            next_btn_x += 32.0;
         }
 
         // Inline Volume (Liquid Glass mute button)
@@ -6056,7 +6066,7 @@ impl UiState {
             w: 27.0,
             h: 27.0,
         };
-        let viz_x = cx + pad_x + if is_spotify { 210.0 } else { 178.0 };
+        let viz_x = next_btn_x + 2.0;
         if vol_btn.x - viz_x >= 24.0 {
             draw_visualizer_scaled(
                 r,

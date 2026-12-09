@@ -28,6 +28,9 @@ pub struct MediaInfo {
     pub spotify_liked: Option<bool>,
     pub shuffle_active: bool,
     pub repeat_mode: u8,
+    pub can_shuffle: bool,
+    pub can_repeat: bool,
+    pub can_like: bool,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -48,6 +51,9 @@ impl PartialEq for MediaInfo {
             && self.spotify_liked == other.spotify_liked
             && self.shuffle_active == other.shuffle_active
             && self.repeat_mode == other.repeat_mode
+            && self.can_shuffle == other.can_shuffle
+            && self.can_repeat == other.can_repeat
+            && self.can_like == other.can_like
             && self.session_index == other.session_index
             && self.session_count == other.session_count
     }
@@ -696,6 +702,9 @@ fn run_media_loop(
                 spotify_liked: None,
                 shuffle_active: false,
                 repeat_mode: 0,
+                can_shuffle: false,
+                can_repeat: false,
+                can_like: false,
                 session_index: last_idx,
                 session_count: last_sessions.len(),
             }

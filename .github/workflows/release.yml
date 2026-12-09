@@ -46,6 +46,12 @@ jobs:
           ./packaging/build-msix.ps1 -Version $ver -SkipBuild
           Copy-Item "dist/Rustamic_$($ver)_x64.msix" "Rustamic-$($ver)-x64.msix"
 
+      - name: Package optional Browser Extension zip
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "latest" }
+          Compress-Archive -Path "browser-extension\*" -DestinationPath "Rustamic-Browser-Extension-$tag.zip" -Force
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -53,6 +59,7 @@ jobs:
           path: |
             DynamicRust-*-windows-x64.exe
             Rustamic-*-x64.msix
+            Rustamic-Browser-Extension-*.zip
 
   build-linux:
     runs-on: ubuntu-latest
