@@ -2,7 +2,7 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
-## [Unreleased]
+## [v1.7.1] - 2026-12-09
 
 ### Added
 - **Apple Music Windows UIA Shuffle & Repeat**: Added background UI Automation control & live state reading for `ShuffleButton` and `RepeatButton` in Windows Apple Music without stealing focus.
