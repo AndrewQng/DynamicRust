@@ -5,7 +5,7 @@ All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 ## [v1.7.2] - 2026-12-09
 
 ### Fixed
-- **Consistent Multi-Line Lyric Wrapping & Expanded Paragraph Spacing**: Wrapped upcoming (`next`) and previous (`prev` / `prev2`) lyric lines using the same layout font metrics as the active line (`cur`) before restyling them to secondary size/weight so 2-line wrapped sentences never snap back to 1 line during transitions, and increased the expanded lyric stage height (`106 DIP`) and vertical spacing between `prev`, `cur`, and `next` paragraphs.
+- **Consistent Multi-Line Lyric Wrapping & Expanded Paragraph Spacing**: Wrapped upcoming (`next`) and previous (`prev` / `prev2`) lyric lines using the same layout font metrics as the active line (`cur`) before restyling them to secondary size/weight so 2-line wrapped sentences never snap back to 1 line during transitions, and increased the expanded lyric stage height (`124 DIP`) and vertical spacing between `prev`, `cur`, and `next` paragraphs.
 
 ## [v1.7.1] - 2026-12-09
 
