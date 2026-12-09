@@ -93,6 +93,7 @@ pub struct AppConfig {
     pub start_with_windows: bool,   // launch automatically on Windows login
     pub language: String,           // "en" | "vi" | "zh"
     pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
+    pub focus_default_mins: u32,   // 1..=180 custom Pomodoro focus duration (minutes)
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -124,7 +125,7 @@ impl Default for AppConfig {
             show_battery: true,
             show_sys_stats: false,
             show_media_in_idle: true,
-            web_browsing_mode: false,
+            web_browsing_mode: true,
             show_lyrics: true,
             lyrics_show_icon: false,
             lyrics_idle_lines: 1,
@@ -175,6 +176,7 @@ impl Default for AppConfig {
             start_with_windows: false,
             language: "en".to_string(),
             spotify_client_id: String::new(),
+            focus_default_mins: 25,
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),

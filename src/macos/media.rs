@@ -72,6 +72,7 @@ impl MediaInfo {
 #[derive(Debug, Clone)]
 pub enum MediaCommand {
     TogglePlay,
+    Pause,
     Next,
     Previous,
     Seek(f64),
@@ -566,6 +567,7 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
         if let Some(bin) = mc_bin {
             let args: Vec<String> = match cmd {
                 MediaCommand::TogglePlay => vec!["toggle-play-pause".to_string()],
+                MediaCommand::Pause => vec!["pause".to_string()],
                 MediaCommand::Next => vec!["next-track".to_string()],
                 MediaCommand::Previous => vec!["previous-track".to_string()],
                 MediaCommand::Seek(pos) => vec!["seek".to_string(), format!("{:.2}", pos.max(0.0))],
@@ -589,6 +591,7 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
 
     let script = match cmd {
         MediaCommand::TogglePlay => format!(r#"tell application "{app}" to playpause"#),
+        MediaCommand::Pause => format!(r#"tell application "{app}" to pause"#),
         MediaCommand::Next => format!(r#"tell application "{app}" to next track"#),
         MediaCommand::Previous => format!(r#"tell application "{app}" to previous track"#),
         MediaCommand::Seek(pos) => {

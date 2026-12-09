@@ -1350,6 +1350,12 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.ui.spotify_liked_local = None;
                 ctx.ui.dirty = true;
             }
+            UiEffect::FocusTimerCompleted => {
+                if ctx.ui.media.is_playing {
+                    ctx.media_ctrl.send(MediaCommand::Pause);
+                }
+                crate::audio::play_focus_complete_chime();
+            }
         }
     }
 }

@@ -419,6 +419,25 @@ pub fn start_volume_monitor(
         });
 }
 
+/// Plays a 3-chime completion alert asynchronously via `paplay` on Linux without blocking UI.
+pub fn play_focus_complete_chime() {
+    let _ = std::thread::Builder::new()
+        .name("focus-chime".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            for i in 0..3 {
+                let _ = Command::new("paplay")
+                    .arg("/usr/share/sounds/freedesktop/stereo/complete.oga")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if i < 2 {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
