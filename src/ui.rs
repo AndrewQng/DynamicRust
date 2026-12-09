@@ -1006,7 +1006,7 @@ impl UiState {
                 }
                 ExpandedPanel::Media => {
                     let lyrics_extra = if self.has_expanded_lyrics() {
-                        92.0 * scale
+                        114.0 * scale
                     } else {
                         0.0
                     };
@@ -5468,12 +5468,12 @@ impl UiState {
 
         // Tight, balanced vertical rhythm + optional centered 3-line Liquid Glass Live Lyrics stage!
         let show_lyr = self.has_expanded_lyrics();
-        let lyrics_extra_h = if show_lyr { 92.0 * s } else { 0.0 };
+        let lyrics_extra_h = if show_lyr { 114.0 * s } else { 0.0 };
         if show_lyr {
             let stage_x = cx + pad_x;
             let stage_y = cy + 82.0 * s;
             let stage_w = (cw - pad_x - pad_r).max(80.0);
-            let stage_h = 84.0 * s;
+            let stage_h = 106.0 * s;
             let panel_tint = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
             r.draw_liquid_glass_panel(
                 stage_x,
@@ -5545,15 +5545,19 @@ impl UiState {
             let next_wraps = self.exp_lyr_next.lines.len() > 1;
 
             let row_h = 16.5 * s;
-            let prev2_h = if prev2_wraps { 25.5 * s } else { row_h };
-            let prev_h = if prev_wraps { 25.5 * s } else { row_h };
-            let active_h = if cur_wraps { 29.0 * s } else { 19.0 * s };
-            let next_h = if next_wraps { 25.5 * s } else { row_h };
-            let exp_gap = if prev_wraps || cur_wraps || next_wraps {
-                3.5 * s
+            let sub_lh = (sub_sz * 1.26).max(13.5 * s);
+            let cur_lh = (cur_sz * 1.26).max(15.0 * s);
+            let prev2_h = if prev2_wraps { sub_lh * 2.0 } else { row_h };
+            let prev_h = if prev_wraps { sub_lh * 2.0 } else { row_h };
+            let active_h = if cur_wraps { cur_lh * 2.0 } else { 19.5 * s };
+            let next_h = if next_wraps { sub_lh * 2.0 } else { row_h };
+            let max_gap = ((stage_h - 10.0 * s - (prev_h + active_h + next_h)) * 0.5).max(5.5 * s);
+            let exp_gap = (if prev_wraps || cur_wraps || next_wraps {
+                9.5 * s
             } else {
-                5.5 * s
-            };
+                10.5 * s
+            })
+            .min(max_gap);
             let total_h = prev_h + active_h + next_h + exp_gap * 2.0;
             let top_y = stage_y + (stage_h - total_h) * 0.5;
             let prev_y = top_y;
@@ -5809,7 +5813,7 @@ impl UiState {
         }
 
         let media_base_h =
-            ((164.0 + if show_lyr { 92.0 } else { 0.0 }) * self.config.scale.clamp(0.85, 1.25))
+            ((164.0 + if show_lyr { 114.0 } else { 0.0 }) * self.config.scale.clamp(0.85, 1.25))
                 .min(ch);
         let seek_y = cy + 86.0 * s + lyrics_extra_h;
         let eff_dur = if self.media.duration_secs > 0.0 {
