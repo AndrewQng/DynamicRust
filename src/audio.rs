@@ -936,6 +936,94 @@ unsafe fn open_loopback_capture(
     Some((client, capture, channels, bits, is_float, dev_id))
 }
 
+static FOCUS_CHIME_PLAYING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Synthesizes a 4.6-second 16-bit mono 22,050 Hz PCM WAV chime (3 warm bell strikes at 0s, 1.5s, 3.0s).
+pub fn build_focus_chime_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 22_050;
+    const TOTAL_SAMPLES: usize = (SAMPLE_RATE as usize * 46) / 10; // 4.6s
+    const STRIKES: [f32; 3] = [0.0, 1.5, 3.0];
+    const HARMONICS: [(f32, f32); 4] = [
+        (523.25, 0.45), // C5
+        (659.25, 0.28), // E5
+        (783.99, 0.17), // G5
+        (1046.50, 0.10), // C6
+    ];
+
+    let data_bytes = (TOTAL_SAMPLES * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..TOTAL_SAMPLES {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let mut acc = 0.0f32;
+        for &start in &STRIKES {
+            let local = t - start;
+            if (0.0..1.65).contains(&local) {
+                let attack = (local / 0.012).min(1.0);
+                let decay = (-local * 2.6).exp();
+                let env = attack * decay;
+                let mut tone = 0.0f32;
+                for &(freq, weight) in &HARMONICS {
+                    tone += (2.0 * std::f32::consts::PI * freq * local).sin() * weight;
+                }
+                acc += tone * env;
+            }
+        }
+        let sample = (acc * 0.34 * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+/// Plays the ~4.6-second focus completion bell chime asynchronously via WinMM without blocking UI.
+pub fn play_focus_complete_chime() {
+    if FOCUS_CHIME_PLAYING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("focus-chime".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn PlaySoundW(psz_sound: *const u8, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32;
+            }
+            const SND_SYNC: u32 = 0x0000;
+            const SND_MEMORY: u32 = 0x0004;
+            const SND_NODEFAULT: u32 = 0x0002;
+            let wav = build_focus_chime_wav();
+            unsafe {
+                let _ = PlaySoundW(
+                    wav.as_ptr(),
+                    std::ptr::null_mut(),
+                    SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+                );
+            }
+            FOCUS_CHIME_PLAYING.store(false, std::sync::atomic::Ordering::Release);
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,5 +1050,14 @@ mod tests {
         assert!(looks_like_bluetooth_name("AirPods Pro (Stereo)"));
         assert!(looks_like_bluetooth_name("Sony WH-1000XM5 Bluetooth"));
         assert!(!looks_like_bluetooth_name("Speakers (Realtek(R) Audio)"));
+    }
+
+    #[test]
+    fn focus_chime_wav_has_valid_header_and_duration() {
+        let wav = build_focus_chime_wav();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(&wav[36..40], b"data");
+        assert!(wav.len() > 44 + 22_050 * 2 * 4);
     }
 }

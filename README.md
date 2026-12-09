@@ -9,7 +9,7 @@
 
 <p>
   <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.7.2-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.7.2" />
+    <img src="https://img.shields.io/badge/Release-v1.7.3-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.7.3" />
   </a>
   <a href="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml">
     <img src="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI Status" height="28" />

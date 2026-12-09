@@ -145,6 +145,7 @@ pub enum WidgetAction {
     FocusToggleRun,
     FocusReset,
     FocusSetMinutes(u32),
+    FocusAdjustMinutes(i32),
     ShelfOpenFile(usize),
     ShelfDragFile(usize),
     ShelfRemoveFile(usize),
@@ -204,6 +205,7 @@ pub enum UiEffect {
     CopyText(String),
     SpotifyConnect,
     SpotifyDisconnect,
+    FocusTimerCompleted,
 }
 
 #[derive(Default)]
@@ -258,6 +260,10 @@ pub struct UiState {
     pub cur_h: f32,
     pub cur_r: f32,
     pub cur_x: f32,
+    vel_w: f32,
+    vel_h: f32,
+    vel_r: f32,
+    vel_x: f32,
     pub expand_up: bool,
     pub anchor_align: u8, // 0 = left, 1 = center, 2 = right
     pub eq_phase: f32,
@@ -361,9 +367,36 @@ const ACCENT_PALETTE: [&str; 8] = [
     "#38bdf8", "#60a5fa", "#a78bfa", "#f472b6", "#34d399", "#fb923c", "#facc15", "#ffffff",
 ];
 
+/// Advances a 2nd-order damped harmonic spring using 4 semi-implicit Euler substeps
+/// for unconditional stability at any refresh rate and organic zero-velocity ease-in.
+#[inline]
+fn step_spring(
+    pos: &mut f32,
+    vel: &mut f32,
+    target: f32,
+    omega: f32,
+    zeta: f32,
+    dt: f32,
+    snap_eps: f32,
+) {
+    let sub_dt = dt.clamp(0.001, 0.033) * 0.25;
+    let k = omega * omega;
+    let c = 2.0 * zeta * omega;
+    for _ in 0..4 {
+        let force = (target - *pos) * k - c * (*vel);
+        *vel += force * sub_dt;
+        *pos += *vel * sub_dt;
+    }
+    if (target - *pos).abs() < snap_eps && vel.abs() < 4.0 {
+        *pos = target;
+        *vel = 0.0;
+    }
+}
+
 impl UiState {
     pub fn new(config: AppConfig, hardware: HardwareProfile) -> Self {
         let init_expanded = config.keep_expanded;
+        let focus_secs = config.focus_default_mins.clamp(1, 180) * 60;
         let mut s = Self {
             config,
             hardware,
@@ -389,6 +422,10 @@ impl UiState {
             cur_h: 38.0,
             cur_r: 19.0,
             cur_x: (CANVAS_W - 170.0) * 0.5,
+            vel_w: 0.0,
+            vel_h: 0.0,
+            vel_r: 0.0,
+            vel_x: 0.0,
             expand_up: false,
             anchor_align: 1,
             eq_phase: 0.0,
@@ -400,8 +437,8 @@ impl UiState {
             ctrl_passthrough: false,
             system_hud: None,
             expanded_panel: ExpandedPanel::Media,
-            focus_total_secs: 25 * 60,
-            focus_rem_secs: 25 * 60,
+            focus_total_secs: focus_secs,
+            focus_rem_secs: focus_secs,
             focus_running: false,
             focus_last_tick: Instant::now(),
             idle_measured_w: 170.0,
@@ -988,7 +1025,7 @@ impl UiState {
 
     pub fn target_size(&self) -> (f32, f32, f32) {
         let scale = self.config.scale.clamp(0.85, 1.25);
-        if self.show_studio() {
+        let (w, h, r) = if self.show_studio() {
             // Keep Studio at crisp 1.0x so controls never shrink or clip
             (536.0, 412.0, 26.0)
         } else if self.show_now_playing() {
@@ -1117,6 +1154,23 @@ impl UiState {
             // idle_measured_w already includes exact `scale`!
             let h = self.compact_pill_h(scale).round();
             (self.idle_measured_w.clamp(h, 420.0), h, h * 0.5)
+        };
+        if !self.expanded
+            && self.hovered
+            && !self.is_edge_tucked()
+            && !self.show_vol_hud()
+            && !self.show_system_hud()
+            && !self.show_notif_banner()
+            && self.config.hover_to_open
+            && !self.config.reduce_motion
+        {
+            (
+                (w + 10.0 * scale).min(CANVAS_W - 16.0),
+                (h + 3.0 * scale).min(CANVAS_H - 16.0),
+                r + 1.5 * scale,
+            )
+        } else {
+            (w, h, r)
         }
     }
 
@@ -1135,6 +1189,10 @@ impl UiState {
             || (self.cur_h - th).abs() > 0.35
             || (self.cur_r - tr).abs() > 0.25
             || (self.cur_x - tx).abs() > 0.35
+            || self.vel_w.abs() > 4.0
+            || self.vel_h.abs() > 4.0
+            || self.vel_r.abs() > 4.0
+            || self.vel_x.abs() > 4.0
     }
 
     /// Returns true ONLY when pixels actually change every frame (springs, live EQ, lyric transitions, FPS overlay, blinking caret).
@@ -1453,6 +1511,7 @@ impl UiState {
                     self.focus_running = false;
                     self.focus_rem_secs = self.focus_total_secs;
                     self.on_system_hud(SystemHudKind::FocusComplete);
+                    effects.push(UiEffect::FocusTimerCompleted);
                 }
             }
         }
@@ -1538,7 +1597,7 @@ impl UiState {
             self.viz_smooth[i] += (target - self.viz_smooth[i]) * alpha;
         }
 
-        // Critically-damped exponential spring interpolation (identically silky at 60Hz..360Hz!)
+        // True 2nd-order damped harmonic spring (zero-velocity ease-in + soft organic settle!)
         let (tw, th, tr) = self.target_size();
         let tx = self.target_x(tw);
         if self.config.reduce_motion {
@@ -1546,25 +1605,25 @@ impl UiState {
             self.cur_h = th;
             self.cur_r = tr;
             self.cur_x = tx;
+            self.vel_w = 0.0;
+            self.vel_h = 0.0;
+            self.vel_r = 0.0;
+            self.vel_x = 0.0;
         } else {
-            let speed = 18.0 * self.config.animation_speed.clamp(0.3, 2.0);
-            let alpha = 1.0 - (-speed * dt.clamp(0.001, 0.05)).exp();
-            self.cur_w += (tw - self.cur_w) * alpha;
-            self.cur_h += (th - self.cur_h) * alpha;
-            self.cur_r += (tr - self.cur_r) * alpha;
-            self.cur_x += (tx - self.cur_x) * alpha;
-            if (self.cur_w - tw).abs() < 0.35 {
-                self.cur_w = tw;
-            }
-            if (self.cur_h - th).abs() < 0.35 {
-                self.cur_h = th;
-            }
-            if (self.cur_r - tr).abs() < 0.25 {
-                self.cur_r = tr;
-            }
-            if (self.cur_x - tx).abs() < 0.35 {
-                self.cur_x = tx;
-            }
+            let speed_mul = self.config.animation_speed.clamp(0.3, 2.0);
+            let expanding = tw > self.cur_w + 1.0 || th > self.cur_h + 1.0;
+            let (omega, zeta) = if expanding {
+                (14.5 * speed_mul, 0.86)
+            } else {
+                (16.5 * speed_mul, 0.96)
+            };
+            step_spring(&mut self.cur_w, &mut self.vel_w, tw, omega, zeta, dt, 0.35);
+            step_spring(&mut self.cur_h, &mut self.vel_h, th, omega, zeta, dt, 0.35);
+            step_spring(&mut self.cur_r, &mut self.vel_r, tr, omega, zeta, dt, 0.25);
+            step_spring(&mut self.cur_x, &mut self.vel_x, tx, omega, zeta, dt, 0.35);
+            self.cur_w = self.cur_w.max(1.0);
+            self.cur_h = self.cur_h.max(1.0);
+            self.cur_r = self.cur_r.max(0.0);
         }
 
         self.capsule_rect = RectF {
@@ -2067,11 +2126,25 @@ impl UiState {
                     self.focus_last_tick = Instant::now();
                 }
                 WidgetAction::FocusSetMinutes(mins) => {
-                    let secs = mins.clamp(1, 120) * 60;
+                    let clamped = mins.clamp(1, 180);
+                    let secs = clamped * 60;
                     self.focus_total_secs = secs;
                     self.focus_rem_secs = secs;
                     self.focus_running = false;
                     self.focus_last_tick = Instant::now();
+                    self.config.focus_default_mins = clamped;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::FocusAdjustMinutes(delta) => {
+                    let cur_mins = (self.focus_total_secs / 60) as i32;
+                    let next = (cur_mins + delta).clamp(1, 180) as u32;
+                    let secs = next * 60;
+                    self.focus_total_secs = secs;
+                    self.focus_rem_secs = secs;
+                    self.focus_running = false;
+                    self.focus_last_tick = Instant::now();
+                    self.config.focus_default_mins = next;
+                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::ShelfOpenFile(idx) => {
                     if let Some(p) = self.config.pinned_files.get(idx).cloned() {
@@ -2230,6 +2303,31 @@ impl UiState {
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
         } else if self.show_now_playing() && !self.audio_picker_open {
+            let over_focus_controls = self.expanded_panel == ExpandedPanel::Focus
+                && !self.focus_running
+                && delta != 0
+                && self.widgets.iter().any(|w| {
+                    matches!(
+                        w.action,
+                        WidgetAction::FocusSetMinutes(_)
+                            | WidgetAction::FocusAdjustMinutes(_)
+                            | WidgetAction::FocusToggleRun
+                            | WidgetAction::FocusReset
+                    ) && w.rect.contains(self.mouse_x, self.mouse_y)
+                });
+            if over_focus_controls {
+                let step = if delta > 0 { 1 } else { -1 };
+                let cur_mins = (self.focus_total_secs / 60) as i32;
+                let next = (cur_mins + step).clamp(1, 180) as u32;
+                let secs = next * 60;
+                self.focus_total_secs = secs;
+                self.focus_rem_secs = secs;
+                self.focus_last_tick = Instant::now();
+                self.config.focus_default_mins = next;
+                self.dirty = true;
+                effects.push(UiEffect::SaveConfig);
+                return effects;
+            }
             let over_volume = self.expanded_panel == ExpandedPanel::Media
                 && self.widgets.iter().any(|w| {
                     matches!(
@@ -4728,9 +4826,9 @@ impl UiState {
                 neutral_glass,
                 self.config.specular_intensity,
             );
-            // Preset duration pills: 25m / 5m / 15m
+            // Preset duration pills: 25m / 5m / 15m + custom stepper (-5 / -1 / +1 / +5)
             let presets: [(u32, &str); 3] = [(25, "25m"), (5, "5m"), (15, "15m")];
-            let pw = 52.0;
+            let pw = 46.0;
             let ph = 24.0;
             let mut px = panel_x + 14.0;
             let py = panel_y + 12.0;
@@ -4765,7 +4863,40 @@ impl UiState {
                     rect: pr,
                     action: WidgetAction::FocusSetMinutes(mins),
                 });
-                px += pw + 8.0;
+                px += pw + 6.0;
+            }
+
+            let steppers: [(i32, &str); 4] = [(-5, "-5"), (-1, "-1"), (1, "+1"), (5, "+5")];
+            let sw = 32.0;
+            let sgap = 5.0;
+            let mut sx = panel_x + panel_w - 14.0 - (sw * 4.0 + sgap * 3.0);
+            for (delta, lbl) in steppers {
+                let sr = RectF {
+                    x: sx,
+                    y: py,
+                    w: sw,
+                    h: ph,
+                };
+                let hov = sr.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(sr.x, sr.y, sr.w, sr.h, 12.0, hov, false, accent);
+                r.draw_text(
+                    lbl,
+                    sr.x,
+                    sr.y,
+                    sr.w,
+                    sr.h,
+                    family,
+                    11.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.88),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: sr,
+                    action: WidgetAction::FocusAdjustMinutes(delta),
+                });
+                sx += sw + sgap;
             }
 
             // Large crisp countdown clock
@@ -10249,5 +10380,98 @@ mod tests {
         let (_w, h, _r) = ui.target_size();
         // 2 * 16.128 + 22.0 = ~54 DIP (ample room for Vietnamese descenders & dot-below diacritics)
         assert!(h >= 52.0, "expected >= 52.0 DIP for 2-subline lyric pill, got {h}");
+    }
+
+    #[test]
+    fn focus_timer_custom_duration_clamps_and_emits_completion_effect() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Focus;
+        ui.widgets.push(HitItem {
+            rect: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+            },
+            action: WidgetAction::FocusAdjustMinutes(5),
+        });
+        let fx = ui.on_mouse_down(5.0, 5.0);
+        assert_eq!(ui.focus_total_secs, 30 * 60);
+        assert_eq!(ui.config.focus_default_mins, 30);
+        assert!(fx.0.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+
+        // Clamp upper bound at 180 minutes
+        ui.widgets.push(HitItem {
+            rect: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+            },
+            action: WidgetAction::FocusAdjustMinutes(200),
+        });
+        let _ = ui.on_mouse_down(5.0, 5.0);
+        assert_eq!(ui.focus_total_secs, 180 * 60);
+
+        // Completion emits FocusTimerCompleted
+        ui.focus_running = true;
+        ui.focus_rem_secs = 1;
+        ui.focus_last_tick = Instant::now() - std::time::Duration::from_secs(2);
+        let tick_fx = ui.tick(0.016);
+        assert!(!ui.focus_running);
+        assert!(tick_fx
+            .iter()
+            .any(|e| matches!(e, UiEffect::FocusTimerCompleted)));
+    }
+
+    #[test]
+    fn second_order_hover_spring_eases_in_softly_and_settles() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let (w0, h0, r0) = ui.target_size();
+        ui.cur_w = w0;
+        ui.cur_h = h0;
+        ui.cur_r = r0;
+        ui.cur_x = ui.target_x(w0);
+
+        // Hovering triggers gentle tactile anticipation swell before full expand
+        ui.on_hover_enter();
+        let (hw_t, hh_t, _) = ui.target_size();
+        assert!(hw_t > w0 && hw_t < w0 + 20.0);
+        assert!(hh_t > h0 && hh_t < h0 + 6.0);
+
+        // Expanding uses 2nd-order ease-in: frame 1 at 16ms moves gently (< 12% of total delta)
+        ui.expanded = true;
+        let (tw, _, _) = ui.target_size();
+        let total_dw = (tw - w0).abs();
+        let _ = ui.tick(0.016);
+        let frame1_dw = (ui.cur_w - w0).abs();
+        assert!(
+            frame1_dw < total_dw * 0.12,
+            "Frame 1 should ease in softly: {frame1_dw} vs {total_dw}"
+        );
+        assert!(ui.is_spring_moving());
+
+        // Settles cleanly within 1.2s
+        for _ in 0..75 {
+            let _ = ui.tick(0.016);
+        }
+        assert!(!ui.is_spring_moving());
     }
 }

@@ -73,6 +73,7 @@ impl MediaInfo {
 #[derive(Debug, Clone)]
 pub enum MediaCommand {
     TogglePlay,
+    Pause,
     Next,
     Previous,
     Seek(f64),
@@ -641,7 +642,10 @@ fn execute_mpris_cmd(
                 *pinned_bus = None;
             }
         }
-        MediaCommand::TogglePlay | MediaCommand::Next | MediaCommand::Previous => {
+        MediaCommand::TogglePlay
+        | MediaCommand::Pause
+        | MediaCommand::Next
+        | MediaCommand::Previous => {
             let target = pinned_bus
                 .as_deref()
                 .or(active_bus)
@@ -649,6 +653,7 @@ fn execute_mpris_cmd(
             if let Some(bus) = target {
                 let method = match cmd {
                     MediaCommand::TogglePlay => "PlayPause",
+                    MediaCommand::Pause => "Pause",
                     MediaCommand::Next => "Next",
                     MediaCommand::Previous => "Previous",
                     _ => return,

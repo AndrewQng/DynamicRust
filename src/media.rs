@@ -97,6 +97,7 @@ impl MediaInfo {
 #[derive(Debug, Clone)]
 pub enum MediaCommand {
     TogglePlay,
+    Pause,
     Next,
     Previous,
     Seek(f64),
@@ -908,6 +909,25 @@ fn execute_command(
                 }
                 handled_by_smtc = true;
             }
+            MediaCommand::Pause => {
+                if let Ok(sessions) = collect_real_sessions(mgr) {
+                    for s in sessions {
+                        let is_playing = s
+                            .GetPlaybackInfo()
+                            .ok()
+                            .and_then(|i| i.PlaybackStatus().ok())
+                            == Some(
+                                GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+                            );
+                        if is_playing {
+                            if let Ok(op) = s.TryPauseAsync() {
+                                let _ = await_op(&op, Duration::from_millis(250));
+                            }
+                        }
+                    }
+                }
+                handled_by_smtc = true;
+            }
             ref other => {
                 if let Ok((Some(s), _, _)) = pick_session(mgr, pinned_app_id, active_app_id, None) {
                     handled_by_smtc = true;
@@ -1016,7 +1036,9 @@ fn execute_command(
                                 }
                             }
                         }
-                        MediaCommand::SwitchSession(_) | MediaCommand::ToggleLike => {}
+                        MediaCommand::SwitchSession(_)
+                        | MediaCommand::ToggleLike
+                        | MediaCommand::Pause => {}
                     }
                 }
             }

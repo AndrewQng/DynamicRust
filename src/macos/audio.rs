@@ -541,3 +541,22 @@ pub fn start_volume_monitor(
             }
         });
 }
+
+/// Plays a 3-chime completion alert asynchronously via `afplay` on macOS without blocking UI.
+pub fn play_focus_complete_chime() {
+    let _ = std::thread::Builder::new()
+        .name("focus-chime".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            for i in 0..3 {
+                let _ = std::process::Command::new("afplay")
+                    .arg("/System/Library/Sounds/Glass.aiff")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                if i < 2 {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+            }
+        });
+}

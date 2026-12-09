@@ -550,6 +550,12 @@ impl CoreRuntime {
                     self.reposition_requested = true;
                     self.ui.dirty = true;
                 }
+                UiEffect::FocusTimerCompleted => {
+                    if self.ui.media.is_playing {
+                        self.media_ctrl.send(MediaCommand::Pause);
+                    }
+                    crate::audio::play_focus_complete_chime();
+                }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)
                 | UiEffect::SpotifyConnect
