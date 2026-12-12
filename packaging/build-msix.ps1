@@ -20,7 +20,7 @@ $dist    = Join-Path $root "dist"
 $stage   = Join-Path $dist "msix-stage"
 $assets  = Join-Path $stage "Assets"
 $iconSrc = Join-Path $crate "icons\icon.png"
-$publisher = "CN=5FB25B65-4CCD-40F0-B037-DD1069AA0F94"
+$publisher = "CN=vietthai104"
 
 if ($Version -notmatch '^\d+\.\d+\.\d+\.0$') {
     throw "Version must look like X.Y.Z.0 (Microsoft Store reserves the last number)."

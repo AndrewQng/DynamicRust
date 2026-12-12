@@ -1,4 +1,5 @@
 use crate::backdrop::CompositionBackdrop;
+use crate::zodiac::Material;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -175,17 +176,11 @@ pub struct DecodedArt {
     pub is_placeholder_icon: bool,
 }
 
-/// Zodiac presets get capsule ids from here up (index into `zodiac::THEMES`).
-const ZODIAC_PRESET_BASE: u8 = 16;
-
-/// Liquid and every zodiac glass share the flagship Liquid optics (caustics, fresnel, rim).
-fn is_liquid_like(preset_id: u8) -> bool {
-    preset_id == 0 || preset_id >= ZODIAC_PRESET_BASE
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CapsuleStopKey {
     preset_id: u8,
+    /// 0 = no sign, else index into `zodiac::THEMES` + 1.
+    sign_id: u8,
     alpha_q: u8,
     spec_q: u8,
     is_studio: bool,
@@ -204,6 +199,8 @@ struct CapsuleBrushCache {
     cap_fresnel: Option<ID2D1RadialGradientBrush>,
     inner_bevel: Option<ID2D1LinearGradientBrush>,
     rim: Option<ID2D1LinearGradientBrush>,
+    /// Extra sign-colored outline for materials without Liquid's rim: (color, stroke width).
+    sign_rim: Option<(Rgba, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -951,25 +948,28 @@ impl NativeRenderer {
     fn ensure_capsule_brushes(
         &mut self,
         preset: &str,
+        sign: Option<&str>,
         glass_alpha: f32,
         specular: f32,
         is_studio: bool,
         art_tint: Option<Rgba>,
     ) {
         let has_live_blur = self.backdrop.is_some();
-        let zodiac = crate::zodiac::theme(preset);
-        let preset_id = match (zodiac, preset) {
-            (Some((i, _)), _) => ZODIAC_PRESET_BASE + i as u8,
-            (None, "frosted") => 1u8,
-            (None, "smoked") => 2u8,
-            (None, "crystal") => 3u8,
-            _ => 0u8,
+        let material = Material::from_preset(preset);
+        let preset_id = match material {
+            Material::Liquid => 0u8,
+            Material::Frosted => 1u8,
+            Material::Smoked => 2u8,
+            Material::Crystal => 3u8,
         };
-        let zodiac = zodiac.map(|(_, z)| z);
+        let sign = sign.and_then(crate::zodiac::theme);
+        let sign_id = sign.map_or(0, |(i, _)| i as u8 + 1);
+        let zodiac = sign.map(|(_, z)| z);
+        let art_rgb = art_tint.map(|c| (c.r, c.g, c.b));
         // Zodiac glass: the sign's glow replaces the album tint, with art mixed in lightly.
         let art_tint = match zodiac {
             Some(z) => {
-                let g = crate::zodiac::blended_glow(z, art_tint.map(|c| (c.r, c.g, c.b)));
+                let g = crate::zodiac::blended_glow(z, art_rgb);
                 Some(Rgba::new(g.0, g.1, g.2, 1.0))
             }
             None => art_tint,
@@ -982,6 +982,7 @@ impl NativeRenderer {
         };
         let key = CapsuleStopKey {
             preset_id,
+            sign_id,
             alpha_q: (alpha * 100.0).round() as u8,
             spec_q: (spec * 100.0).round() as u8,
             is_studio,
@@ -1005,7 +1006,7 @@ impl NativeRenderer {
         // or signature cool-blue Liquid Glass default when idle/Studio.
         let wt_rgb = art_tint.map(|c| (c.r, c.g, c.b));
         let studio_floor = if is_studio { 0.05 } else { 0.0 };
-        let is_liquid = is_liquid_like(preset_id);
+        let is_liquid = material == Material::Liquid;
         let boost = if is_liquid { 1.35 } else { 1.0 };
 
         let (c_top, c_mid, c_bot) = match preset_id {
@@ -1050,12 +1051,12 @@ impl NativeRenderer {
             3 => {
                 // Crystal
                 let a_top = (alpha * 0.22 + studio_floor * 0.6).clamp(0.05, 0.34);
-                let a_mid = (alpha * 0.30 + studio_floor).clamp(0.08, 0.48);
+                let a_mid = crate::zodiac::crystal_core_alpha(alpha, is_studio);
                 let a_bot = (alpha * 0.24 + studio_floor * 0.6).clamp(0.06, 0.36);
                 if let Some(w) = wt_rgb {
                     (
                         mix_rgb((1.0, 1.0, 1.0), w, 0.56, a_top),
-                        mix_rgb((0.08, 0.12, 0.18), w, 0.46, a_mid),
+                        mix_rgb((0.08, 0.12, 0.18), w, 0.25, a_mid),
                         mix_rgb((0.92, 0.96, 1.0), w, 0.60, a_bot),
                     )
                 } else {
@@ -1090,30 +1091,33 @@ impl NativeRenderer {
             }
         };
 
-        // Zodiac glass: liquid optics with a sign-colored body. Body alpha follows the
-        // Glass Tint Opacity slider but keeps a floor so the sign's color always reads.
-        let (c_top, c_mid, c_bot) = match (zodiac, wt_rgb) {
-            (Some(z), Some(w)) => {
-                let t = ((alpha - 0.20) / 0.68).clamp(0.0, 1.0);
-                // Higher floor than Liquid: over live blur the desktop otherwise
-                // desaturates the sign color into a dusty neutral.
-                let mid_a = if has_live_blur {
-                    (0.62 + t * 0.26 + studio_floor).clamp(0.62, 0.90)
-                } else {
-                    (0.70 + t * 0.22 + studio_floor).clamp(0.70, 0.94)
-                };
-                (
-                    mix_rgb(z.top, w, 0.22, (mid_a * 0.92).clamp(0.50, 0.86)),
-                    mix_rgb(z.mid, w, 0.10, mid_a),
-                    mix_rgb(z.bot, w, 0.22, (mid_a * 0.96).clamp(0.55, 0.90)),
-                )
+        // Zodiac glass: the sign's color laid over the material (recipes in zodiac.rs).
+        let mut sign_rim = None;
+        let (c_top, c_mid, c_bot) = match zodiac {
+            Some(z) => {
+                let g = crate::zodiac::sign_glass(z, material, art_rgb, alpha, has_live_blur, is_studio);
+                let c = |((r, g, b), a): (crate::zodiac::Rgb, f32)| Rgba::new(r, g, b, a);
+                if !is_liquid {
+                    let (gr, gg, gb) = crate::zodiac::blended_glow(z, art_rgb);
+                    let width = if material == Material::Smoked { 1.6 } else { 1.15 };
+                    sign_rim = Some((Rgba::new(gr, gg, gb, g.rim), width));
+                }
+                (c(g.stops[0]), c(g.stops[1]), c(g.stops[2]))
             }
-            _ => (c_top, c_mid, c_bot),
+            None => (c_top, c_mid, c_bot),
         };
 
+        // Crystal holds its darker core across most of the height so text stays readable; the
+        // other materials have a single core stop.
+        let (mid_from, mid_to) = match material {
+            Material::Liquid => (0.42, 0.42),
+            Material::Crystal => (0.22, 0.78),
+            _ => (0.55, 0.55),
+        };
         let base = self.make_linear_brush(&[
             D2D1_GRADIENT_STOP { position: 0.0, color: c_top.to_d2d() },
-            D2D1_GRADIENT_STOP { position: if is_liquid { 0.42 } else { 0.55 }, color: c_mid.to_d2d() },
+            D2D1_GRADIENT_STOP { position: mid_from, color: c_mid.to_d2d() },
+            D2D1_GRADIENT_STOP { position: mid_to, color: c_mid.to_d2d() },
             D2D1_GRADIENT_STOP { position: 1.0, color: c_bot.to_d2d() },
         ]);
 
@@ -1214,6 +1218,7 @@ impl NativeRenderer {
             cap_fresnel,
             inner_bevel,
             rim,
+            sign_rim,
         });
     }
 
@@ -1230,6 +1235,7 @@ impl NativeRenderer {
         h: f32,
         r: f32,
         preset: &str,
+        sign: Option<&str>,
         glass_alpha: f32,
         specular: f32,
         shadow_intensity: f32,
@@ -1267,12 +1273,12 @@ impl NativeRenderer {
         } else {
             None
         };
-        self.ensure_capsule_brushes(preset, glass_alpha, specular, is_studio, art_tint);
+        self.ensure_capsule_brushes(preset, sign, glass_alpha, specular, is_studio, art_tint);
         let Some(ref cache) = self.capsule_brushes else {
             return;
         };
-        let is_liquid = is_liquid_like(cache.key.preset_id);
-        let is_zodiac = cache.key.preset_id >= ZODIAC_PRESET_BASE;
+        let is_liquid = cache.key.preset_id == 0;
+        let is_zodiac = cache.key.sign_id != 0;
         let is_crystal = cache.key.preset_id == 3;
         let spec = specular.clamp(0.0, 1.0);
 
@@ -1292,7 +1298,9 @@ impl NativeRenderer {
             if let Some(ref brush) = cache.base {
                 brush.SetStartPoint(D2D_POINT_2F { x, y });
                 brush.SetEndPoint(D2D_POINT_2F {
-                    x: x + w * if is_liquid { 0.12 } else { 0.35 },
+                    // Crystal stays vertical: a tilted axis would push its pale bottom stop
+                    // across the right half and wash out the text there.
+                    x: x + w * if is_liquid { 0.12 } else if is_crystal { 0.0 } else { 0.35 },
                     y: y + h,
                 });
                 self.dc.FillRoundedRectangle(&rr, brush);
@@ -1418,6 +1426,11 @@ impl NativeRenderer {
                         None,
                     );
                 }
+            }
+
+            if let Some((color, width)) = cache.sign_rim {
+                self.set_brush(color);
+                self.dc.DrawRoundedRectangle(&rr, &self.brush, width, None);
             }
         }
     }

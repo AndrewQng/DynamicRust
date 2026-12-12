@@ -2,9 +2,12 @@
 name = "dynamic-rust"
 version = "1.5.0"
 description = "Rustamic (Dynamic Rust) — Native Pure-Rust Liquid Glass Dynamic Island for Windows 10/11, macOS & Linux"
-authors = ["AndrewNg (AndrewQng) <https://github.com/AndrewQng>"]
+authors = [
+    "AndrewNg (AndrewQng) <https://github.com/AndrewQng>",
+    "vietthai104 <https://github.com/vietthai104>",
+]
 license = "GPL-3.0-only"
-repository = "https://github.com/AndrewQng/DynamicRust"
+repository = "https://github.com/vietthai104/DynamicRustFork"
 edition = "2021"
 
 [dependencies]

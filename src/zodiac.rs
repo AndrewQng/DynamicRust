@@ -1,15 +1,16 @@
 //! Zodiac glass themes.
 //!
-//! A zodiac theme is a glass preset (stored in `Config::glass_preset`) that recolors the
-//! Liquid Glass capsule body and rim and sets a matching accent color. Album-art tint
-//! (Ambient Glow) still mixes in, but only lightly, so the sign stays recognizable.
+//! A zodiac theme is a color layer over the four glass materials: `Config::glass_preset` picks the
+//! material, `Config::zodiac` picks the sign (or none). The sign recolors the capsule body and rim
+//! and sets a matching accent color. Album-art tint (Ambient Glow) still mixes in, but only
+//! lightly, so the sign stays recognizable.
 //!
 //! Adding a sign = one `ZodiacTheme` entry in `THEMES` + its i18n label.
 
 pub type Rgb = (f32, f32, f32);
 
 pub struct ZodiacTheme {
-    /// Preset id persisted in config.json (`glass_preset`).
+    /// Sign id persisted in config.json (`zodiac`).
     pub id: &'static str,
     /// Fire / Earth / Air / Water. Shared look-and-feel hooks key off this later.
     #[allow(dead_code)]
@@ -444,8 +445,8 @@ pub const THEMES: [ZodiacTheme; 4] = [
     },
 ];
 
-pub fn theme(preset: &str) -> Option<(usize, &'static ZodiacTheme)> {
-    THEMES.iter().enumerate().find(|(_, t)| t.id == preset)
+pub fn theme(id: &str) -> Option<(usize, &'static ZodiacTheme)> {
+    THEMES.iter().enumerate().find(|(_, t)| t.id == id)
 }
 
 /// Glow color after lightly blending in the album-art tint (if any).
@@ -464,9 +465,146 @@ pub fn lerp(a: Rgb, b: Rgb, t: f32) -> Rgb {
     )
 }
 
+/// The glass material under the sign (`Config::glass_preset`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Material {
+    Liquid,
+    Frosted,
+    Smoked,
+    Crystal,
+}
+
+impl Material {
+    pub fn from_preset(preset: &str) -> Self {
+        match preset {
+            "frosted" => Self::Frosted,
+            "smoked" => Self::Smoked,
+            "crystal" => Self::Crystal,
+            _ => Self::Liquid,
+        }
+    }
+}
+
+/// The Glass Tint Opacity default, where the material recipes have the alphas chosen in
+/// docs/zodiac/design/materials.html.
+const DEFAULT_OPACITY: f32 = 0.46;
+
+/// Alpha of Crystal's dark core. It never drops below 0.60, which keeps white text at 4.5:1 or
+/// better over a light desktop; the slider only makes it denser.
+pub fn crystal_core_alpha(opacity: f32, studio: bool) -> f32 {
+    let studio_floor = if studio { 0.05 } else { 0.0 };
+    (0.60 + (opacity - DEFAULT_OPACITY).max(0.0) * 0.25 + studio_floor).min(0.74)
+}
+
+/// A sign laid over a material: body gradient (top, core, bottom) with alphas, and rim alpha.
+pub struct SignGlass {
+    pub stops: [(Rgb, f32); 3],
+    /// Alpha of the glow-colored rim.
+    pub rim: f32,
+}
+
+/// Recipes LQ1 / CR1 / FR2 / SM3 (docs/zodiac/design.md). `art` is the album-art tint when
+/// Ambient Glow is on; `live_blur` is true when the desktop behind the glass is blurred.
+pub fn sign_glass(
+    t: &ZodiacTheme,
+    material: Material,
+    art: Option<Rgb>,
+    opacity: f32,
+    live_blur: bool,
+    studio: bool,
+) -> SignGlass {
+    let opacity = opacity.clamp(0.20, 0.92);
+    let studio_floor = if studio { 0.05 } else { 0.0 };
+    let w = blended_glow(t, art);
+    let tinted = (lerp(t.top, w, 0.22), lerp(t.mid, w, 0.10), lerp(t.bot, w, 0.22));
+
+    if material == Material::Liquid {
+        // Higher floor than plain Liquid: over live blur the desktop otherwise desaturates the
+        // sign color into a dusty neutral.
+        let s = ((opacity - 0.20) / 0.68).clamp(0.0, 1.0);
+        let mid_a = if live_blur {
+            (0.62 + s * 0.26 + studio_floor).clamp(0.62, 0.90)
+        } else {
+            (0.70 + s * 0.22 + studio_floor).clamp(0.70, 0.94)
+        };
+        return SignGlass {
+            stops: [
+                (tinted.0, (mid_a * 0.92).clamp(0.50, 0.86)),
+                (tinted.1, mid_a),
+                (tinted.2, (mid_a * 0.96).clamp(0.55, 0.90)),
+            ],
+            rim: 0.36,
+        };
+    }
+
+    // Without album art the other materials use the sign palette as is.
+    let (top, mid, bot) = if art.is_some() { tinted } else { (t.top, t.mid, t.bot) };
+    let shift = (opacity - DEFAULT_OPACITY) * 0.35 + studio_floor;
+    let a = |base: f32| (base + shift).clamp(0.05, 0.96);
+    let white = (1.0, 1.0, 1.0);
+    let c = |r: u8, g: u8, b: u8| (r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0);
+    match material {
+        Material::Crystal => SignGlass {
+            stops: [
+                (lerp(white, top, 0.55), a(0.34)),
+                (lerp(mid, (0.08, 0.12, 0.18), 0.30), crystal_core_alpha(opacity, studio)),
+                (lerp(white, bot, 0.62), a(0.36)),
+            ],
+            rim: 0.58,
+        },
+        Material::Frosted => SignGlass {
+            stops: [
+                (lerp(c(48, 60, 80), top, 0.75), a(0.78)),
+                (lerp(c(28, 36, 52), mid, 0.75), a(0.82)),
+                (lerp(c(20, 26, 38), bot, 0.75), a(0.86)),
+            ],
+            rim: 0.30,
+        },
+        _ => SignGlass {
+            stops: [
+                (lerp(c(16, 18, 26), top, 0.25), a(0.90)),
+                (lerp(c(9, 11, 17), mid, 0.25), a(0.93)),
+                (lerp(c(5, 7, 11), bot, 0.25), a(0.95)),
+            ],
+            rim: 0.70,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WCAG contrast of white text on `color` at `alpha` over a light desktop.
+    fn white_contrast_on_light(color: Rgb, alpha: f32) -> f32 {
+        let lin = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let mix = |c: f32, bg: f32| lin(c * alpha + bg * (1.0 - alpha));
+        let l = 0.2126 * mix(color.0, 0.86) + 0.7152 * mix(color.1, 0.89) + 0.0722 * mix(color.2, 0.94);
+        1.05 / (l + 0.05)
+    }
+
+    #[test]
+    fn crystal_core_keeps_white_text_readable_on_light_desktops() {
+        for opacity in [0.20, 0.46, 0.92] {
+            let a = crystal_core_alpha(opacity, false);
+            let neutral = (24.0 / 255.0, 38.0 / 255.0, 60.0 / 255.0);
+            assert!(white_contrast_on_light(neutral, a) >= 4.5);
+            for t in &THEMES {
+                let (mid, mid_a) = sign_glass(t, Material::Crystal, None, opacity, true, false).stops[1];
+                assert!(white_contrast_on_light(mid, mid_a) >= 4.5, "{}", t.id);
+            }
+        }
+    }
+
+    #[test]
+    fn recipes_match_the_mock_at_default_opacity() {
+        let t = theme("leo").unwrap().1;
+        let alphas = |m| sign_glass(t, m, None, DEFAULT_OPACITY, true, false).stops.map(|s| s.1);
+        assert_eq!(alphas(Material::Frosted), [0.78, 0.82, 0.86]);
+        assert_eq!(alphas(Material::Smoked), [0.90, 0.93, 0.95]);
+        assert_eq!(alphas(Material::Crystal), [0.34, 0.60, 0.36]);
+        assert_eq!(Material::from_preset("liquid"), Material::Liquid);
+    }
 
     #[test]
     fn lookup_and_ids_are_unique() {

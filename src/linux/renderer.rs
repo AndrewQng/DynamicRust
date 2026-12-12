@@ -1,6 +1,7 @@
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap,
 };
+use crate::zodiac::Material;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use tiny_skia::{
@@ -554,6 +555,7 @@ impl NativeRenderer {
         h: f32,
         r: f32,
         preset: &str,
+        sign: Option<&str>,
         glass_alpha: f32,
         specular: f32,
         shadow_intensity: f32,
@@ -594,19 +596,20 @@ impl NativeRenderer {
             (glass_alpha + 0.34).clamp(0.68, 0.94)
         } else {
             match preset {
-                "crystal" => (glass_alpha + 0.16).clamp(0.45, 0.85),
+                "crystal" => (glass_alpha + 0.16).clamp(0.60, 0.85),
                 "frosted" => (glass_alpha + 0.24).clamp(0.58, 0.92),
                 "smoked" => (glass_alpha + 0.30).clamp(0.64, 0.94),
                 _ => (glass_alpha + 0.20).clamp(0.54, 0.90),
             }
         };
         let art_on = ambient_art.is_some() && ambient_opacity > 0.02;
-        let zodiac = crate::zodiac::theme(preset).map(|(_, z)| z);
+        let zodiac = sign.and_then(crate::zodiac::theme).map(|(_, z)| z);
+        let material = Material::from_preset(preset);
+        let art_rgb = ambient_art
+            .filter(|_| art_on)
+            .map(|a| (a.tint.r, a.tint.g, a.tint.b));
         let (tint, top_c, bot_c) = if let Some(z) = zodiac {
             // Zodiac glass: sign-colored body; album art only leaks in lightly.
-            let art_rgb = ambient_art
-                .filter(|_| art_on)
-                .map(|a| (a.tint.r, a.tint.g, a.tint.b));
             let g = crate::zodiac::blended_glow(z, art_rgb);
             let top = crate::zodiac::lerp(z.top, g, 0.22);
             let bot = crate::zodiac::lerp(z.mid, g, 0.10);
@@ -640,13 +643,33 @@ impl NativeRenderer {
                 ),
             )
         };
-        if let Some(grad) = LinearGradient::new(
-            Point::from_xy(x, y),
-            Point::from_xy(x, y + h),
-            vec![
+        // Liquid keeps its two-stop body; a sign on the other materials follows their recipes.
+        let sign_glass = zodiac
+            .filter(|_| material != Material::Liquid)
+            .map(|z| crate::zodiac::sign_glass(z, material, art_rgb, glass_alpha, false, is_studio));
+        let stops = match &sign_glass {
+            Some(g) => {
+                let c = |((r, g, b), a): (crate::zodiac::Rgb, f32)| Rgba::new(r, g, b, a).to_skia();
+                let (mid_from, mid_to) = match material {
+                    Material::Crystal => (0.22, 0.78),
+                    _ => (0.55, 0.55),
+                };
+                vec![
+                    GradientStop::new(0.0, c(g.stops[0])),
+                    GradientStop::new(mid_from, c(g.stops[1])),
+                    GradientStop::new(mid_to, c(g.stops[1])),
+                    GradientStop::new(1.0, c(g.stops[2])),
+                ]
+            }
+            None => vec![
                 GradientStop::new(0.0, top_c.to_skia()),
                 GradientStop::new(1.0, bot_c.to_skia()),
             ],
+        };
+        if let Some(grad) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x, y + h),
+            stops,
             SpreadMode::Pad,
             Transform::identity(),
         ) {
@@ -746,6 +769,13 @@ impl NativeRenderer {
                         .borrow_mut()
                         .fill_path(&body_path, &paint, FillRule::Winding, tf, Some(mask));
                 }
+            }
+
+            // Sign-colored outline for materials without Liquid's rim.
+            if let (Some(z), Some(g)) = (zodiac, &sign_glass) {
+                let (gr, gg, gb) = crate::zodiac::blended_glow(z, art_rgb);
+                let width = if material == Material::Smoked { 1.6 } else { 1.15 };
+                self.draw_rounded_rect(x, y, w, h, rad, width, Rgba::new(gr, gg, gb, g.rim));
             }
 
             // 5. Prismatic glass rim

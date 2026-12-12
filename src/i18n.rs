@@ -68,7 +68,8 @@ pub struct Strings {
     pub accent_title: &'static str,
     pub accent_sub: &'static str,
     pub zodiac_title: &'static str,
-    pub zodiac_sub: &'static str,
+    pub material_section: &'static str,
+    pub glass_color_section: &'static str,
     pub zodiac_none: &'static str,
     pub zodiac_soon: &'static str,
 
@@ -228,7 +229,8 @@ const EN: Strings = Strings {
     accent_title: "Accent Color",
     accent_sub: "Visualizer, slider & highlights",
     zodiac_title: "Zodiac Glass",
-    zodiac_sub: "Sign-colored glass & accent",
+    material_section: "Glass material",
+    glass_color_section: "Glass color",
     zodiac_none: "None",
     zodiac_soon: "Soon",
 
@@ -385,7 +387,8 @@ const VI: Strings = Strings {
     accent_title: "Màu chủ đạo",
     accent_sub: "Sóng nhạc, thanh trượt & điểm nhấn",
     zodiac_title: "Kính cung hoàng đạo",
-    zodiac_sub: "Kính & màu nhấn theo cung",
+    material_section: "Chất liệu kính",
+    glass_color_section: "Màu kính",
     zodiac_none: "Chưa chọn",
     zodiac_soon: "Sắp có",
 
@@ -542,7 +545,8 @@ const ZH: Strings = Strings {
     accent_title: "主题强调色",
     accent_sub: "频谱、滑块与高亮颜色",
     zodiac_title: "星座玻璃",
-    zodiac_sub: "按星座着色的玻璃与强调色",
+    material_section: "玻璃材质",
+    glass_color_section: "玻璃颜色",
     zodiac_none: "未选择",
     zodiac_soon: "即将推出",
 
@@ -832,5 +836,14 @@ pub fn zodiac_meta(lang: Lang, sign: &crate::zodiac::ZodiacSign, with_element: b
         format!("{dates} · {}", zodiac_element(lang, sign.element))
     } else {
         dates
+    }
+}
+
+/// Sub-line of the zodiac row: the sign is a tint over the selected material.
+pub fn zodiac_tint_sub(lang: Lang, material: &str) -> String {
+    match lang {
+        Lang::Vi => format!("Phủ màu cung lên chất liệu {material}"),
+        Lang::Zh => format!("为{material}材质叠加星座色"),
+        _ => format!("Sign color over {material} glass"),
     }
 }

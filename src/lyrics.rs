@@ -1581,7 +1581,7 @@ impl WinHttpClient {
     fn new() -> Self {
         let session = unsafe {
             let s = WinHttpOpen(
-                w!("Rustamic/1.1.0 (https://github.com/AndrewQng/DynamicRust)"),
+                w!("Rustamic/1.1.0 (https://github.com/vietthai104/DynamicRustFork)"),
                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -1853,7 +1853,7 @@ impl WinHttpClient {
                 "--max-time",
                 "5",
                 "-A",
-                "Rustamic/1.3 (https://github.com/AndrewQng/DynamicRust)",
+                "Rustamic/1.3 (https://github.com/vietthai104/DynamicRustFork)",
                 "-w",
                 "\n%{http_code}",
             ]);

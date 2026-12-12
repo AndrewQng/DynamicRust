@@ -117,6 +117,7 @@ pub enum WidgetAction {
     SetFontSharpness(&'static str),
     SetFontFamily(&'static str),
     SetGlassPreset(&'static str),
+    SetZodiac(&'static str),
     ToggleAmbientGlow,
     SetAccent(&'static str),
     SetDockPosition(&'static str),
@@ -1641,9 +1642,12 @@ impl UiState {
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SetGlassPreset(p) => {
-                    // A zodiac glass brings its sign's accent; the previous accent is remembered
-                    // and comes back when the user leaves zodiac glass.
-                    self.config.set_glass_preset(p);
+                    self.config.glass_preset = p.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetZodiac(id) => {
+                    // The sign brings its accent; the previous one comes back on deselect.
+                    self.config.set_zodiac(id);
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::ClearZodiac => {
@@ -2322,7 +2326,7 @@ impl UiState {
                 ^ (((self.config.scale * 100.0).round() as u64) << 12)
                 ^ (((self.config.font_scale * 100.0).round() as u64) << 4)
                 ^ (self.config.font_family.len() as u64)
-                ^ (crate::zodiac::theme(&self.config.glass_preset)
+                ^ (self.config.sign()
                     .map_or(0, |(i, _)| i as u64 + 1)
                     .wrapping_mul(0x9E37_79B9_7F4A_7C15))
                 ^ minute.wrapping_mul(2654435761);
@@ -2414,6 +2418,7 @@ impl UiState {
             cap_h,
             cr,
             &self.config.glass_preset,
+            self.config.zodiac.as_deref(),
             self.config.glass_opacity * pass_mul,
             self.config.specular_intensity * pass_mul,
             self.config.shadow_intensity * pass_mul,
@@ -2868,7 +2873,7 @@ impl UiState {
         };
 
         // Active zodiac glass: its glyph leads the pill (14 DIP + 8 DIP gap).
-        let zg = if crate::zodiac::theme(&self.config.glass_preset).is_some() {
+        let zg = if self.config.sign().is_some() {
             22.0 * s
         } else {
             0.0
@@ -3606,7 +3611,7 @@ impl UiState {
 
         // Leading zodiac glyph (sized by `update_idle_width`, which reserves `zodiac_w`).
         let zg = m.zodiac_w;
-        let zsign = crate::zodiac::theme(&self.config.glass_preset)
+        let zsign = self.config.sign()
             .and_then(|(_, t)| crate::zodiac::sign(t.id).map(|sg| (sg, t.glow)));
         let draw_zglyph = |r: &mut NativeRenderer, x: f32| {
             if let (true, Some((sg, (gr, gg, gb)))) = (zg > 0.0, zsign) {
@@ -5532,7 +5537,7 @@ impl UiState {
 
         // Zodiac glass: the sign's glyph + constellation as a small emblem in the empty
         // stretch between the visualizer and the volume control.
-        if let Some((_, z)) = crate::zodiac::theme(&self.config.glass_preset) {
+        if let Some((_, z)) = self.config.sign() {
             let gap_l = cx + pad_x + 128.0 + 44.0;
             let gap_r = cx + cw - pad_r - 134.0 - 14.0;
             if gap_r - gap_l >= 60.0 {
@@ -6234,7 +6239,8 @@ impl UiState {
             }
 
             StudioTab::Glass => {
-                // 4 Glass Preset Cards
+                // 4 glass material cards
+                y = draw_section_label(r, tr.material_section, inner_x, y, row_w, family, fscale, base_w, crisp);
                 let presets = [
                     ("liquid", tr.preset_liquid),
                     ("crystal", tr.preset_crystal),
@@ -6303,6 +6309,7 @@ impl UiState {
                 y += 42.0;
 
                 // Zodiac Glass: one entry row that opens the 12-sign picker page.
+                y = draw_section_label(r, tr.glass_color_section, inner_x, y, row_w, family, fscale, base_w, crisp);
                 y = self.draw_zodiac_entry_row(
                     r, inner_x, y, row_w, view_y, view_h, lang, family, fscale, base_w, crisp,
                 );
@@ -7436,7 +7443,11 @@ impl UiState {
         r.draw_line(chev_x + 2.0, mid_y, chev_x - 2.0, mid_y + 4.0, 1.6, chev_c);
 
         // Chip: coin + name, or "None"
-        let current = crate::zodiac::sign(&self.config.glass_preset)
+        let current = self
+            .config
+            .zodiac
+            .as_deref()
+            .and_then(crate::zodiac::sign)
             .and_then(|sg| sg.theme().map(|(_, t)| (sg, t)));
         let label = match current {
             Some((sg, _)) => i18n::zodiac_name(lang, sg.id),
@@ -7485,8 +7496,14 @@ impl UiState {
             TextAlign::Left,
             crisp,
         );
+        let material = match self.config.glass_preset.as_str() {
+            "crystal" => tr.preset_crystal,
+            "frosted" => tr.preset_frosted,
+            "smoked" => tr.preset_smoked,
+            _ => tr.preset_liquid,
+        };
         r.draw_text(
-            tr.zodiac_sub,
+            &i18n::zodiac_tint_sub(lang, material),
             x + 12.0,
             y + 24.0,
             label_w,
@@ -7567,7 +7584,7 @@ impl UiState {
             let ty = grid_y + (i / 4) as f32 * (tile_h + gap);
             let rect = RectF { x: tx, y: ty, w: tile_w, h: tile_h };
             let theme = sg.theme().map(|(_, t)| t);
-            let active = theme.is_some() && self.config.glass_preset == sg.id;
+            let active = theme.is_some() && self.config.zodiac.as_deref() == Some(sg.id);
             let hov = theme.is_some() && rect.contains(self.mouse_x, self.mouse_y);
             let op = if theme.is_some() { 1.0 } else { 0.42 };
 
@@ -7664,7 +7681,7 @@ impl UiState {
             );
 
             if theme.is_some() {
-                let action = if active { WidgetAction::ClearZodiac } else { WidgetAction::SetGlassPreset(sg.id) };
+                let action = if active { WidgetAction::ClearZodiac } else { WidgetAction::SetZodiac(sg.id) };
                 self.widgets.push(HitItem { rect, action });
             }
         }
@@ -8177,6 +8194,23 @@ impl UiState {
             });
         }
     }
+}
+
+/// Small caption above a group of Studio controls.
+#[allow(clippy::too_many_arguments)]
+fn draw_section_label(
+    r: &mut NativeRenderer,
+    label: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    family: &str,
+    fscale: f32,
+    base_w: u16,
+    crisp: bool,
+) -> f32 {
+    r.draw_text(label, x + 2.0, y, w, 15.0, family, 11.0 * fscale, base_w, Rgba::new(1.0, 1.0, 1.0, 0.62), TextAlign::Left, crisp);
+    y + 19.0
 }
 
 /// A zodiac theme's glass body as the three gradient stops used by picker swatches.
