@@ -87,6 +87,80 @@ const LEO_LINES: [(usize, usize); 10] = [
     (6, 7),
 ];
 
+// Coordinates below: J2000 RA/Dec and V magnitude from SIMBAD (Hipparcos), gnomonic projection
+// around the figure's centre, east on the left, normalized to a unit-wide box. Stick figures follow
+// the IAU / Sky & Telescope charts. Generator: docs/zodiac/design/phase-1.html lists the same data.
+
+// Aquarius: the stream from Sadalsuud through Sadalmelik and Ancha down to Skat,
+// with the Water Jar (Sadachbia, Zeta, Eta, Pi) as a small Y.
+const AQUARIUS_STARS: [(f32, f32, f32); 12] = [
+    (1.000, 0.308, 3.77), // 0 Epsilon (Albali)
+    (0.687, 0.186, 2.90), // 1 Beta (Sadalsuud)
+    (0.460, 0.045, 2.95), // 2 Alpha (Sadalmelik)
+    (0.356, 0.073, 3.84), // 3 Gamma (Sadachbia)
+    (0.309, 0.037, 3.65), // 4 Zeta
+    (0.266, 0.039, 4.04), // 5 Eta
+    (0.332, 0.000, 4.66), // 6 Pi
+    (0.387, 0.240, 4.16), // 7 Theta (Ancha)
+    (0.154, 0.236, 3.73), // 8 Lambda
+    (0.144, 0.456, 3.27), // 9 Delta (Skat)
+    (0.009, 0.198, 4.22), // 10 Phi
+    (0.000, 0.280, 4.21), // 11 Psi1
+];
+const AQUARIUS_LINES: [(usize, usize); 11] = [
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (4, 5),
+    (4, 6),
+    (2, 7),
+    (7, 8),
+    (8, 9),
+    (8, 10),
+    (10, 11),
+];
+
+// Pisces: the northern fish (Tau, Upsilon, Phi, Chi), the cord through Alpherg down to the knot
+// at Alrescha and back west to the Circlet (Iota, Theta, Gamma, Kappa, Lambda).
+const PISCES_STARS: [(f32, f32, f32); 16] = [
+    (0.328, 0.000, 4.51), // 0 Tau
+    (0.284, 0.069, 4.74), // 1 Upsilon
+    (0.313, 0.138, 4.67), // 2 Phi
+    (0.324, 0.224, 4.66), // 3 Chi
+    (0.206, 0.353, 3.62), // 4 Eta (Alpherg)
+    (0.115, 0.495, 4.26), // 5 Omicron
+    (0.000, 0.648, 3.82), // 6 Alpha (Alrescha)
+    (0.135, 0.584, 4.44), // 7 Nu
+    (0.365, 0.532, 4.27), // 8 Epsilon
+    (0.447, 0.539, 4.43), // 9 Delta
+    (0.732, 0.553, 4.01), // 10 Omega
+    (0.850, 0.580, 4.13), // 11 Iota
+    (0.924, 0.560, 4.27), // 12 Theta
+    (1.000, 0.634, 3.69), // 13 Gamma
+    (0.939, 0.686, 4.94), // 14 Kappa
+    (0.842, 0.674, 4.49), // 15 Lambda
+];
+const PISCES_LINES: [(usize, usize); 17] = [
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 0),
+    (3, 4),
+    (4, 5),
+    (5, 6),
+    (6, 7),
+    (7, 8),
+    (8, 9),
+    (9, 10),
+    (10, 11),
+    (11, 12),
+    (12, 13),
+    (13, 14),
+    (14, 15),
+    (15, 11),
+];
+
 /// One stroke command of a sign glyph, in a 24 × 24 box (y down).
 /// `O` is a full circle (cx, cy, r) drawn as its own closed figure.
 #[derive(Clone, Copy, Debug)]
@@ -306,7 +380,7 @@ pub enum Element {
 /// How much album-art color leaks into a zodiac glass when Ambient Glow is on.
 pub const ART_MIX: f32 = 0.30;
 
-pub const THEMES: [ZodiacTheme; 2] = [
+pub const THEMES: [ZodiacTheme; 4] = [
     // Aries — cardinal fire: ember red, oxblood core, hot coral light.
     ZodiacTheme {
         id: "aries",
@@ -335,6 +409,37 @@ pub const THEMES: [ZodiacTheme; 2] = [
             aspect: 0.482,
             stars: &LEO_STARS,
             lines: &LEO_LINES,
+        },
+    },    // Aquarius — fixed air: ultramarine leaning violet (Uranus), deep indigo core, lavender light.
+    // Chosen 2026-12-11 as variant A3 in docs/zodiac/design/phase-1.html.
+    ZodiacTheme {
+        id: "aquarius",
+        element: Element::Air,
+        top: (0.34, 0.36, 0.90),
+        mid: (0.06, 0.05, 0.20),
+        bot: (0.30, 0.24, 0.70),
+        glow: (0.70, 0.70, 1.00),
+        accent: "#8a8cff",
+        constellation: Constellation {
+            aspect: 0.456,
+            stars: &AQUARIUS_STARS,
+            lines: &AQUARIUS_LINES,
+        },
+    },
+    // Pisces — mutable water: "twin tide", teal above and deep lavender below, like the two fish
+    // swimming opposite ways. Chosen 2026-12-11 as variant P3.
+    ZodiacTheme {
+        id: "pisces",
+        element: Element::Water,
+        top: (0.22, 0.66, 0.66),
+        mid: (0.05, 0.09, 0.17),
+        bot: (0.50, 0.38, 0.78),
+        glow: (0.66, 0.96, 0.92),
+        accent: "#5fe3cf",
+        constellation: Constellation {
+            aspect: 0.686,
+            stars: &PISCES_STARS,
+            lines: &PISCES_LINES,
         },
     },
 ];
@@ -367,6 +472,8 @@ mod tests {
     fn lookup_and_ids_are_unique() {
         assert!(theme("aries").is_some());
         assert!(theme("leo").is_some());
+        assert!(theme("aquarius").is_some());
+        assert!(theme("pisces").is_some());
         assert!(theme("liquid").is_none());
         for (i, a) in THEMES.iter().enumerate() {
             for b in &THEMES[i + 1..] {
