@@ -2,6 +2,117 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.7.3] - 2026-12-09
+
+### Added
+- **Custom Focus Timer, Auto-Pause Music & Completion Chime** (#31): Added customizable focus duration (`1–180 min`) via `-5`/`-1`/`+1`/`+5` stepper pills and scroll wheel, automatic media pause when the focus timer finishes, and a 4.6-second native bell chime.
+
+### Changed
+- **Web Browsing Mode Enabled by Default**: `web_browsing_mode` now defaults to `true` out of the box so short social/feed video audio (TikTok, Reels, Threads, YouTube Shorts) is automatically ignored without manual configuration.
+
+### Improved
+- **Softer Hover-In Spring Animation** (#32): Upgraded the capsule expand/collapse interpolation from 1st-order exponential lerp to a 2nd-order damped harmonic spring (`step_spring`) with subtle hover-anticipation pre-expand so hovering into the Dynamic Island feels soft and organic.
+
+### Fixed
+- **Consistent Multi-Line Lyric Wrapping & Expanded Paragraph Spacing**: Wrapped upcoming (`next`) and previous (`prev` / `prev2`) lyric lines using the same layout font metrics as the active line (`cur`) before restyling them to secondary size/weight so 2-line wrapped sentences never snap back to 1 line during transitions, and increased the expanded lyric stage height (`124 DIP`) and vertical spacing between `prev`, `cur`, and `next` paragraphs.
+
+### Credits
+- Huge thanks to **@thanhlong2505** for suggesting the custom Focus Timer duration, auto-pause on completion, and completion chime (#31)! 🙏
+
+<p>
+  <img src="docs/credits/thanhlong2505-focus-timer.png" alt="Credit to thanhlong2505 for Focus Timer enhancement suggestion" width="380" />
+</p>
+
+- Huge thanks to **quangkhaiho** (Threads) for suggesting the softer, smoother hover-in spring animation (#32)! 🙏
+
+<p>
+  <img src="docs/credits/quangkhaiho-soft-hover-spring.jpg" alt="Credit to quangkhaiho for softer hover-in spring animation suggestion" width="380" />
+</p>
+
+## [v1.7.1] - 2026-12-09
+
+### Added
+- **Apple Music Windows UIA Shuffle & Repeat**: Added background UI Automation control & live state reading for `ShuffleButton` and `RepeatButton` in Windows Apple Music without stealing focus.
+- **Browser Media Bridge Extension (`browser-extension/`)**: Added a zero-dependency Rust localhost long-poll bridge (`127.0.0.1:27184`, hardened with strict `Host` DNS-rebinding guard, extension-only `Origin`/CORS allowlist, and bounded concurrent connections) + Vanilla JS Manifest V3 extension supporting live Shuffle, Repeat/Loop, and Like/Favorite control on YouTube, YouTube Music, SoundCloud, and Spotify Web (including Free accounts).
+- **Spotify Premium Verification**: Verifies Spotify Web API access (`GET /v1/me`) during OAuth PKCE login before enabling the heart button so Free accounts never fail silently.
+
+### Changed
+- **SMTC Capability Gating for Shuffle & Repeat**: Automatically hides Shuffle/Repeat buttons when the active player does not expose `IsShuffleEnabled` / `IsRepeatEnabled` (e.g. browsers without the extension) so unsupported controls never appear broken.
+- **Startup Working-Set RAM Trim**: Ensures the one-shot 3s startup trim also reclaims cold startup DLL pages even if Rustamic launches during active playback, without stalling GPU playback.
+
+## [v1.7.0] - 2026-12-09
+
+### Added
+- **Spotify Like / Favorite Button (Premium Only)** (#25): Added a Liquid Glass heart button directly inside expanded Now Playing media controls when Spotify (Desktop or Web) is active, powered by a pure-Rust OAuth 2.0 PKCE client and Spotify's `/v1/me/library` endpoints, with a 1-click **Copy URI** & login card pinned at the top of **Rustamic Studio → Island Behavior**.
+- **Shuffle & Repeat Media Controls**: Added Shuffle and Repeat (`Off` / `All` / `Track`) toggle buttons inside expanded Now Playing media controls synced with WinRT SMTC playback state.
+- **Keep Expanded View Open** (#26): Added a Pin button in the expanded Island utility bar and a **Keep Expanded View Open** (`keep_expanded`) toggle in **Rustamic Studio → Island Behavior** (EN / VI / 中文) that preserves the pinned state across fullscreen overlays (such as `Win+Shift+S` Snipping Tool screenshots).
+
+### Changed
+- **Backdrop-Blended Liquid Glass Inner Panels** (#21): Softened `draw_liquid_glass_panel` fills, bevels, and rims, blended inner Focus Timer / File Shelf / System Monitor panels with the active album-art/accent backdrop tint, and softened File Shelf row & idle glass button fills so inner cards integrate seamlessly with the live blurred backdrop.
+- **Auto-Hide Top Edge & Minimal Empty Idle Circle** (#22): When **Auto-Hide at Top Edge** is enabled, hovering/collapsing skips all intermediate compact pills and tucks strictly between the slim top-edge handle and expanded/HUD states; when **Auto-Hide** is off and idle has no active media/widgets, the Island renders as a minimal empty circle without the `"Rustamic"` brand pill.
+- **Background RAM Trimming & Cleaner Perf/Studio UI**: Replaced the manual `Trim RAM` button with gentle automatic background working-set trimming, removed the expanded Perf card footer text, and removed the top hardware telemetry strip from **Rustamic Studio → Engine**.
+
+### Fixed
+- **Two-Line Compact Lyrics Bottom Clipping** (#23): Increased multi-subline line height (`1.26x`) and vertical text/clip headroom (`+4 DIP`) in `draw_wrapped_block`, `draw_wrapped_block_karaoke`, and compact pill sizing so Vietnamese diacritics (`ị`, `ạ`, `ụ`) and descenders (`g`, `y`, `p`) on line 2 are never clipped.
+- **Apple Music Lyrics Stutter & Lag** (#26): Added midpoint integer-tick estimation, monotonic forward-only drift blending (`< 1.5s`), faster initial UIA lock (`250ms` for 2.5s / `850ms` steady-state), and UI backward-jitter filtering during continuous Apple Music playback.
+
+### Credits
+- Huge thanks to **sicula.mint3** (Threads) for suggesting the Spotify Like button (#25)! 🙏
+- Huge thanks to **nld_1.12** (Threads) for reporting Apple Music lyric stutter/lag and suggesting Keep Expanded mode (#26)! 🙏
+
+<p>
+  <img src="docs/credits/sicula.mint3-spotify-like.png" alt="Credit to sicula.mint3 for Spotify Like button suggestion" width="320" />
+  <img src="docs/credits/nld_1.12-lyrics-lag-keep-expanded.jpg" alt="Credit to nld_1.12 for Apple Music lyric stutter/lag report and Keep Expanded suggestion" width="320" />
+</p>
+
+---
+
+## [v1.6.1] - 2026-12-08
+
+### Fixed
+- **Top-Edge Auto-Hide Hover Oscillation** (#20): Extended `hover_hit_rect()` up to `y = 0` while revealed (bridging the top bezel gap) and smoothly faded compact pill text while tucking into the top-edge handle so holding the cursor at the top screen edge never oscillates open/closed.
+- **Sequential Multi-Line Karaoke Sweep** (#20): Fixed 1-line compact Karaoke mode sweeping wrapped 2-line sentences simultaneously — now sweeps sub-line 1 left-to-right from 0%→100% first, then seamlessly sweeps sub-line 2 (and any subsequent sub-lines).
+- **SponsorBlock MV / Lyric Video Alignment & YouTube Web Lookup** (#20): Fixed YouTube Music videos (including `[Official Lyric Video]` and long cinematic MV intros like 54s+ intros) staying unshifted when LRCLIB holds an unshifted record tagged with the MV's duration or when playing from a background browser tab — now queries `www.youtube.com/youtubei/v1/search?prettyPrint=false` with clean `{title} {artist}` (1.5 MB POST cap, penalizing unofficial karaoke/beat/cover uploads and falling back to YouTube Music search), preserves browser `source_hint`s for background tabs, removes the `<= 18s` intro cap on unshifted MV-duration records while keeping the double-shift guard (`last_ts + skip <= music_end - 4s`), and bumps `DISK_CACHE_VERSION` to `9` to auto-refresh stale cached tracks.
+- **Cleaner Studio Lyric Transition Row** (#20): Trimmed the crowded 5-pill row down to 4 concise pills (`Fade · Slide · Karaoke · Off` / `Mờ dần · Trượt · Karaoke · Tắt`) so the label and subtitle never clip.
+
+---
+
+## [v1.6.0] - 2026-12-08
+
+### Added
+- **Auto-Hide at Top Screen Edge & Magnetic Auto-Snap** (#18):
+  - Added optional **Auto-Hide at Top Edge** (`autoHideEdge`) in **Rustamic Studio → Island Behavior** (EN / VI / 中文): when idle at the top edge, the pill smoothly tucks into a slim translucent top-edge handle (sleeping at 0.00% CPU) and glides down immediately on edge hover, Volume/System HUDs, or notifications across Windows, Linux, and macOS.
+  - Added **Magnetic Auto-Snap** (`magneticSnap`, enabled by default; hold `Shift` while dragging to bypass) so dragging the Island magnetically snaps to **Top-Center**, **Top-Left**, **Top-Right**, **Taskbar-Left**, bottom work-area, and screen edges.
+- **Cross-Platform Performance Overhaul & Direct `swash` Font Pipeline** (#14):
+  - Replaced `cosmic-text` / `fontconfig` / `rayon` on Linux & macOS with direct `swash` + `mmap` font loading, dirty-rect tracking, capsule backdrop caching, and zero-swizzle RGBA premul `CGImage` on macOS, cutting Linux idle RAM from ~54 MB down to ~10 MB and active CPU by >10×.
+  - Batched the wavy progress bar into a single `draw_polyline` geometry, eliminated duplicate WIC artwork decoding, cached text widths, clipped Direct2D `Clear` to dirty union, and added safe `device_lost` composition target recovery.
+
+### Fixed
+- **Compact Pill Number Jitter on Expand/Collapse & Live Updates** (#15):
+  - Locked tabular-safe minimum widths (`88:88`, `100%`, `99% · 99%`, `240Hz`) and integer-snapped group offsets inside a fixed compact pill height band with smooth expand/collapse cross-fade, eliminating relative sub-pixel shaking of clock, battery, and CPU/RAM readouts.
+- **Chrome `Alt+Tab` 1–2s Intermittent Delay** (#16):
+  - Added tight `IUIAutomation2` connection/transaction timeouts (`250ms` / `400ms`), removed full-window `root_el` `FindAll(TreeScope_Descendants)` web DOM fallbacks in favor of strict `no_doc_walker` Chrome-chrome-only traversal, skipped cross-process UIA polling on the actively focused browser window, and moved `EVENT_SYSTEM_FOREGROUND` handling off the WinEvent hook with zero unnecessary `SetWindowPos` calls when top-docked.
+- **Pill Stuck in Oversized Empty State After File Drop** (#17):
+  - Raised the minimum `ExpandedPanel::Shelf` height (`>= 156 * scale`) and scaled the expanded-panel render threshold (`90 * scale`) so dropping a first file at `0.85x–0.90x` scale never falls through to the idle status line inside an oversized empty container, and armed a graceful auto-collapse + immediate cursor hover re-evaluation after `WM_DROPFILES`.
+- **Windows 11 System Tray Overflow Right-Click Menu Reliability**:
+  - Deferred tray menu opening via `PostMessageW` (handling both `WM_RBUTTONUP` and `WM_CONTEXTMENU`), temporarily stripped `WS_EX_NOACTIVATE` before `SetForegroundWindow`, and switched to `TPM_RETURNCMD` so right-clicking Rustamic inside the Windows 11 System Tray Overflow flyout reliably displays the menu every time.
+
+### Credits
+- Huge thanks to **@Imaginalities** for the massive cross-platform optimization & bug-fix overhaul (#14)! 🙏
+- Huge thanks to **hoangf._.cun** for reporting compact pill number jitter (#15)! 🙏
+- Huge thanks to **adsk043** for reporting the Chrome `Alt+Tab` delay (#16)! 🙏
+- Huge thanks to **alt.dxdiag** for reporting the oversized empty pill after file drop (#17)! 🙏
+- Huge thanks to **odd.ynd** for suggesting Auto-Hide at Top Edge and Magnetic Auto-Snap (#18)! 🙏
+
+<p>
+  <img src="docs/credits/hoangf._.cun-number-jitter.png" alt="Credit to hoangf._.cun for reporting compact pill number jitter" width="320" />
+  <img src="docs/credits/adsk043-chrome-alttab-delay.png" alt="Credit to adsk043 for reporting Chrome Alt+Tab delay" width="320" />
+  <img src="docs/credits/alt.dxdiag-file-drop-stuck.png" alt="Credit to alt.dxdiag for reporting file drop stuck oversized state" width="320" />
+  <img src="docs/credits/odd.ynd-autohide-autosnap.png" alt="Credit to odd.ynd for suggesting auto-hide and auto-snap" width="320" />
+</p>
+
+---
+
 ## [v1.5.0] - 2026-12-07
 
 ### Added

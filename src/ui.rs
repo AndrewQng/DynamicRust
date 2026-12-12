@@ -69,6 +69,7 @@ pub enum FieldId {
     AutoCollapse,
     NotifDuration,
     IslandScale,
+    SpotifyClientId,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,6 +96,9 @@ pub enum WidgetAction {
     MediaPrev,
     MediaToggle,
     MediaNext,
+    MediaShuffle,
+    MediaRepeat,
+    MediaLike,
     MediaSwitch,
     ActivateMediaSource,
     ToggleMute,
@@ -107,7 +111,6 @@ pub enum WidgetAction {
     ClearZodiac,
     CollapseAll,
     SelectTab(StudioTab),
-    TrimRam,
     ResetConfig,
     SetTargetFpsAuto,
     SetMemoryMode(&'static str),
@@ -137,12 +140,16 @@ pub enum WidgetAction {
     SetProgressStyle(&'static str),
     SetIslandShape(&'static str),
     ToggleCtrlClickThrough,
+    ToggleAutoHideEdge,
+    ToggleKeepExpanded,
+    ToggleMagneticSnap,
     ToggleSystemHuds,
     ToggleLockPosition,
     SelectExpandedPanel(ExpandedPanel),
     FocusToggleRun,
     FocusReset,
     FocusSetMinutes(u32),
+    FocusAdjustMinutes(i32),
     ShelfOpenFile(usize),
     ShelfDragFile(usize),
     ShelfRemoveFile(usize),
@@ -159,6 +166,9 @@ pub enum WidgetAction {
     ToggleGhostMode,
     ToggleStartWithWindows,
     SetLanguage(&'static str),
+    SpotifyConnect,
+    SpotifyDisconnect,
+    CopySpotifyUri,
     FocusField(FieldId),
     DragSlider {
         id: SliderId,
@@ -194,6 +204,12 @@ pub enum UiEffect {
     StartFileDragOut(String),
     TrimRam,
     ResetConfig,
+    PasteFocusedField,
+    #[allow(dead_code)]
+    CopyText(String),
+    SpotifyConnect,
+    SpotifyDisconnect,
+    FocusTimerCompleted,
 }
 
 #[derive(Default)]
@@ -254,6 +270,10 @@ pub struct UiState {
     pub cur_h: f32,
     pub cur_r: f32,
     pub cur_x: f32,
+    vel_w: f32,
+    vel_h: f32,
+    vel_r: f32,
+    vel_x: f32,
     pub expand_up: bool,
     pub anchor_align: u8, // 0 = left, 1 = center, 2 = right
     pub eq_phase: f32,
@@ -306,6 +326,20 @@ pub struct UiState {
     lyric_fixed_song_key: String,
     title_marquee_secs: f32,
     title_has_overflow: bool,
+    np_badge_w_sig: u64,
+    np_badge_w: f32,
+    np_title_w_sig: u64,
+    np_title_w: f32,
+    np_artist_w_sig: u64,
+    np_artist_w: f32,
+    fb_lyr_w_sig: u64,
+    fb_lyr_w: f32,
+    exp_lyr_sig: u64,
+    exp_lyr_prev2: WrappedBlock,
+    exp_lyr_prev: WrappedBlock,
+    exp_lyr_cur: WrappedBlock,
+    exp_lyr_next: WrappedBlock,
+    exp_lyr_intro: WrappedBlock,
 
     // Interaction state
     pub mouse_x: f32,
@@ -315,6 +349,13 @@ pub struct UiState {
     pub edit_buffer: String,
     pub scroll_y: f32,
     pub max_scroll: f32,
+    pub spotify_connected: bool,
+    spotify_uri_copied_until: Option<Instant>,
+    edge_reveal_until: Option<Instant>,
+    pub spotify_liked_local: Option<bool>,
+    was_spotify_track: bool,
+    shuffle_local: Option<bool>,
+    repeat_local: Option<u8>,
 
     // Live FPS measurement
     pub live_fps: u32,
@@ -336,8 +377,36 @@ const ACCENT_PALETTE: [&str; 8] = [
     "#38bdf8", "#60a5fa", "#a78bfa", "#f472b6", "#34d399", "#fb923c", "#facc15", "#ffffff",
 ];
 
+/// Advances a 2nd-order damped harmonic spring using 4 semi-implicit Euler substeps
+/// for unconditional stability at any refresh rate and organic zero-velocity ease-in.
+#[inline]
+fn step_spring(
+    pos: &mut f32,
+    vel: &mut f32,
+    target: f32,
+    omega: f32,
+    zeta: f32,
+    dt: f32,
+    snap_eps: f32,
+) {
+    let sub_dt = dt.clamp(0.001, 0.033) * 0.25;
+    let k = omega * omega;
+    let c = 2.0 * zeta * omega;
+    for _ in 0..4 {
+        let force = (target - *pos) * k - c * (*vel);
+        *vel += force * sub_dt;
+        *pos += *vel * sub_dt;
+    }
+    if (target - *pos).abs() < snap_eps && vel.abs() < 4.0 {
+        *pos = target;
+        *vel = 0.0;
+    }
+}
+
 impl UiState {
     pub fn new(config: AppConfig, hardware: HardwareProfile) -> Self {
+        let init_expanded = config.keep_expanded;
+        let focus_secs = config.focus_default_mins.clamp(1, 180) * 60;
         let mut s = Self {
             config,
             hardware,
@@ -346,7 +415,7 @@ impl UiState {
             volume: VolumeState::default(),
             audio_devices: Vec::new(),
             stats: SystemStats::default(),
-            expanded: false,
+            expanded: init_expanded,
             settings_open: false,
             zodiac_page_open: false,
             zodiac_return_scroll: 0.0,
@@ -365,6 +434,10 @@ impl UiState {
             cur_h: 38.0,
             cur_r: 19.0,
             cur_x: (CANVAS_W - 170.0) * 0.5,
+            vel_w: 0.0,
+            vel_h: 0.0,
+            vel_r: 0.0,
+            vel_x: 0.0,
             expand_up: false,
             anchor_align: 1,
             eq_phase: 0.0,
@@ -376,8 +449,8 @@ impl UiState {
             ctrl_passthrough: false,
             system_hud: None,
             expanded_panel: ExpandedPanel::Media,
-            focus_total_secs: 25 * 60,
-            focus_rem_secs: 25 * 60,
+            focus_total_secs: focus_secs,
+            focus_rem_secs: focus_secs,
             focus_running: false,
             focus_last_tick: Instant::now(),
             idle_measured_w: 170.0,
@@ -413,6 +486,20 @@ impl UiState {
             lyric_fixed_song_key: String::new(),
             title_marquee_secs: 0.0,
             title_has_overflow: false,
+            np_badge_w_sig: 0,
+            np_badge_w: 0.0,
+            np_title_w_sig: 0,
+            np_title_w: 0.0,
+            np_artist_w_sig: 0,
+            np_artist_w: 0.0,
+            fb_lyr_w_sig: 0,
+            fb_lyr_w: 0.0,
+            exp_lyr_sig: 0,
+            exp_lyr_prev2: WrappedBlock::default(),
+            exp_lyr_prev: WrappedBlock::default(),
+            exp_lyr_cur: WrappedBlock::default(),
+            exp_lyr_next: WrappedBlock::default(),
+            exp_lyr_intro: WrappedBlock::default(),
             mouse_x: -100.0,
             mouse_y: -100.0,
             active_slider: None,
@@ -420,6 +507,13 @@ impl UiState {
             edit_buffer: String::new(),
             scroll_y: 0.0,
             max_scroll: 0.0,
+            spotify_connected: crate::spotify_auth::is_connected(),
+            spotify_uri_copied_until: None,
+            edge_reveal_until: None,
+            spotify_liked_local: None,
+            was_spotify_track: false,
+            shuffle_local: None,
+            repeat_local: None,
             live_fps: 0,
             fps_frames: 0,
             fps_last_sample: Instant::now(),
@@ -445,13 +539,82 @@ impl UiState {
         self.config.island_shape == "notch" && !self.expand_up
     }
 
+    /// True when the compact pill would otherwise fall back to the empty/idle state
+    /// (no visible media in idle, no lyric pill, and no right-side compact widgets).
+    fn is_idle_brand_pill(&self) -> bool {
+        !(self.config.show_media_in_idle && self.media.has_session)
+            && !self.is_lyric_pill_active()
+            && self.idle_metrics.right_total <= 0.5
+    }
+
+    fn is_spotify_active(&self) -> bool {
+        self.media.has_session
+            && !self.media.is_apple_music
+            && (self.was_spotify_track
+                || self.media.app_name.eq_ignore_ascii_case("Spotify")
+                || self
+                    .media
+                    .browser_tab_hint
+                    .as_ref()
+                    .is_some_and(|h| h.is_spotify_web))
+    }
+
+    /// True when "Auto-Hide at Top Edge" is active and the Island should tuck into a slim edge lip
+    /// directly, skipping the compact pill until expanded or woken by a HUD/notification.
+    pub fn is_edge_tucked(&self) -> bool {
+        self.config.auto_hide_edge
+            && !self.expand_up
+            && !self.expanded
+            && !self.settings_open
+            && !self.show_vol_hud()
+            && !self.show_system_hud()
+            && !self.show_notif_banner()
+    }
+
+    /// Interactive hover hit-box: widens along the top monitor edge while tucked AND bridges the
+    /// `0..cap.y` top bezel gap while revealed so holding the cursor at the top edge never falls
+    /// into a dead zone and oscillates open/closed!
+    pub fn hover_hit_rect(&self) -> RectF {
+        if self.config.auto_hide_edge && !self.expand_up {
+            let s = self.config.scale.clamp(0.85, 1.25);
+            let edge_min_w = (160.0 * s).min(CANVAS_W);
+            let cap = self.capsule_rect;
+            let cx = cap.x + cap.w * 0.5;
+            if cap.h < 18.0 {
+                let w = edge_min_w.max(cap.w + 48.0).min(CANVAS_W);
+                let x = (cx - w * 0.5).clamp(0.0, (CANVAS_W - w).max(0.0));
+                RectF {
+                    x,
+                    y: 0.0,
+                    w,
+                    h: 16.0,
+                }
+            } else {
+                let w = cap.w.max(edge_min_w).min(CANVAS_W);
+                let x = (cx - w * 0.5).clamp(0.0, (CANVAS_W - w).max(0.0));
+                RectF {
+                    x,
+                    y: 0.0,
+                    w,
+                    h: (cap.y + cap.h).max(16.0),
+                }
+            }
+        } else {
+            self.capsule_rect
+        }
+    }
+
     pub fn capsule_y(&self, h: f32) -> f32 {
         if self.expand_up {
             (CANVAS_H - BOTTOM_PAD - h).max(12.0)
-        } else if self.is_notch_mode() {
-            0.0
         } else {
-            12.0
+            let base_y = if self.is_notch_mode() { 0.0 } else { 12.0 };
+            if self.config.auto_hide_edge && h < 22.0 {
+                let tuck_t = ((22.0 - h) / 17.5).clamp(0.0, 1.0);
+                base_y + (2.0 - base_y) * tuck_t
+            } else {
+                base_y
+            }
         }
     }
 
@@ -483,6 +646,57 @@ impl UiState {
     }
 
     pub fn current_song_offset(&self) -> f32 {
+        if self.config.song_lyrics_offsets.is_empty() {
+            return 0.0;
+        }
+        if let Some(vid) = self
+            .media
+            .browser_tab_hint
+            .as_ref()
+            .and_then(|h| h.video_id.as_deref())
+            .filter(|v| v.len() == 11)
+        {
+            let mut buf = [0u8; 14];
+            buf[..3].copy_from_slice(b"yt:");
+            buf[3..14].copy_from_slice(vid.as_bytes());
+            if let Ok(key) = std::str::from_utf8(&buf) {
+                return self
+                    .config
+                    .song_lyrics_offsets
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(-60.0, 60.0);
+            }
+        }
+        let title = self.media.title.trim();
+        if title.is_empty() {
+            return 0.0;
+        }
+        let artist = self.media.artist.trim();
+        if title.is_ascii() && artist.is_ascii() && title.len() + 1 + artist.len() <= 256 {
+            let mut buf = [0u8; 256];
+            let mut n = 0usize;
+            for &b in title.as_bytes() {
+                buf[n] = b.to_ascii_lowercase();
+                n += 1;
+            }
+            buf[n] = b'|';
+            n += 1;
+            for &b in artist.as_bytes() {
+                buf[n] = b.to_ascii_lowercase();
+                n += 1;
+            }
+            if let Ok(key) = std::str::from_utf8(&buf[..n]) {
+                return self
+                    .config
+                    .song_lyrics_offsets
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(-60.0, 60.0);
+            }
+        }
         self.active_song_offset_key()
             .and_then(|k| self.config.song_lyrics_offsets.get(&k).copied())
             .unwrap_or(0.0)
@@ -529,12 +743,14 @@ impl UiState {
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn on_files_dropped(&mut self, paths: Vec<String>) -> Vec<UiEffect> {
+        let mut valid_count = 0usize;
         let mut changed = false;
         for path in paths {
             let trimmed = path.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            valid_count += 1;
             let exists = self
                 .config
                 .pinned_files
@@ -548,11 +764,22 @@ impl UiState {
                 changed = true;
             }
         }
+        if valid_count == 0 {
+            return Vec::new();
+        }
+        self.hover_open_at = None;
         self.expanded = true;
         self.settings_open = false;
         self.zodiac_page_open = false;
         self.audio_picker_open = false;
         self.expanded_panel = ExpandedPanel::Shelf;
+        // If Explorer drag capture prevented hover tracking (or cursor left on drop), schedule a
+        // graceful auto-collapse so the File Shelf NEVER gets permanently stuck expanded!
+        if !self.hovered {
+            self.collapse_at = Some(Instant::now() + std::time::Duration::from_millis(3500));
+        } else {
+            self.collapse_at = None;
+        }
         self.dirty = true;
         if changed {
             vec![UiEffect::SaveConfig]
@@ -569,6 +796,7 @@ impl UiState {
     pub fn wants_live_spectrum(&self) -> bool {
         self.media.has_session
             && self.media.is_playing
+            && !self.is_edge_tucked()
             && self.config.visualizer_style != "classic"
             && ((self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media)
                 || (!self.expanded
@@ -595,7 +823,9 @@ impl UiState {
             .map(|l| l.time_secs)
             .unwrap_or(cur_line.time_secs + 4.0);
         let span = (next_time - cur_line.time_secs).clamp(1.0, 12.0);
-        let eff_pos = self.display_pos_secs + self.effective_lyrics_offset();
+        let eff_pos = (self.display_pos_secs
+            - (crate::lyrics::BASE_LYRIC_DELAY_SECS + self.effective_lyrics_offset()))
+        .max(0.0);
         ((eff_pos - cur_line.time_secs) / span).clamp(0.0, 1.0) as f32
     }
 
@@ -678,6 +908,17 @@ impl UiState {
             && self.has_expanded_lyrics()
     }
 
+    #[inline]
+    fn track_key_matches(&self) -> bool {
+        let t = self.media.title.trim().as_bytes();
+        let a = self.media.artist.trim().as_bytes();
+        let tk = self.lyrics.track_key.as_bytes();
+        tk.len() == t.len() + 1 + a.len()
+            && tk[t.len()] == b'|'
+            && &tk[..t.len()] == t
+            && &tk[t.len() + 1..] == a
+    }
+
     /// True when the expanded Now Playing card should show the centered 3-line Live Lyrics stage.
     pub fn has_expanded_lyrics(&self) -> bool {
         if !self.config.show_lyrics
@@ -686,9 +927,8 @@ impl UiState {
         {
             return false;
         }
-        let expected_key = format!("{}|{}", self.media.title.trim(), self.media.artist.trim());
         self.lyrics.status == LyricStatus::Ready
-            && self.lyrics.track_key == expected_key
+            && self.track_key_matches()
             && !self.lyrics.lines.is_empty()
     }
 
@@ -725,21 +965,31 @@ impl UiState {
             return;
         }
         let offset = self.effective_lyrics_offset();
-        let expected_key = format!("{}|{}", self.media.title.trim(), self.media.artist.trim());
-        let (next_idx, next_text, is_real) =
-            if self.lyrics.status == LyricStatus::Ready && self.lyrics.track_key == expected_key {
-                match self.lyrics.line_at(self.display_pos_secs, offset).0 {
-                    Some((idx, line)) => (Some(idx), line.to_string(), true),
-                    None => (None, self.lyric_fallback_text(), false),
-                }
-            } else {
-                (None, self.lyric_fallback_text(), false)
-            };
+        let matched = self.lyrics.status == LyricStatus::Ready && self.track_key_matches();
+        let (next_idx, next_real_line): (Option<usize>, Option<&str>) = if matched {
+            match self.lyrics.line_at(self.display_pos_secs, offset).0 {
+                Some((idx, line)) => (Some(idx), Some(line)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        let is_real = next_real_line.is_some();
+        let text_changed = if let Some(line) = next_real_line {
+            self.lyric_cur_text != line
+        } else {
+            let title = self.media.title.trim();
+            match self.lyric_cur_text.strip_prefix("\u{266A}  ") {
+                Some(rest) => rest != title,
+                None => true,
+            }
+        };
 
-        if next_idx != self.lyric_line_idx
-            || next_text != self.lyric_cur_text
-            || is_real != self.lyric_is_real
-        {
+        if next_idx != self.lyric_line_idx || text_changed || is_real != self.lyric_is_real {
+            let next_text = match next_real_line {
+                Some(line) => line.to_string(),
+                None => self.lyric_fallback_text(),
+            };
             if !self.lyric_cur_text.is_empty() && next_text != self.lyric_cur_text {
                 self.lyric_prev_text = std::mem::take(&mut self.lyric_cur_text);
                 self.lyric_prev_w = self.lyric_cur_w;
@@ -788,24 +1038,25 @@ impl UiState {
 
     pub fn target_size(&self) -> (f32, f32, f32) {
         let scale = self.config.scale.clamp(0.85, 1.25);
-        if self.show_studio() {
+        let (w, h, r) = if self.show_studio() {
             // Keep Studio at crisp 1.0x so controls never shrink or clip
             (536.0, 412.0, 26.0)
         } else if self.show_now_playing() {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
-                ExpandedPanel::Focus | ExpandedPanel::Perf => 186.0 * scale,
+                ExpandedPanel::Focus => 186.0 * scale,
+                ExpandedPanel::Perf => 152.0 * scale,
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
                         164.0 * scale
                     } else {
                         let rows = self.config.pinned_files.len().clamp(1, 5) as f32;
-                        (88.0 + rows * 34.0) * scale
+                        (112.0 + rows * 34.0).max(156.0) * scale
                     }
                 }
                 ExpandedPanel::Media => {
                     let lyrics_extra = if self.has_expanded_lyrics() {
-                        92.0 * scale
+                        132.0 * scale
                     } else {
                         0.0
                     };
@@ -838,12 +1089,14 @@ impl UiState {
                 (72.0 * scale).min(CANVAS_H - 16.0),
                 24.0 * scale,
             )
+        } else if self.is_edge_tucked() {
+            ((68.0 * scale).round(), 4.5, 2.25)
         } else if self.is_lyric_pill_active() {
             // Uniform Spotify-style compact column width: normal/long lyric sentences wrap into
             // 1, 2, or 3 balanced sub-lines with generous breathing room between sentences 1 / 2 / 3!
             let eff_fscale = self.config.font_scale.clamp(0.85, 1.35) * scale;
-            let active_lh = (12.8 * eff_fscale * 1.15).max(14.0 * scale);
-            let sub_lh = (11.0 * eff_fscale * 1.15).max(12.5 * scale);
+            let active_lh = (12.8 * eff_fscale * 1.26).max(15.5 * scale);
+            let sub_lh = (11.0 * eff_fscale * 1.26).max(14.0 * scale);
             let sentence_gap = 7.5 * scale;
 
             let lines = if self.has_expanded_lyrics() && self.lyric_is_real {
@@ -879,7 +1132,9 @@ impl UiState {
                         ),
                         _ => {
                             let min_h = self.compact_pill_h(scale);
-                            let pad_v = if self.is_taskbar_docked() {
+                            let pad_v = if a_n >= 2.0 {
+                                22.0 * scale
+                            } else if self.is_taskbar_docked() {
                                 16.0 * scale
                             } else {
                                 18.0 * scale
@@ -905,10 +1160,30 @@ impl UiState {
                 h.min(CANVAS_H - 20.0),
                 r,
             )
+        } else if self.is_idle_brand_pill() {
+            let h = self.compact_pill_h(scale).round();
+            (h, h, h * 0.5)
         } else {
             // idle_measured_w already includes exact `scale`!
             let h = self.compact_pill_h(scale).round();
-            (self.idle_measured_w.clamp(92.0, 420.0), h, h * 0.5)
+            (self.idle_measured_w.clamp(h, 420.0), h, h * 0.5)
+        };
+        if !self.expanded
+            && self.hovered
+            && !self.is_edge_tucked()
+            && !self.show_vol_hud()
+            && !self.show_system_hud()
+            && !self.show_notif_banner()
+            && self.config.hover_to_open
+            && !self.config.reduce_motion
+        {
+            (
+                (w + 10.0 * scale).min(CANVAS_W - 16.0),
+                (h + 3.0 * scale).min(CANVAS_H - 16.0),
+                r + 1.5 * scale,
+            )
+        } else {
+            (w, h, r)
         }
     }
 
@@ -927,14 +1202,20 @@ impl UiState {
             || (self.cur_h - th).abs() > 0.35
             || (self.cur_r - tr).abs() > 0.25
             || (self.cur_x - tx).abs() > 0.35
+            || self.vel_w.abs() > 4.0
+            || self.vel_h.abs() > 4.0
+            || self.vel_r.abs() > 4.0
+            || self.vel_x.abs() > 4.0
     }
 
     /// Returns true ONLY when pixels actually change every frame (springs, live EQ, lyric transitions, FPS overlay, blinking caret).
     /// Static deadline timers (Volume HUD, notification banner, hover/collapse delay, steady lyric lines, idle trim) do NOT spin the GPU!
     pub fn is_animating(&self) -> bool {
-        let lyric_mode = !self.expanded && self.is_lyric_pill_active();
+        let edge_tucked = self.is_edge_tucked();
+        let lyric_mode = !self.expanded && !edge_tucked && self.is_lyric_pill_active();
         let eq_active = self.media.has_session
             && self.media.is_playing
+            && !edge_tucked
             && ((self.show_now_playing() && self.expanded_panel == ExpandedPanel::Media)
                 || (!self.expanded
                     && !self.show_vol_hud()
@@ -970,6 +1251,7 @@ impl UiState {
 
         let title_marquee_active = (self.show_now_playing()
             && self.expanded_panel == ExpandedPanel::Media
+            && self.media.is_playing
             && self.title_has_overflow)
             || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5);
 
@@ -997,6 +1279,7 @@ impl UiState {
         };
         consider(self.hover_open_at);
         consider(self.collapse_at);
+        consider(self.edge_reveal_until);
         consider(self.volume_hud_until);
         consider(self.system_hud.as_ref().map(|(_, t)| *t));
         if self.focus_running {
@@ -1009,8 +1292,7 @@ impl UiState {
 
         // Schedule exact zero-CPU wakeup for the next synced lyric sentence (or marquee start)!
         if !self.expanded && self.is_lyric_pill_active() {
-            let expected_key = format!("{}|{}", self.media.title.trim(), self.media.artist.trim());
-            if self.lyrics.status == LyricStatus::Ready && self.lyrics.track_key == expected_key {
+            if self.lyrics.status == LyricStatus::Ready && self.track_key_matches() {
                 let offset = self.effective_lyrics_offset();
                 let rate = self.media.effective_rate();
                 let elapsed = now.duration_since(self.last_pos_tick).as_secs_f64();
@@ -1089,7 +1371,10 @@ impl UiState {
         } else if (!self.expanded
             && self.is_lyric_pill_active()
             && self.lyric_overflow_px > 0.5)
-            || (self.show_now_playing() && self.title_has_overflow)
+            || (self.show_now_playing()
+                && self.expanded_panel == ExpandedPanel::Media
+                && self.media.is_playing
+                && self.title_has_overflow)
         {
             16_666 // 60Hz silky horizontal marquee scroll (long titles/artists or fallback title)
         } else if self.media.has_session && self.media.is_playing {
@@ -1191,7 +1476,11 @@ impl UiState {
         if let Some(col_at) = self.collapse_at {
             if now >= col_at {
                 self.collapse_at = None;
-                if !self.hovered && !self.settings_open && self.active_slider.is_none() {
+                if !self.hovered
+                    && !self.settings_open
+                    && !self.config.keep_expanded
+                    && self.active_slider.is_none()
+                {
                     self.expanded = false;
                     self.audio_picker_open = false;
                     self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
@@ -1204,6 +1493,14 @@ impl UiState {
         if let Some(until) = self.volume_hud_until {
             if now >= until {
                 self.volume_hud_until = None;
+                self.dirty = true;
+            }
+        }
+
+        // Edge auto-hide grace timer expiry -> smoothly tuck back to top edge
+        if let Some(until) = self.edge_reveal_until {
+            if now >= until {
+                self.edge_reveal_until = None;
                 self.dirty = true;
             }
         }
@@ -1227,6 +1524,7 @@ impl UiState {
                     self.focus_running = false;
                     self.focus_rem_secs = self.focus_total_secs;
                     self.on_system_hud(SystemHudKind::FocusComplete);
+                    effects.push(UiEffect::FocusTimerCompleted);
                 }
             }
         }
@@ -1312,7 +1610,7 @@ impl UiState {
             self.viz_smooth[i] += (target - self.viz_smooth[i]) * alpha;
         }
 
-        // Critically-damped exponential spring interpolation (identically silky at 60Hz..360Hz!)
+        // True 2nd-order damped harmonic spring (zero-velocity ease-in + soft organic settle!)
         let (tw, th, tr) = self.target_size();
         let tx = self.target_x(tw);
         if self.config.reduce_motion {
@@ -1320,25 +1618,25 @@ impl UiState {
             self.cur_h = th;
             self.cur_r = tr;
             self.cur_x = tx;
+            self.vel_w = 0.0;
+            self.vel_h = 0.0;
+            self.vel_r = 0.0;
+            self.vel_x = 0.0;
         } else {
-            let speed = 18.0 * self.config.animation_speed.clamp(0.3, 2.0);
-            let alpha = 1.0 - (-speed * dt.clamp(0.001, 0.05)).exp();
-            self.cur_w += (tw - self.cur_w) * alpha;
-            self.cur_h += (th - self.cur_h) * alpha;
-            self.cur_r += (tr - self.cur_r) * alpha;
-            self.cur_x += (tx - self.cur_x) * alpha;
-            if (self.cur_w - tw).abs() < 0.35 {
-                self.cur_w = tw;
-            }
-            if (self.cur_h - th).abs() < 0.35 {
-                self.cur_h = th;
-            }
-            if (self.cur_r - tr).abs() < 0.25 {
-                self.cur_r = tr;
-            }
-            if (self.cur_x - tx).abs() < 0.35 {
-                self.cur_x = tx;
-            }
+            let speed_mul = self.config.animation_speed.clamp(0.3, 2.0);
+            let expanding = tw > self.cur_w + 1.0 || th > self.cur_h + 1.0;
+            let (omega, zeta) = if expanding {
+                (14.5 * speed_mul, 0.86)
+            } else {
+                (16.5 * speed_mul, 0.96)
+            };
+            step_spring(&mut self.cur_w, &mut self.vel_w, tw, omega, zeta, dt, 0.35);
+            step_spring(&mut self.cur_h, &mut self.vel_h, th, omega, zeta, dt, 0.35);
+            step_spring(&mut self.cur_r, &mut self.vel_r, tr, omega, zeta, dt, 0.25);
+            step_spring(&mut self.cur_x, &mut self.vel_x, tx, omega, zeta, dt, 0.35);
+            self.cur_w = self.cur_w.max(1.0);
+            self.cur_h = self.cur_h.max(1.0);
+            self.cur_r = self.cur_r.max(0.0);
         }
 
         self.capsule_rect = RectF {
@@ -1353,6 +1651,7 @@ impl UiState {
     pub fn on_hover_enter(&mut self) {
         self.hovered = true;
         self.collapse_at = None;
+        self.edge_reveal_until = None;
         self.idle_trim_at = None;
         // When a notification banner is showing, hovering keeps it open for reading/clicking
         // instead of immediately replacing it with the media player!
@@ -1388,7 +1687,7 @@ impl UiState {
             self.dirty = true;
         }
 
-        if self.expanded {
+        if self.expanded && !self.config.keep_expanded {
             if self.config.instant_collapse {
                 // Instant 0ms collapse the exact moment cursor exits Dynamic Island border!
                 self.expanded = false;
@@ -1400,6 +1699,11 @@ impl UiState {
                         + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64),
                 );
             }
+            self.dirty = true;
+        }
+        if self.config.auto_hide_edge && !self.expand_up {
+            // Tuck straight back to the top-edge lip without lingering on any compact pill
+            self.edge_reveal_until = None;
             self.dirty = true;
         }
     }
@@ -1453,12 +1757,19 @@ impl UiState {
                     None
                 };
                 // Snap immediately on track change, pause/resume, or real seek (>350ms drift).
-                // Smaller SMTC jitter converges smoothly via `estimate_pos_at` without ever stepping backwards!
+                // For Apple Music during continuous playback, ignore small backward jitter (<1.2s)
+                // so integer-second UIA ticks never stutter or re-trigger a previous lyric line.
                 let diff = pos - self.display_pos_secs;
+                let apple_back_jitter = !track_changed
+                    && media.is_apple_music
+                    && media.is_playing
+                    && self.media.is_playing
+                    && diff < 0.0
+                    && diff > -1.2;
                 let snap = track_changed
                     || !media.is_playing
                     || !self.media.is_playing
-                    || diff.abs() > 0.35;
+                    || (!apple_back_jitter && diff.abs() > 0.35);
                 if snap {
                     self.display_pos_secs = pos;
                     self.last_pos_tick = now;
@@ -1468,6 +1779,10 @@ impl UiState {
             self.smtc_anchor = None;
         }
         if track_changed {
+            self.spotify_liked_local = None;
+            self.was_spotify_track = false;
+            self.shuffle_local = None;
+            self.repeat_local = None;
             self.art = None;
             self.art_id = 0;
             self.lyric_line_idx = None;
@@ -1483,7 +1798,19 @@ impl UiState {
             self.lyric_overflow_px = 0.0;
             self.lyric_scroll_px = 0.0;
         }
+        if let Some(liked) = media.spotify_liked {
+            self.spotify_liked_local = Some(liked);
+        }
+        if media.shuffle_active != self.media.shuffle_active {
+            self.shuffle_local = Some(media.shuffle_active);
+        }
+        if media.repeat_mode != self.media.repeat_mode {
+            self.repeat_local = Some(media.repeat_mode);
+        }
         self.media = media;
+        if self.is_spotify_active() {
+            self.was_spotify_track = true;
+        }
         self.sync_active_lyric(now, 0.0);
         self.dirty = true;
     }
@@ -1554,6 +1881,29 @@ impl UiState {
                     effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay))
                 }
                 WidgetAction::MediaNext => effects.push(UiEffect::MediaCmd(MediaCommand::Next)),
+                WidgetAction::MediaShuffle => {
+                    let cur = self.shuffle_local.unwrap_or(self.media.shuffle_active);
+                    self.shuffle_local = Some(!cur);
+                    effects.push(UiEffect::MediaCmd(MediaCommand::ToggleShuffle));
+                }
+                WidgetAction::MediaRepeat => {
+                    let cur = self.repeat_local.unwrap_or(self.media.repeat_mode);
+                    self.repeat_local = Some((cur + 1) % 3);
+                    effects.push(UiEffect::MediaCmd(MediaCommand::CycleRepeat));
+                }
+                WidgetAction::MediaLike => {
+                    if self.media.can_like {
+                        self.spotify_liked_local = Some(!self.spotify_liked_local.unwrap_or(false));
+                        effects.push(UiEffect::MediaCmd(MediaCommand::ToggleLike));
+                    } else if !self.spotify_connected || self.config.spotify_client_id.trim().is_empty() {
+                        self.settings_open = true;
+                        self.studio_tab = StudioTab::Island;
+                        self.scroll_y = 0.0;
+                    } else {
+                        self.spotify_liked_local = Some(!self.spotify_liked_local.unwrap_or(false));
+                        effects.push(UiEffect::MediaCmd(MediaCommand::ToggleLike));
+                    }
+                }
                 WidgetAction::MediaSwitch => {
                     effects.push(UiEffect::MediaCmd(MediaCommand::SwitchSession(1)))
                 }
@@ -1611,7 +1961,6 @@ impl UiState {
                     self.zodiac_page_open = false;
                     self.scroll_y = 0.0;
                 }
-                WidgetAction::TrimRam => effects.push(UiEffect::TrimRam),
                 WidgetAction::ResetConfig => effects.push(UiEffect::ResetConfig),
                 WidgetAction::SetTargetFpsAuto => {
                     self.config.target_fps = 0;
@@ -1774,6 +2123,23 @@ impl UiState {
                     }
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::ToggleAutoHideEdge => {
+                    self.config.auto_hide_edge = !self.config.auto_hide_edge;
+                    self.edge_reveal_until = None;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleKeepExpanded => {
+                    self.config.keep_expanded = !self.config.keep_expanded;
+                    if self.config.keep_expanded {
+                        self.expanded = true;
+                        self.collapse_at = None;
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleMagneticSnap => {
+                    self.config.magnetic_snap = !self.config.magnetic_snap;
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::ToggleSystemHuds => {
                     self.config.show_system_huds = !self.config.show_system_huds;
                     effects.push(UiEffect::SaveConfig);
@@ -1796,11 +2162,25 @@ impl UiState {
                     self.focus_last_tick = Instant::now();
                 }
                 WidgetAction::FocusSetMinutes(mins) => {
-                    let secs = mins.clamp(1, 120) * 60;
+                    let clamped = mins.clamp(1, 180);
+                    let secs = clamped * 60;
                     self.focus_total_secs = secs;
                     self.focus_rem_secs = secs;
                     self.focus_running = false;
                     self.focus_last_tick = Instant::now();
+                    self.config.focus_default_mins = clamped;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::FocusAdjustMinutes(delta) => {
+                    let cur_mins = (self.focus_total_secs / 60) as i32;
+                    let next = (cur_mins + delta).clamp(1, 180) as u32;
+                    let secs = next * 60;
+                    self.focus_total_secs = secs;
+                    self.focus_rem_secs = secs;
+                    self.focus_running = false;
+                    self.focus_last_tick = Instant::now();
+                    self.config.focus_default_mins = next;
+                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::ShelfOpenFile(idx) => {
                     if let Some(p) = self.config.pinned_files.get(idx).cloned() {
@@ -1879,6 +2259,19 @@ impl UiState {
                     self.config.language = code.to_string();
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::SpotifyConnect => {
+                    effects.push(UiEffect::SpotifyConnect);
+                }
+                WidgetAction::SpotifyDisconnect => {
+                    effects.push(UiEffect::SpotifyDisconnect);
+                }
+                WidgetAction::CopySpotifyUri => {
+                    self.spotify_uri_copied_until =
+                        Some(Instant::now() + std::time::Duration::from_secs(2));
+                    effects.push(UiEffect::CopyText(
+                        crate::spotify_auth::REDIRECT_URI.to_string(),
+                    ));
+                }
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
                     self.edit_buffer = self.read_field_text(field);
@@ -1927,6 +2320,8 @@ impl UiState {
             }
             if !self.hovered && !self.settings_open && self.config.instant_collapse {
                 self.expanded = false;
+                self.audio_picker_open = false;
+                self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
             }
             self.dirty = true;
         }
@@ -1944,6 +2339,31 @@ impl UiState {
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
         } else if self.show_now_playing() && !self.audio_picker_open {
+            let over_focus_controls = self.expanded_panel == ExpandedPanel::Focus
+                && !self.focus_running
+                && delta != 0
+                && self.widgets.iter().any(|w| {
+                    matches!(
+                        w.action,
+                        WidgetAction::FocusSetMinutes(_)
+                            | WidgetAction::FocusAdjustMinutes(_)
+                            | WidgetAction::FocusToggleRun
+                            | WidgetAction::FocusReset
+                    ) && w.rect.contains(self.mouse_x, self.mouse_y)
+                });
+            if over_focus_controls {
+                let step = if delta > 0 { 1 } else { -1 };
+                let cur_mins = (self.focus_total_secs / 60) as i32;
+                let next = (cur_mins + step).clamp(1, 180) as u32;
+                let secs = next * 60;
+                self.focus_total_secs = secs;
+                self.focus_rem_secs = secs;
+                self.focus_last_tick = Instant::now();
+                self.config.focus_default_mins = next;
+                self.dirty = true;
+                effects.push(UiEffect::SaveConfig);
+                return effects;
+            }
             let over_volume = self.expanded_panel == ExpandedPanel::Media
                 && self.widgets.iter().any(|w| {
                     matches!(
@@ -2001,10 +2421,15 @@ impl UiState {
             self.dirty = true;
             return effects;
         }
+        if ch == '\x16' {
+            effects.push(UiEffect::PasteFocusedField);
+            return effects;
+        }
         if ch.is_control() {
             return effects;
         }
         let allowed = match field {
+            FieldId::SpotifyClientId => ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64,
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -2019,6 +2444,32 @@ impl UiState {
             self.dirty = true;
         }
         effects
+    }
+
+    #[allow(dead_code)]
+    pub fn paste_into_focused_field(&mut self, text: &str) {
+        let Some(field) = self.focused_field else {
+            return;
+        };
+        for ch in text.trim().chars() {
+            let ok = match field {
+                FieldId::SpotifyClientId => {
+                    ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64
+                }
+                FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
+                    (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
+                }
+                FieldId::LyricsOffset | FieldId::LyricsBtOffset => {
+                    (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+')
+                        && self.edit_buffer.len() < 6
+                }
+                _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
+            };
+            if ok {
+                self.edit_buffer.push(ch);
+            }
+        }
+        self.dirty = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2057,11 +2508,14 @@ impl UiState {
             }
             SliderId::Volume => {
                 let lvl = val.round().clamp(0.0, 100.0) as u32;
-                self.volume = VolumeState {
-                    level: lvl,
-                    muted: lvl == 0,
-                };
-                effects.push(UiEffect::SetVolume(lvl));
+                let next_muted = lvl == 0;
+                if self.volume.level != lvl || self.volume.muted != next_muted {
+                    self.volume = VolumeState {
+                        level: lvl,
+                        muted: next_muted,
+                    };
+                    effects.push(UiEffect::SetVolume(lvl));
+                }
                 if !self.expanded {
                     self.volume_hud_until =
                         Some(Instant::now() + std::time::Duration::from_millis(1600));
@@ -2145,6 +2599,7 @@ impl UiState {
                 .clamp(2, 15)
                 .to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
+            FieldId::SpotifyClientId => self.config.spotify_client_id.clone(),
         }
     }
 
@@ -2258,6 +2713,9 @@ impl UiState {
                     changed = false;
                 }
             }
+            FieldId::SpotifyClientId => {
+                self.config.spotify_client_id = raw;
+            }
         }
         if changed {
             effects.push(UiEffect::SaveConfig);
@@ -2305,31 +2763,34 @@ impl UiState {
                 .unwrap_or_default()
                 .as_secs()
                 / 60;
-            let sig = ((self.media.has_session as u64) << 63)
-                ^ ((self.config.show_media_in_idle as u64) << 62)
-                ^ ((self.config.show_clock as u64) << 61)
-                ^ ((self.config.clock_24h as u64) << 60)
-                ^ ((self.config.show_sys_stats as u64) << 59)
-                ^ ((self.config.show_fps_overlay as u64) << 58)
-                ^ ((self.config.show_battery as u64) << 57)
-                ^ ((self.stats.has_battery as u64) << 56)
-                ^ ((self.stats.is_charging as u64) << 55)
-                ^ ((self.config.show_privacy_dots as u64) << 54)
-                ^ ((self.stats.camera_active as u64) << 53)
-                ^ ((self.stats.mic_active as u64) << 52)
-                ^ ((self.stats.battery_percent as u64) << 44)
-                ^ ((self.stats.cpu_percent as u64) << 36)
-                ^ ((self.stats.ram_percent as u64) << 28)
-                ^ ((self.live_fps as u64) << 20)
-                ^ ((self.focus_running as u64) << 19)
-                ^ ((if self.focus_running { self.focus_rem_secs } else { 0 } as u64) << 13)
-                ^ (((self.config.scale * 100.0).round() as u64) << 12)
-                ^ (((self.config.font_scale * 100.0).round() as u64) << 4)
-                ^ (self.config.font_family.len() as u64)
-                ^ (self.config.sign()
-                    .map_or(0, |(i, _)| i as u64 + 1)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                ^ minute.wrapping_mul(2654435761);
+            let sig = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.media.has_session.hash(&mut h);
+                self.config.show_media_in_idle.hash(&mut h);
+                self.config.show_clock.hash(&mut h);
+                self.config.clock_24h.hash(&mut h);
+                self.config.show_sys_stats.hash(&mut h);
+                self.config.show_fps_overlay.hash(&mut h);
+                self.config.show_battery.hash(&mut h);
+                self.stats.has_battery.hash(&mut h);
+                self.stats.is_charging.hash(&mut h);
+                self.config.show_privacy_dots.hash(&mut h);
+                self.stats.camera_active.hash(&mut h);
+                self.stats.mic_active.hash(&mut h);
+                self.stats.battery_percent.hash(&mut h);
+                self.stats.cpu_percent.hash(&mut h);
+                self.stats.ram_percent.hash(&mut h);
+                self.live_fps.hash(&mut h);
+                self.focus_running.hash(&mut h);
+                (if self.focus_running { self.focus_rem_secs } else { 0 }).hash(&mut h);
+                (self.config.scale * 100.0).round().to_bits().hash(&mut h);
+                (self.config.font_scale * 100.0).round().to_bits().hash(&mut h);
+                self.config.font_family.hash(&mut h);
+                self.config.sign().map(|(i, _)| i).hash(&mut h);
+                minute.hash(&mut h);
+                h.finish()
+            };
             if sig != self.idle_width_sig {
                 self.idle_width_sig = sig;
                 self.update_idle_width(r);
@@ -2390,8 +2851,15 @@ impl UiState {
             };
 
         let notch = self.is_notch_mode();
-        let pass_mul = if self.ctrl_passthrough { 0.42 } else { 1.0 };
-        let (cap_y, cap_h) = if notch {
+        let tucked_lip = self.config.auto_hide_edge && !self.expand_up && ch < 16.0;
+        let pass_mul = if self.ctrl_passthrough {
+            0.42
+        } else if tucked_lip {
+            0.55
+        } else {
+            1.0
+        };
+        let (cap_y, cap_h) = if notch && !tucked_lip {
             (cy - cr, ch + cr)
         } else {
             (cy, ch)
@@ -2405,37 +2873,61 @@ impl UiState {
             cap_h,
             cr,
             &self.config.glass_preset,
-            pass_mul,
+            if tucked_lip { 0.0 } else { pass_mul },
         );
 
-        if notch {
+        if notch && !tucked_lip {
             r.push_rect_clip(0.0, 0.0, CANVAS_W, CANVAS_H);
         }
-        r.draw_liquid_capsule(
-            cx,
-            cap_y,
-            cw,
-            cap_h,
-            cr,
-            &self.config.glass_preset,
-            self.config.zodiac.as_deref(),
-            self.config.glass_opacity * pass_mul,
-            self.config.specular_intensity * pass_mul,
-            self.config.shadow_intensity * pass_mul,
-            self.show_studio(),
-            ambient_art,
-            ambient_opacity * pass_mul,
-        );
-        if notch {
+        if tucked_lip {
+            // Ultra-minimal translucent top-edge lip (unobtrusive over browser tabs, reveals on hover)
+            r.fill_rounded_rect(
+                cx,
+                cy,
+                cw,
+                ch,
+                cr,
+                Rgba::new(0.88, 0.92, 0.98, 0.34),
+            );
+            r.draw_rounded_rect(
+                cx,
+                cy,
+                cw,
+                ch,
+                cr,
+                0.75,
+                Rgba::new(1.0, 1.0, 1.0, 0.42),
+            );
+        } else {
+            r.draw_liquid_capsule(
+                cx,
+                cap_y,
+                cw,
+                cap_h,
+                cr,
+                &self.config.glass_preset,
+                self.config.zodiac.as_deref(),
+                self.config.glass_opacity * pass_mul,
+                self.config.specular_intensity * pass_mul,
+                self.config.shadow_intensity * pass_mul,
+                self.show_studio(),
+                ambient_art,
+                ambient_opacity * pass_mul,
+            );
+        }
+        if notch && !tucked_lip {
             r.pop_rect_clip();
         }
 
         // Clip interior cleanly inside capsule bounds
         r.push_rect_clip(cx + 2.0, cy + 2.0, (cw - 4.0).max(1.0), (ch - 4.0).max(1.0));
 
-        if self.show_studio() && ch > 230.0 {
+        let scale_now = self.config.scale.clamp(0.85, 1.25);
+        if tucked_lip || ch < 20.0 {
+            // Slim edge lip: skip interior text/icons cleanly
+        } else if self.show_studio() && ch > 230.0 {
             self.render_studio(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
-        } else if self.show_now_playing() && ch > 110.0 {
+        } else if self.show_now_playing() && ch > (90.0 * scale_now) {
             self.render_now_playing(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         } else if self.show_vol_hud() && cw > 210.0 {
             self.render_volume_hud(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
@@ -2492,7 +2984,7 @@ impl UiState {
             )
         } else {
             let total_delay =
-                crate::lyrics::BASE_LYRIC_DELAY_SECS + self.config.lyrics_offset_secs as f64;
+                crate::lyrics::BASE_LYRIC_DELAY_SECS + self.effective_lyrics_offset();
             let next_start = lines
                 .partition_point(|l| l.time_secs <= (self.display_pos_secs - total_delay).max(0.0));
             let intro_label = if !self.lyric_cur_text.is_empty() {
@@ -2570,12 +3062,16 @@ impl UiState {
                     .filter(|t| !t.is_empty())
                     .collect();
                 let active_wt = if cfg_lines == 1 { 600 } else { 700 };
+                let active_sp = measure_space_width(r, &family, active_sz, active_wt);
                 let mut widths: Vec<f32> = Vec::with_capacity(non_empty.len());
+                let mut pass1_counts: Vec<u8> = Vec::with_capacity(non_empty.len());
                 let mut min_preserve_wrap_w = 0.0f32;
                 for &txt in &non_empty {
-                    let blk = score_wrap_lyric_dp(
-                        r, txt, base_col_w, max_text_w, &family, active_sz, active_wt,
+                    let blk = score_wrap_lyric_dp_with_space(
+                        r, txt, base_col_w, max_text_w, &family, active_sz, active_wt, active_sp,
                     );
+                    let lc = blk.lines.len().clamp(1, 4) as u8;
+                    pass1_counts.push(lc);
                     let w = blk.widths.iter().copied().fold(0.0f32, f32::max);
                     if w > 1.0 {
                         widths.push(w);
@@ -2597,21 +3093,39 @@ impl UiState {
                 };
 
                 // Precompute exact fixed height across every real 1/2/3-sentence window of the song
-                let active_lh = (12.8 * eff_fscale * 1.15).max(14.0 * s);
-                let sub_lh = (11.0 * eff_fscale * 1.15).max(12.5 * s);
+                let active_lh = (12.8 * eff_fscale * 1.26).max(15.5 * s);
+                let sub_lh = (11.0 * eff_fscale * 1.26).max(14.0 * s);
                 let sentence_gap = 7.5 * s;
                 let fit_lim = compact_w.max(150.0 * s);
-                let mut act_counts: Vec<u8> = Vec::with_capacity(non_empty.len());
-                let mut sub_counts: Vec<u8> = Vec::with_capacity(non_empty.len());
-                for &txt in &non_empty {
-                    let ba = score_wrap_lyric_dp(
-                        r, txt, compact_w, fit_lim, &family, active_sz, active_wt,
-                    );
-                    act_counts.push(ba.lines.len().clamp(1, 4) as u8);
-                    if cfg_lines >= 2 {
-                        let bs =
-                            score_wrap_lyric_dp(r, txt, compact_w, fit_lim, &family, sub_sz, 500);
-                        sub_counts.push(bs.lines.len().clamp(1, 4) as u8);
+                let reuse_pass1 = (compact_w - base_col_w).abs() < 1.0;
+                let act_counts: Vec<u8> = if reuse_pass1 {
+                    pass1_counts
+                } else {
+                    let mut v = Vec::with_capacity(non_empty.len());
+                    for &txt in &non_empty {
+                        let ba = score_wrap_lyric_dp_with_space(
+                            r, txt, compact_w, fit_lim, &family, active_sz, active_wt, active_sp,
+                        );
+                        v.push(ba.lines.len().clamp(1, 4) as u8);
+                    }
+                    v
+                };
+                let mut sub_counts: Vec<u8> = if cfg_lines >= 2 {
+                    Vec::with_capacity(non_empty.len())
+                } else {
+                    Vec::new()
+                };
+                if cfg_lines >= 2 {
+                    let sub_sp = measure_space_width(r, &family, sub_sz, 500);
+                    for (i, &txt) in non_empty.iter().enumerate() {
+                        if act_counts[i] == 1 {
+                            sub_counts.push(1);
+                        } else {
+                            let bs = score_wrap_lyric_dp_with_space(
+                                r, txt, compact_w, fit_lim, &family, sub_sz, 500, sub_sp,
+                            );
+                            sub_counts.push(bs.lines.len().clamp(1, 4) as u8);
+                        }
                     }
                 }
                 let mut win_heights: Vec<f32> = Vec::with_capacity(non_empty.len());
@@ -2641,7 +3155,9 @@ impl UiState {
                         }
                         _ => {
                             let min_h = self.compact_pill_h(s);
-                            let pad_v = if self.is_taskbar_docked() {
+                            let pad_v = if act_counts[i] >= 2 {
+                                22.0 * s
+                            } else if self.is_taskbar_docked() {
                                 16.0 * s
                             } else {
                                 18.0 * s
@@ -2710,7 +3226,9 @@ impl UiState {
             active_sub = blk_cur.lines.len().clamp(1, 4) as u8;
 
             let blk_next = if vis_lines >= 2 && !next_s.is_empty() {
-                score_wrap_lyric_dp(r, &next_s, col_w, fit_lim, &family, sub_sz, 500)
+                let raw =
+                    score_wrap_lyric_dp(r, &next_s, col_w, fit_lim, &family, active_sz, active_wt);
+                restyle_wrapped_block(r, raw, fit_lim, &family, sub_sz, 500)
             } else {
                 WrappedBlock::default()
             };
@@ -2718,12 +3236,14 @@ impl UiState {
             next_sub = blk_next.lines.len().clamp(1, 4) as u8;
 
             let blk_prev = if vis_lines >= 2 && !prev_s.is_empty() {
+                let raw =
+                    score_wrap_lyric_dp(r, &prev_s, col_w, fit_lim, &family, active_sz, active_wt);
                 let (psz, pwt) = if vis_lines == 2 {
                     (12.4 * eff_fscale, 700)
                 } else {
                     (sub_sz, 500)
                 };
-                score_wrap_lyric_dp(r, &prev_s, col_w, fit_lim, &family, psz, pwt)
+                restyle_wrapped_block(r, raw, fit_lim, &family, psz, pwt)
             } else {
                 WrappedBlock::default()
             };
@@ -2735,7 +3255,10 @@ impl UiState {
             prev_sub = blk_prev.lines.len().clamp(1, 4) as u8;
 
             let blk_prev2 = if vis_lines >= 3 && !prev2_s.is_empty() {
-                score_wrap_lyric_dp(r, &prev2_s, col_w, fit_lim, &family, sub_sz, 500)
+                let raw = score_wrap_lyric_dp(
+                    r, &prev2_s, col_w, fit_lim, &family, active_sz, active_wt,
+                );
+                restyle_wrapped_block(r, raw, fit_lim, &family, sub_sz, 500)
             } else {
                 WrappedBlock::default()
             };
@@ -2821,7 +3344,12 @@ impl UiState {
         };
         let focus_w = focus_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 12.2 * fscale, 700).ceil() + 12.0 * s)
+            .map(|t| {
+                let w = r
+                    .measure_text_width(t, &family, 12.2 * fscale, 700)
+                    .max(r.measure_text_width("88:88", &family, 12.2 * fscale, 700));
+                (w + 12.0 * s).ceil()
+            })
             .unwrap_or(0.0);
 
         let clk_str = if self.config.show_clock {
@@ -2831,7 +3359,17 @@ impl UiState {
         };
         let clk_w = clk_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 13.0 * fscale, 600).ceil() + 2.0 * s)
+            .map(|t| {
+                let tmpl = if self.config.clock_24h {
+                    "88:88"
+                } else {
+                    "12:88 PM"
+                };
+                let w = r
+                    .measure_text_width(t, &family, 13.0 * fscale, 600)
+                    .max(r.measure_text_width(tmpl, &family, 13.0 * fscale, 600));
+                (w + 2.0 * s).ceil()
+            })
             .unwrap_or(0.0);
 
         let bat_str = if has_bat {
@@ -2841,9 +3379,14 @@ impl UiState {
         };
         let bat_txt_w = bat_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 12.0 * fscale, 600).ceil())
+            .map(|t| {
+                r.measure_text_width(t, &family, 12.0 * fscale, 600)
+                    .max(r.measure_text_width("100%", &family, 12.0 * fscale, 600))
+                    .ceil()
+            })
             .unwrap_or(0.0);
-        let bat_w = if has_bat { 24.5 * s + bat_txt_w } else { 0.0 };
+        let bat_icon_adv = (25.0 * s).round();
+        let bat_w = if has_bat { bat_icon_adv + bat_txt_w } else { 0.0 };
 
         let sys_str = if self.config.show_sys_stats {
             Some(format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent))
@@ -2852,7 +3395,12 @@ impl UiState {
         };
         let sys_w = sys_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 11.5 * fscale, 600).ceil() + 2.0 * s)
+            .map(|t| {
+                let w = r
+                    .measure_text_width(t, &family, 11.5 * fscale, 600)
+                    .max(r.measure_text_width("99% \u{00B7} 99%", &family, 11.5 * fscale, 600));
+                (w + 2.0 * s).ceil()
+            })
             .unwrap_or(0.0);
 
         let fps_str = if self.config.show_fps_overlay {
@@ -2862,12 +3410,17 @@ impl UiState {
         };
         let fps_w = fps_str
             .as_ref()
-            .map(|t| r.measure_text_width(t, &family, 11.5 * fscale, 700).ceil() + 2.0 * s)
+            .map(|t| {
+                let w = r
+                    .measure_text_width(t, &family, 11.5 * fscale, 700)
+                    .max(r.measure_text_width("240Hz", &family, 11.5 * fscale, 700));
+                (w + 2.0 * s).ceil()
+            })
             .unwrap_or(0.0);
 
         let priv_w = if has_priv {
             let dots = (self.stats.camera_active as usize) + (self.stats.mic_active as usize);
-            dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s
+            (dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s).ceil()
         } else {
             0.0
         };
@@ -2879,6 +3432,8 @@ impl UiState {
             0.0
         };
 
+        let gap_sm = (8.0 * s).round();
+        let gap_md = (9.0 * s).round();
         let mut right_w = 0.0f32;
         let mut r_items = 0;
         if focus_w > 0.0 {
@@ -2887,35 +3442,35 @@ impl UiState {
         }
         if clk_w > 0.0 {
             if r_items > 0 {
-                right_w += 8.0 * s;
+                right_w += gap_sm;
             }
             right_w += clk_w;
             r_items += 1;
         }
         if bat_w > 0.0 {
             if r_items > 0 {
-                right_w += 9.0 * s;
+                right_w += gap_md;
             }
             right_w += bat_w;
             r_items += 1;
         }
         if sys_w > 0.0 {
             if r_items > 0 {
-                right_w += 8.0 * s;
+                right_w += gap_sm;
             }
             right_w += sys_w;
             r_items += 1;
         }
         if fps_w > 0.0 {
             if r_items > 0 {
-                right_w += 8.0 * s;
+                right_w += gap_sm;
             }
             right_w += fps_w;
             r_items += 1;
         }
         if priv_w > 0.0 {
             if r_items > 0 {
-                right_w += 8.0 * s;
+                right_w += gap_sm;
             }
             right_w += priv_w;
         }
@@ -2948,10 +3503,11 @@ impl UiState {
         } else if has_right {
             (right_w + 28.0 * s + zg).ceil()
         } else {
-            (120.0 * s + zg).ceil()
+            // Nothing to show: a compact dot, just wide enough for the sign's glyph.
+            self.compact_pill_h(s).round()
         };
 
-        self.idle_measured_w = total.clamp(84.0, 410.0);
+        self.idle_measured_w = total.clamp(self.compact_pill_h(s).round(), 410.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2968,6 +3524,9 @@ impl UiState {
         _base_w: u16,
         crisp: bool,
     ) {
+        if self.config.auto_hide_edge && !self.expand_up {
+            return;
+        }
         let s = self.config.scale.clamp(0.85, 1.25);
         let eff_fscale = fscale * s;
         let mid_y = cy + ch * 0.5;
@@ -3031,11 +3590,11 @@ impl UiState {
             if vis_lines >= 2 {
                 let t = self.lyric_anim.clamp(0.0, 1.0);
                 let ease = 1.0 - (1.0 - t).powi(3);
-                // Clip strictly inside the flat vertical region so scrolling lines NEVER poke into rounded corner arcs!
-                r.push_rect_clip(tx, cy + 10.0 * s, tw, (ch - 20.0 * s).max(1.0));
+                // Clip strictly inside the flat vertical region with comfortable descender headroom
+                r.push_rect_clip(tx, cy + 6.0 * s, tw, (ch - 12.0 * s).max(1.0));
 
-                let active_lh = (12.8 * eff_fscale * 1.15).max(14.0 * s);
-                let sub_lh = (11.0 * eff_fscale * 1.15).max(12.5 * s);
+                let active_lh = (12.8 * eff_fscale * 1.26).max(15.5 * s);
+                let sub_lh = (11.0 * eff_fscale * 1.26).max(14.0 * s);
                 let sentence_gap = 7.5 * s;
 
                 if vis_lines == 2 {
@@ -3043,7 +3602,7 @@ impl UiState {
                         .max(16.5 * s);
                     let next_h =
                         (sub_lh * self.lyric_next_sublines.clamp(1, 4) as f32).max(14.0 * s);
-                    let avail_h = (ch - 20.0 * s).max(24.0);
+                    let avail_h = (ch - 12.0 * s).max(24.0);
                     let gap = if active_h + sentence_gap + next_h > avail_h {
                         (avail_h - active_h - next_h).clamp(2.5 * s, sentence_gap)
                     } else {
@@ -3111,7 +3670,7 @@ impl UiState {
                         .max(16.5 * s);
                     let next_h =
                         (sub_lh * self.lyric_next_sublines.clamp(1, 4) as f32).max(14.0 * s);
-                    let avail_h = (ch - 20.0 * s).max(36.0);
+                    let avail_h = (ch - 12.0 * s).max(36.0);
                     let content_h = prev_h + active_h + next_h;
                     let gap = if content_h + sentence_gap * 2.0 > avail_h {
                         ((avail_h - content_h) * 0.5).clamp(2.5 * s, sentence_gap)
@@ -3200,19 +3759,29 @@ impl UiState {
             // Fallback song title (intro / instrumental break in 1-line mode):
             // NEVER 2-line wrap, NEVER truncate with "..."! Full width or smooth ping-pong scroll!
             if !self.lyric_is_real {
-                let fb = if self.lyric_cur_text.is_empty() {
-                    self.lyric_fallback_text()
+                let fb_owned;
+                let fb: &str = if self.lyric_cur_text.is_empty() {
+                    fb_owned = self.lyric_fallback_text();
+                    &fb_owned
                 } else {
-                    self.lyric_cur_text.clone()
+                    self.lyric_cur_text.as_str()
                 };
-                let fb_w = r.measure_text_width(&fb, family, font_sz, 600).ceil();
+                let fb_sig = hash_measure_sig(fb, family, font_sz, 600);
+                let fb_w = if self.fb_lyr_w_sig == fb_sig {
+                    self.fb_lyr_w
+                } else {
+                    let w = r.measure_text_width(fb, family, font_sz, 600).ceil();
+                    self.fb_lyr_w_sig = fb_sig;
+                    self.fb_lyr_w = w;
+                    w
+                };
                 let ov = (fb_w - tw + 8.0).max(0.0);
                 self.lyric_overflow_px = ov;
                 r.push_rect_clip(tx, cy + 2.0, tw, (ch - 4.0).max(1.0));
                 if ov > 0.5 {
                     let off = ping_pong_offset(self.title_marquee_secs, ov, 26.0 * s);
                     r.draw_text(
-                        &fb,
+                        fb,
                         tx - off,
                         cy,
                         fb_w + 24.0,
@@ -3232,7 +3801,7 @@ impl UiState {
                         TextAlign::Center => tx - (box_w - tw) * 0.5,
                     };
                     r.draw_text(
-                        &fb,
+                        fb,
                         draw_x,
                         cy,
                         box_w,
@@ -3257,7 +3826,7 @@ impl UiState {
             let trans = self.config.lyrics_transition.as_str();
             let base_alpha = if self.lyric_is_real { 0.96 } else { 0.72 };
 
-            r.push_rect_clip(tx, cy + 6.0 * s, tw, (ch - 12.0 * s).max(1.0));
+            r.push_rect_clip(tx, cy + 3.0 * s, tw, (ch - 6.0 * s).max(1.0));
             match trans {
                 "none" => {
                     if !self.lyric_cache_cur.lines.is_empty() {
@@ -3366,30 +3935,16 @@ impl UiState {
                             lyr_align,
                             crisp,
                         );
-                        // Bright accent-tinted highlight swept left-to-right synced to sentence duration!
+                        // Bright accent-tinted highlight swept SEQUENTIALLY line-by-line (line 1 -> line 2 -> ...)
                         let kp = self.karaoke_progress();
-                        let max_lw = self
-                            .lyric_cache_cur
-                            .widths
-                            .iter()
-                            .copied()
-                            .fold(0.0f32, f32::max)
-                            .min(tw);
-                        let line_left = match lyr_align {
-                            TextAlign::Left => tx,
-                            TextAlign::Right => tx + (tw - max_lw).max(0.0),
-                            TextAlign::Center => tx + ((tw - max_lw) * 0.5).max(0.0),
-                        };
-                        let lit_w = (max_lw * kp).max(0.0);
-                        if lit_w > 0.5 {
+                        if kp > 0.002 {
                             let glow_col = Rgba::new(
                                 (0.78 + accent.r * 0.22).min(1.0),
                                 (0.78 + accent.g * 0.22).min(1.0),
                                 (0.78 + accent.b * 0.22).min(1.0),
                                 base_alpha,
                             );
-                            r.push_rect_clip(line_left, cy + 2.0, lit_w, (ch - 4.0).max(1.0));
-                            draw_wrapped_block(
+                            draw_wrapped_block_karaoke(
                                 r,
                                 &self.lyric_cache_cur,
                                 tx,
@@ -3401,8 +3956,8 @@ impl UiState {
                                 glow_col,
                                 lyr_align,
                                 crisp,
+                                kp,
                             );
-                            r.pop_rect_clip();
                         }
                     }
                 }
@@ -3484,14 +4039,40 @@ impl UiState {
         };
 
         // Reuse pre-measured strings & widths from `update_idle_width` (ZERO DirectWrite layout allocs/frame!)
+        // Anchor all compact status items to one unified integer origin & fixed compact pill height band
+        // so numbers NEVER jitter relative to each other or vertically during expand/collapse morphs!
+        let pill_h = self.compact_pill_h(s).round();
+        let idle_alpha = if ch > pill_h + 2.0 {
+            (1.0 - ((ch - pill_h) / 36.0).clamp(0.0, 1.0)).powf(1.4)
+        } else if ch < pill_h - 2.0 {
+            ((ch - 20.0) / (pill_h - 22.0).max(1.0)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if idle_alpha <= 0.02 {
+            return;
+        }
+        let text_y = (mid_y - pill_h * 0.5).round();
+        let locked_mid_y = text_y + pill_h * 0.5;
+        let gap_sm = (8.0 * s).round();
+        let gap_md = (9.0 * s).round();
+        let bat_icon_adv = (25.0 * s).round();
         let right_total = self.idle_metrics.right_total;
         let m = &self.idle_metrics;
 
-        let draw_right_group = |r: &mut NativeRenderer, mut rx: f32| {
+        let draw_right_group = |r: &mut NativeRenderer, raw_rx: f32| {
+            let mut rx = raw_rx.round();
             if let Some(ref f_txt) = m.focus_str {
-                let bh = (18.0 * s).min(ch - 8.0).max(14.0);
-                let by = mid_y - bh * 0.5;
-                r.fill_rounded_rect(rx, by, m.focus_w, bh, bh * 0.5, Rgba::new(1.0, 1.0, 1.0, 0.14));
+                let bh = (18.0 * s).min(pill_h - 8.0).max(14.0).round();
+                let by = (locked_mid_y - bh * 0.5).round();
+                r.fill_rounded_rect(
+                    rx,
+                    by,
+                    m.focus_w,
+                    bh,
+                    bh * 0.5,
+                    Rgba::new(1.0, 1.0, 1.0, 0.14 * idle_alpha),
+                );
                 r.draw_rounded_rect(
                     rx,
                     by,
@@ -3499,7 +4080,7 @@ impl UiState {
                     bh,
                     bh * 0.5,
                     1.0,
-                    Rgba::new(1.0, 1.0, 1.0, 0.34),
+                    Rgba::new(1.0, 1.0, 1.0, 0.34 * idle_alpha),
                 );
                 r.draw_text(
                     f_txt,
@@ -3510,50 +4091,52 @@ impl UiState {
                     family,
                     11.5 * eff_fscale,
                     700,
-                    accent,
+                    accent.with_alpha(accent.a * idle_alpha),
                     TextAlign::Center,
                     crisp,
                 );
-                rx += m.focus_w + 8.0 * s;
+                rx += m.focus_w + gap_sm;
             }
             if let Some(ref clk) = m.clk_str {
                 r.draw_text(
                     clk,
                     rx,
-                    cy,
+                    text_y,
                     m.clk_w + 4.0,
-                    ch,
+                    pill_h,
                     family,
                     13.0 * eff_fscale,
                     600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    Rgba::new(1.0, 1.0, 1.0, 0.96 * idle_alpha),
                     TextAlign::Left,
                     crisp,
                 );
-                rx += m.clk_w + 9.0 * s;
+                rx += m.clk_w + gap_md;
             }
             if let Some(ref bat) = m.bat_str {
-                draw_battery_icon(
-                    r,
-                    rx,
-                    mid_y + 0.5 * s,
-                    s,
-                    self.stats.battery_percent,
-                    self.stats.is_charging,
-                );
+                if idle_alpha > 0.25 {
+                    draw_battery_icon(
+                        r,
+                        rx,
+                        locked_mid_y + 0.5 * s,
+                        s,
+                        self.stats.battery_percent,
+                        self.stats.is_charging,
+                    );
+                }
                 let bat_col = if self.stats.is_charging {
-                    Rgba::u8(52, 211, 153, 0.96)
+                    Rgba::u8(52, 211, 153, 0.96 * idle_alpha)
                 } else if self.stats.battery_percent <= 20 {
-                    Rgba::u8(248, 113, 113, 0.96)
+                    Rgba::u8(248, 113, 113, 0.96 * idle_alpha)
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.90)
+                    Rgba::new(1.0, 1.0, 1.0, 0.90 * idle_alpha)
                 };
                 r.draw_text(
                     bat,
-                    (rx + 24.5 * s).round(),
-                    cy - 0.5 * s,
+                    rx + bat_icon_adv,
+                    text_y,
                     m.bat_txt_w + 4.0,
-                    ch,
+                    pill_h,
                     family,
                     12.0 * eff_fscale,
                     600,
@@ -3561,50 +4144,50 @@ impl UiState {
                     TextAlign::Left,
                     crisp,
                 );
-                rx += m.bat_w + 9.0 * s;
+                rx += m.bat_w + gap_sm;
             }
             if let Some(ref sys) = m.sys_str {
                 r.draw_text(
                     sys,
                     rx,
-                    cy,
+                    text_y,
                     m.sys_w + 4.0,
-                    ch,
+                    pill_h,
                     family,
                     11.5 * eff_fscale,
                     600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.85),
+                    Rgba::new(1.0, 1.0, 1.0, 0.85 * idle_alpha),
                     TextAlign::Left,
                     crisp,
                 );
-                rx += m.sys_w + 8.0 * s;
+                rx += m.sys_w + gap_sm;
             }
             if let Some(ref fps) = m.fps_str {
                 r.draw_text(
                     fps,
                     rx,
-                    cy,
+                    text_y,
                     m.fps_w + 4.0,
-                    ch,
+                    pill_h,
                     family,
                     11.5 * eff_fscale,
                     700,
-                    accent,
+                    accent.with_alpha(accent.a * idle_alpha),
                     TextAlign::Left,
                     crisp,
                 );
-                rx += m.fps_w + 8.0 * s;
+                rx += m.fps_w + gap_sm;
             }
             if has_priv && m.priv_w > 0.0 {
-                let mut dx = rx + 4.0 * s;
+                let mut dx = rx + (4.0 * s).round();
                 if self.stats.camera_active {
-                    r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28));
-                    r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(34, 197, 94, 1.0));
-                    dx += 12.0 * s;
+                    r.fill_circle(dx, locked_mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28 * idle_alpha));
+                    r.fill_circle(dx, locked_mid_y, 3.1 * s, Rgba::u8(34, 197, 94, idle_alpha));
+                    dx += (12.0 * s).round();
                 }
                 if self.stats.mic_active {
-                    r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(251, 146, 60, 0.28));
-                    r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(251, 146, 60, 1.0));
+                    r.fill_circle(dx, locked_mid_y, 5.2 * s, Rgba::u8(251, 146, 60, 0.28 * idle_alpha));
+                    r.fill_circle(dx, locked_mid_y, 3.1 * s, Rgba::u8(251, 146, 60, idle_alpha));
                 }
             }
         };
@@ -3652,21 +4235,7 @@ impl UiState {
             draw_zglyph(r, start_x);
             draw_right_group(r, start_x + zg);
         } else {
-            draw_zglyph(r, cx + 14.0 * s);
-            let s_tr = i18n::tr(Lang::from_code(&self.config.language));
-            r.draw_text(
-                s_tr.app_name,
-                cx,
-                cy,
-                cw,
-                ch,
-                family,
-                13.0 * eff_fscale,
-                600,
-                accent,
-                TextAlign::Center,
-                crisp,
-            );
+            draw_zglyph(r, mid_x - 7.0 * s);
         }
     }
 
@@ -4105,7 +4674,7 @@ impl UiState {
         base_w: u16,
         crisp: bool,
     ) {
-        let s = self.config.scale.clamp(0.85, 1.0);
+        let s = self.config.scale.clamp(0.85, 1.25);
         let pad_x = 16.0 * s;
         let pad_r = pad_x + 10.0 * s; // Extra right gutter for the vertical page-indicator dots
         let pad_y = 14.0 * s;
@@ -4114,9 +4683,15 @@ impl UiState {
         let art_y = cy + pad_y;
         let art_r = 14.0 * s;
         let tr = i18n::tr(Lang::from_code(&self.config.language));
-        let neutral_glass = Rgba::new(0.86, 0.90, 0.96, 1.0);
+        let panel_tint_src = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
+        let neutral_glass = Rgba::new(
+            0.76 + panel_tint_src.r * 0.24,
+            0.78 + panel_tint_src.g * 0.22,
+            0.82 + panel_tint_src.b * 0.18,
+            1.0,
+        );
 
-        // Top-right Liquid Glass utility buttons: Lock Position | Audio Output | Studio Gear
+        // Top-right Liquid Glass utility buttons: Keep Expanded | Lock Position | Audio Output | Studio Gear
         let gear_rect = RectF {
             x: cx + cw - pad_r - 27.0,
             y: art_y - 2.0,
@@ -4135,6 +4710,39 @@ impl UiState {
             w: 27.0,
             h: 27.0,
         };
+        let pin_rect = RectF {
+            x: lock_rect.x - 32.0,
+            y: art_y - 2.0,
+            w: 27.0,
+            h: 27.0,
+        };
+
+        let pin_active = self.config.keep_expanded;
+        let pin_hov = pin_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            pin_rect.x + 13.5,
+            pin_rect.y + 13.5,
+            13.5,
+            pin_hov,
+            pin_active,
+            false,
+            accent,
+        );
+        draw_pin_icon(
+            r,
+            pin_rect.x + 13.5,
+            pin_rect.y + 13.5,
+            pin_active,
+            if pin_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: pin_rect,
+            action: WidgetAction::ToggleKeepExpanded,
+        });
 
         let lock_active = self.config.lock_position;
         let lock_hov = lock_rect.contains(self.mouse_x, self.mouse_y);
@@ -4283,9 +4891,9 @@ impl UiState {
                 neutral_glass,
                 self.config.specular_intensity,
             );
-            // Preset duration pills: 25m / 5m / 15m
+            // Preset duration pills: 25m / 5m / 15m + custom stepper (-5 / -1 / +1 / +5)
             let presets: [(u32, &str); 3] = [(25, "25m"), (5, "5m"), (15, "15m")];
-            let pw = 52.0;
+            let pw = 46.0;
             let ph = 24.0;
             let mut px = panel_x + 14.0;
             let py = panel_y + 12.0;
@@ -4320,7 +4928,40 @@ impl UiState {
                     rect: pr,
                     action: WidgetAction::FocusSetMinutes(mins),
                 });
-                px += pw + 8.0;
+                px += pw + 6.0;
+            }
+
+            let steppers: [(i32, &str); 4] = [(-5, "-5"), (-1, "-1"), (1, "+1"), (5, "+5")];
+            let sw = 32.0;
+            let sgap = 5.0;
+            let mut sx = panel_x + panel_w - 14.0 - (sw * 4.0 + sgap * 3.0);
+            for (delta, lbl) in steppers {
+                let sr = RectF {
+                    x: sx,
+                    y: py,
+                    w: sw,
+                    h: ph,
+                };
+                let hov = sr.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(sr.x, sr.y, sr.w, sr.h, 12.0, hov, false, accent);
+                r.draw_text(
+                    lbl,
+                    sr.x,
+                    sr.y,
+                    sr.w,
+                    sr.h,
+                    family,
+                    11.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.88),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: sr,
+                    action: WidgetAction::FocusAdjustMinutes(delta),
+                });
+                sx += sw + sgap;
             }
 
             // Large crisp countdown clock
@@ -4549,7 +5190,16 @@ impl UiState {
                         row_rect.w,
                         row_rect.h,
                         9.0,
-                        Rgba::new(1.0, 1.0, 1.0, if open_hov { 0.14 } else { 0.07 }),
+                        Rgba::new(1.0, 1.0, 1.0, if open_hov { 0.12 } else { 0.045 }),
+                    );
+                    r.draw_rounded_rect(
+                        row_rect.x,
+                        row_rect.y,
+                        row_rect.w,
+                        row_rect.h,
+                        9.0,
+                        1.0,
+                        Rgba::new(1.0, 1.0, 1.0, if open_hov { 0.20 } else { 0.08 }),
                     );
                     draw_folder_icon(r, row_rect.x + 14.0, row_rect.y + row_h * 0.5, accent);
                     r.draw_text(
@@ -4761,73 +5411,6 @@ impl UiState {
                 );
             }
 
-            // Row 3: App footprint, display Hz / battery & Trim RAM action pill
-            let foot_y = panel_y + panel_h - 32.0;
-            let foot_txt = if self.stats.has_battery {
-                format!(
-                    "{}: {:.1} MB  \u{00B7}  {}Hz  \u{00B7}  {}%",
-                    tr.app_name,
-                    self.hardware.app_ram_mb,
-                    self.hardware.detected_refresh_hz,
-                    self.stats.battery_percent
-                )
-            } else {
-                format!(
-                    "{}: {:.1} MB  \u{00B7}  {}Hz",
-                    tr.app_name,
-                    self.hardware.app_ram_mb,
-                    self.hardware.detected_refresh_hz
-                )
-            };
-            r.draw_text(
-                &foot_txt,
-                bar_x,
-                foot_y,
-                (bar_w - 92.0).max(80.0),
-                24.0,
-                family,
-                11.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.72),
-                TextAlign::Left,
-                crisp,
-            );
-
-            let trim_rect = RectF {
-                x: panel_x + panel_w - 96.0,
-                y: foot_y,
-                w: 82.0,
-                h: 24.0,
-            };
-            let trim_hov = trim_rect.contains(self.mouse_x, self.mouse_y);
-            r.draw_glass_pill_btn(
-                trim_rect.x,
-                trim_rect.y,
-                trim_rect.w,
-                trim_rect.h,
-                12.0,
-                trim_hov,
-                false,
-                accent,
-            );
-            r.draw_text(
-                tr.trim_ram,
-                trim_rect.x,
-                trim_rect.y,
-                trim_rect.w,
-                trim_rect.h,
-                family,
-                11.0 * fscale,
-                600,
-                accent,
-                TextAlign::Center,
-                crisp,
-            );
-            self.widgets.push(HitItem {
-                rect: trim_rect,
-                action: WidgetAction::TrimRam,
-            });
-
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::Perf);
             return;
         }
@@ -4879,9 +5462,17 @@ impl UiState {
         } else {
             tr.source_fallback.to_string()
         };
-        let badge_txt_w = r
-            .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
-            .ceil();
+        let badge_sig = hash_measure_sig(&source_txt, family, 10.0 * fscale, 700);
+        let badge_txt_w = if self.np_badge_w_sig == badge_sig {
+            self.np_badge_w
+        } else {
+            let w = r
+                .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
+                .ceil();
+            self.np_badge_w_sig = badge_sig;
+            self.np_badge_w = w;
+            w
+        };
         let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
         let badge_h = 19.0;
         let badge_rect = RectF {
@@ -4981,9 +5572,17 @@ impl UiState {
         };
 
         // Ping-pong horizontal marquee for long song titles & artists so NOTHING EVER gets truncated with "..."!
-        let title_avail_w = (meta_w - 96.0).max(70.0);
+        let title_avail_w = (meta_w - 128.0).max(70.0);
         let title_sz = 14.2 * fscale;
-        let title_w = r.measure_text_width(title, family, title_sz, 700).ceil();
+        let title_sig = hash_measure_sig(title, family, title_sz, 700);
+        let title_w = if self.np_title_w_sig == title_sig {
+            self.np_title_w
+        } else {
+            let w = r.measure_text_width(title, family, title_sz, 700).ceil();
+            self.np_title_w_sig = title_sig;
+            self.np_title_w = w;
+            w
+        };
         let title_overflow = (title_w - title_avail_w + 8.0).max(0.0);
         r.push_rect_clip(meta_x, art_y + 21.0, title_avail_w, 23.0);
         if title_overflow > 0.5 {
@@ -5019,7 +5618,15 @@ impl UiState {
         r.pop_rect_clip();
 
         let artist_sz = 11.8 * fscale;
-        let artist_w = r.measure_text_width(artist, family, artist_sz, base_w).ceil();
+        let artist_sig = hash_measure_sig(artist, family, artist_sz, base_w);
+        let artist_w = if self.np_artist_w_sig == artist_sig {
+            self.np_artist_w
+        } else {
+            let w = r.measure_text_width(artist, family, artist_sz, base_w).ceil();
+            self.np_artist_w_sig = artist_sig;
+            self.np_artist_w = w;
+            w
+        };
         let artist_overflow = (artist_w - meta_w + 8.0).max(0.0);
         r.push_rect_clip(meta_x, art_y + 42.0, meta_w, 19.0);
         if artist_overflow > 0.5 {
@@ -5057,12 +5664,12 @@ impl UiState {
 
         // Tight, balanced vertical rhythm + optional centered 3-line Liquid Glass Live Lyrics stage!
         let show_lyr = self.has_expanded_lyrics();
-        let lyrics_extra_h = if show_lyr { 92.0 * s } else { 0.0 };
+        let lyrics_extra_h = if show_lyr { 132.0 * s } else { 0.0 };
         if show_lyr {
             let stage_x = cx + pad_x;
             let stage_y = cy + 82.0 * s;
             let stage_w = (cw - pad_x - pad_r).max(80.0);
-            let stage_h = 84.0 * s;
+            let stage_h = 124.0 * s;
             let panel_tint = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
             r.draw_liquid_glass_panel(
                 stage_x,
@@ -5074,29 +5681,79 @@ impl UiState {
                 self.config.specular_intensity,
             );
 
-            // Resolve (prev2, prev, current, next) non-empty lines around active playback position (ZERO heap allocs!)
-            let (prev2_txt, prev_txt, cur_txt, next_txt) = self.resolve_lyric_window();
-
             let tx = stage_x + 12.0 * s;
             let tw = (stage_w - 24.0 * s).max(40.0);
             let cur_sz = 13.0 * fscale;
             let sub_sz = 11.0 * fscale;
-            let prev_wraps = !prev_txt.is_empty()
-                && r.measure_text_width(prev_txt, family, sub_sz, 500) > tw + 1.0;
-            let cur_wraps =
-                !cur_txt.is_empty() && r.measure_text_width(cur_txt, family, cur_sz, 700) > tw + 1.0;
-            let next_wraps = !next_txt.is_empty()
-                && r.measure_text_width(next_txt, family, sub_sz, 500) > tw + 1.0;
+            let lyr_align = self.lyric_text_align();
+
+            let exp_sig = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.lyrics.track_key.hash(&mut h);
+                self.lyric_line_idx.hash(&mut h);
+                self.lyric_is_real.hash(&mut h);
+                self.lyric_cur_text.hash(&mut h);
+                (tw * 2.0).round().to_bits().hash(&mut h);
+                (cur_sz * 10.0).round().to_bits().hash(&mut h);
+                family.hash(&mut h);
+                lyr_align.hash(&mut h);
+                h.finish()
+            };
+            if self.exp_lyr_sig != exp_sig {
+                self.exp_lyr_sig = exp_sig;
+                let (prev2_txt, prev_txt, cur_txt, next_txt) = self.resolve_lyric_window();
+                let prev2_s = prev2_txt.to_string();
+                let prev_s = prev_txt.to_string();
+                let cur_s = cur_txt.to_string();
+                let next_s = next_txt.to_string();
+                if !self.lyric_is_real {
+                    let intro_title = if !self.lyric_cur_text.is_empty() {
+                        self.lyric_cur_text.clone()
+                    } else {
+                        self.media.title.trim().to_string()
+                    };
+                    self.exp_lyr_intro =
+                        wrap_lyric_to_block(r, &intro_title, tw, family, cur_sz, 700, lyr_align);
+                    self.exp_lyr_prev2 = WrappedBlock::default();
+                    self.exp_lyr_prev = WrappedBlock::default();
+                    self.exp_lyr_cur = WrappedBlock::default();
+                    self.exp_lyr_next = WrappedBlock::default();
+                } else {
+                    self.exp_lyr_intro = WrappedBlock::default();
+                    self.exp_lyr_prev2 = wrap_lyric_to_block_with_layout(
+                        r, &prev2_s, tw, family, cur_sz, 700, sub_sz, 500, lyr_align,
+                    );
+                    self.exp_lyr_prev = wrap_lyric_to_block_with_layout(
+                        r, &prev_s, tw, family, cur_sz, 700, sub_sz, 500, lyr_align,
+                    );
+                    self.exp_lyr_cur =
+                        wrap_lyric_to_block(r, &cur_s, tw, family, cur_sz, 700, lyr_align);
+                    self.exp_lyr_next = wrap_lyric_to_block_with_layout(
+                        r, &next_s, tw, family, cur_sz, 700, sub_sz, 500, lyr_align,
+                    );
+                }
+            }
+
+            let prev2_wraps = self.exp_lyr_prev2.lines.len() > 1;
+            let prev_wraps = self.exp_lyr_prev.lines.len() > 1;
+            let cur_wraps = self.exp_lyr_cur.lines.len() > 1;
+            let next_wraps = self.exp_lyr_next.lines.len() > 1;
 
             let row_h = 16.5 * s;
-            let prev_h = if prev_wraps { 25.5 * s } else { row_h };
-            let active_h = if cur_wraps { 29.0 * s } else { 19.0 * s };
-            let next_h = if next_wraps { 25.5 * s } else { row_h };
-            let exp_gap = if prev_wraps || cur_wraps || next_wraps {
-                3.5 * s
+            let sub_lh = (sub_sz * 1.26).max(13.5 * s);
+            let cur_lh = (cur_sz * 1.26).max(15.0 * s);
+            let prev2_h = if prev2_wraps { sub_lh * 2.0 } else { row_h };
+            let prev_h = if prev_wraps { sub_lh * 2.0 } else { row_h };
+            let active_h = if cur_wraps { cur_lh * 2.0 } else { 19.5 * s };
+            let next_h = if next_wraps { sub_lh * 2.0 } else { row_h };
+            let max_gap = ((stage_h - 14.0 * s - (prev_h + active_h + next_h)) * 0.5).max(8.5 * s);
+            let exp_gap = (if prev_wraps || cur_wraps || next_wraps {
+                11.5 * s
             } else {
-                5.5 * s
-            };
+                12.5 * s
+            })
+            .min(max_gap);
             let total_h = prev_h + active_h + next_h + exp_gap * 2.0;
             let top_y = stage_y + (stage_h - total_h) * 0.5;
             let prev_y = top_y;
@@ -5106,46 +5763,33 @@ impl UiState {
             let ease = 1.0 - (1.0 - t).powi(3);
             let shift = row_h * (1.0 - ease);
 
-            let lyr_align = self.lyric_text_align();
             r.push_rect_clip(tx, stage_y + 2.0 * s, tw, (stage_h - 4.0 * s).max(1.0));
             if !self.lyric_is_real {
-                // Intro / instrumental break: show ONLY the song title cleanly (no dim lines above/below!)
-                let intro_title = if !self.lyric_cur_text.is_empty() {
-                    self.lyric_cur_text.as_str()
-                } else {
-                    self.media.title.trim()
-                };
-                draw_lyric_wrapped(
+                draw_wrapped_block(
                     r,
-                    intro_title,
+                    &self.exp_lyr_intro,
                     tx,
                     stage_y + 6.0 * s,
                     tw,
-                    tw,
-                    tw,
                     (stage_h - 12.0 * s).max(20.0),
                     family,
-                    cur_sz,
                     700,
                     Rgba::new(1.0, 1.0, 1.0, 0.92),
                     lyr_align,
                     crisp,
                 );
             } else {
-                if t < 0.999 && !prev2_txt.is_empty() {
+                if t < 0.999 && !self.exp_lyr_prev2.lines.is_empty() {
                     let a = 0.36 * (1.0 - ease);
                     if a > 0.02 {
-                        draw_lyric_wrapped(
+                        draw_wrapped_block(
                             r,
-                            prev2_txt,
+                            &self.exp_lyr_prev2,
                             tx,
-                            prev_y - row_h + shift,
+                            prev_y - prev2_h - exp_gap + shift,
                             tw,
-                            tw,
-                            tw,
-                            row_h,
+                            prev2_h,
                             family,
-                            sub_sz,
                             500,
                             Rgba::new(1.0, 1.0, 1.0, a),
                             lyr_align,
@@ -5153,58 +5797,49 @@ impl UiState {
                         );
                     }
                 }
-                if !prev_txt.is_empty() {
+                if !self.exp_lyr_prev.lines.is_empty() {
                     let a = 0.38 + (0.96 - 0.38) * (1.0 - ease);
-                    draw_lyric_wrapped(
+                    draw_wrapped_block(
                         r,
-                        prev_txt,
+                        &self.exp_lyr_prev,
                         tx,
                         prev_y + shift,
                         tw,
-                        tw,
-                        tw,
                         prev_h,
                         family,
-                        sub_sz,
                         500,
                         Rgba::new(1.0, 1.0, 1.0, a),
                         lyr_align,
                         crisp,
                     );
                 }
-                if !cur_txt.is_empty() {
+                if !self.exp_lyr_cur.lines.is_empty() {
                     let a = 0.44 + (0.98 - 0.44) * ease;
-                    draw_lyric_wrapped(
+                    draw_wrapped_block(
                         r,
-                        cur_txt,
+                        &self.exp_lyr_cur,
                         tx,
                         active_y + shift,
                         tw,
-                        tw,
-                        tw,
                         active_h,
                         family,
-                        cur_sz,
                         700,
                         Rgba::new(1.0, 1.0, 1.0, a),
                         lyr_align,
                         crisp,
                     );
                 }
-                if !next_txt.is_empty() {
+                if !self.exp_lyr_next.lines.is_empty() {
                     let a = 0.44 * ease;
                     if a > 0.02 {
-                        draw_lyric_wrapped(
+                        draw_wrapped_block(
                             r,
-                            next_txt,
+                            &self.exp_lyr_next,
                             tx,
                             next_y + shift,
                             tw,
-                            tw,
-                            tw,
                             next_h,
                             family,
-                            sub_sz,
                             500,
                             Rgba::new(1.0, 1.0, 1.0, a),
                             lyr_align,
@@ -5374,7 +6009,7 @@ impl UiState {
         }
 
         let media_base_h =
-            ((164.0 + if show_lyr { 92.0 } else { 0.0 }) * self.config.scale.clamp(0.85, 1.25))
+            ((164.0 + if show_lyr { 132.0 } else { 0.0 }) * self.config.scale.clamp(0.85, 1.25))
                 .min(ch);
         let seek_y = cy + 86.0 * s + lyrics_extra_h;
         let eff_dur = if self.media.duration_secs > 0.0 {
@@ -5384,10 +6019,12 @@ impl UiState {
         } else {
             0.0
         };
-        let pos_txt = format_duration(self.display_pos_secs);
-        let dur_txt = format_duration(eff_dur);
+        let mut pos_buf = [0u8; 16];
+        let mut dur_buf = [0u8; 16];
+        let pos_txt = format_duration_buf(self.display_pos_secs, &mut pos_buf);
+        let dur_txt = format_duration_buf(eff_dur, &mut dur_buf);
         r.draw_text(
-            &pos_txt,
+            pos_txt,
             cx + pad_x,
             seek_y,
             36.0,
@@ -5433,7 +6070,7 @@ impl UiState {
             });
         }
         r.draw_text(
-            &dur_txt,
+            dur_txt,
             cx + cw - pad_r - 36.0,
             seek_y,
             36.0,
@@ -5446,38 +6083,38 @@ impl UiState {
             crisp,
         );
 
-        // Bottom controls row: Prev, Play/Pause, Next, EQ, and inline volume (all Liquid Glass!)
+        // Bottom controls row: Prev, Play/Pause, Next, Shuffle, Repeat, (Spotify Like), EQ, and inline volume
         let ctrl_y = cy + 131.0 * s + lyrics_extra_h;
         let prev_rect = RectF {
             x: cx + pad_x,
-            y: ctrl_y - 16.0,
-            w: 32.0,
-            h: 32.0,
+            y: ctrl_y - 15.0,
+            w: 30.0,
+            h: 30.0,
         };
         let play_rect = RectF {
-            x: cx + pad_x + 40.0,
-            y: ctrl_y - 18.0,
-            w: 36.0,
-            h: 36.0,
+            x: cx + pad_x + 36.0,
+            y: ctrl_y - 17.0,
+            w: 34.0,
+            h: 34.0,
         };
         let next_rect = RectF {
-            x: cx + pad_x + 84.0,
-            y: ctrl_y - 16.0,
-            w: 32.0,
-            h: 32.0,
+            x: cx + pad_x + 76.0,
+            y: ctrl_y - 15.0,
+            w: 30.0,
+            h: 30.0,
         };
 
         let prev_hov = prev_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            prev_rect.x + 16.0,
+            prev_rect.x + 15.0,
             ctrl_y,
-            16.0,
+            15.0,
             prev_hov,
             false,
             false,
             accent,
         );
-        draw_skip_icon(r, prev_rect.x + 16.0, ctrl_y, false, Rgba::new(1.0, 1.0, 1.0, 0.96));
+        draw_skip_icon(r, prev_rect.x + 15.0, ctrl_y, false, Rgba::new(1.0, 1.0, 1.0, 0.96));
         self.widgets.push(HitItem {
             rect: prev_rect,
             action: WidgetAction::MediaPrev,
@@ -5485,9 +6122,9 @@ impl UiState {
 
         let play_hov = play_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            play_rect.x + 18.0,
+            play_rect.x + 17.0,
             ctrl_y,
-            if play_hov { 19.0 } else { 18.0 },
+            if play_hov { 18.0 } else { 17.0 },
             play_hov,
             false,
             true,
@@ -5495,7 +6132,7 @@ impl UiState {
         );
         draw_play_pause_icon(
             r,
-            play_rect.x + 18.0,
+            play_rect.x + 17.0,
             ctrl_y,
             self.media.is_playing,
             Rgba::new(1.0, 1.0, 1.0, 0.98),
@@ -5507,67 +6144,185 @@ impl UiState {
 
         let next_hov = next_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            next_rect.x + 16.0,
+            next_rect.x + 15.0,
             ctrl_y,
-            16.0,
+            15.0,
             next_hov,
             false,
             false,
             accent,
         );
-        draw_skip_icon(r, next_rect.x + 16.0, ctrl_y, true, Rgba::new(1.0, 1.0, 1.0, 0.96));
+        draw_skip_icon(r, next_rect.x + 15.0, ctrl_y, true, Rgba::new(1.0, 1.0, 1.0, 0.96));
         self.widgets.push(HitItem {
             rect: next_rect,
             action: WidgetAction::MediaNext,
         });
 
-        let viz_x = cx + pad_x + 128.0;
-        draw_visualizer_scaled(
-            r,
-            viz_x,
-            ctrl_y,
-            1.0,
-            self.media.is_playing,
-            self.eq_phase,
-            &self.config.visualizer_style,
-            &self.viz_smooth,
-            self.spectrum_beat,
-            accent,
-        );
+        // Shuffle, Repeat & Like controls (gated by SMTC Controls / UIA / Browser Bridge capability)
+        let mut next_btn_x = cx + pad_x + 112.0;
+        if self.media.can_shuffle {
+            let shuf_rect = RectF {
+                x: next_btn_x,
+                y: ctrl_y - 13.5,
+                w: 27.0,
+                h: 27.0,
+            };
+            let shuf_active = self.shuffle_local.unwrap_or(self.media.shuffle_active);
+            let shuf_hov = shuf_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                shuf_rect.x + 13.5,
+                ctrl_y,
+                13.5,
+                shuf_hov,
+                shuf_active,
+                false,
+                accent,
+            );
+            draw_shuffle_icon(
+                r,
+                shuf_rect.x + 13.5,
+                ctrl_y,
+                if shuf_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.86)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: shuf_rect,
+                action: WidgetAction::MediaShuffle,
+            });
+            next_btn_x += 32.0;
+        }
 
-        // Zodiac glass: the sign's glyph + constellation as a small emblem in the empty
-        // stretch between the visualizer and the volume control.
-        if let Some((_, z)) = self.config.sign() {
-            let gap_l = cx + pad_x + 128.0 + 44.0;
-            let gap_r = cx + cw - pad_r - 134.0 - 14.0;
-            if gap_r - gap_l >= 60.0 {
-                let fade = if self.ctrl_passthrough { 0.42 } else { 1.0 };
-                // Constellation centered in the gap; the glyph sits midway between the
-                // visualizer's right edge (~17 DIP wide) and the constellation's left edge.
-                let gsz = 18.0;
-                let max_h = 30.0;
-                let con_w = (gap_r - gap_l).min(max_h / z.constellation.aspect);
-                let con_mid = (gap_l + gap_r) * 0.5;
-                draw_constellation(r, z, con_mid, ctrl_y, con_w, max_h, fade);
-                if let Some(sg) = crate::zodiac::sign(z.id) {
-                    let viz_r = viz_x + 17.0;
-                    let con_l = con_mid - con_w * 0.5;
-                    if con_l - viz_r >= gsz + 8.0 {
-                        let gx = (viz_r + con_l) * 0.5 - gsz * 0.5;
-                        let (gr, gg, gb) = z.glow;
-                        r.stroke_glyph(sg.id, sg.glyph, gx, ctrl_y - gsz * 0.5, gsz, 1.6, Rgba::new(gr, gg, gb, 0.92 * fade));
-                    }
-                }
-            }
+        if self.media.can_repeat {
+            let rep_rect = RectF {
+                x: next_btn_x,
+                y: ctrl_y - 13.5,
+                w: 27.0,
+                h: 27.0,
+            };
+            let rep_mode = self.repeat_local.unwrap_or(self.media.repeat_mode);
+            let rep_active = rep_mode > 0;
+            let rep_hov = rep_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                rep_rect.x + 13.5,
+                ctrl_y,
+                13.5,
+                rep_hov,
+                rep_active,
+                false,
+                accent,
+            );
+            draw_repeat_icon(
+                r,
+                rep_rect.x + 13.5,
+                ctrl_y,
+                rep_mode,
+                if rep_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.86)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: rep_rect,
+                action: WidgetAction::MediaRepeat,
+            });
+            next_btn_x += 32.0;
+        }
+
+        if self.media.can_like || (self.is_spotify_active() && self.spotify_connected) {
+            let like_rect = RectF {
+                x: next_btn_x,
+                y: ctrl_y - 13.5,
+                w: 27.0,
+                h: 27.0,
+            };
+            let liked = self
+                .spotify_liked_local
+                .or(self.media.spotify_liked)
+                .unwrap_or(false);
+            let like_hov = like_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                like_rect.x + 13.5,
+                ctrl_y,
+                13.5,
+                like_hov,
+                liked,
+                false,
+                accent,
+            );
+            draw_heart_icon(
+                r,
+                like_rect.x + 13.5,
+                ctrl_y,
+                liked,
+                if liked {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.88)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: like_rect,
+                action: WidgetAction::MediaLike,
+            });
+            next_btn_x += 32.0;
         }
 
         // Inline Volume (Liquid Glass mute button)
         let vol_btn = RectF {
-            x: cx + cw - pad_r - 134.0,
+            x: cx + cw - pad_r - 122.0,
             y: ctrl_y - 13.5,
             w: 27.0,
             h: 27.0,
         };
+        let viz_x = next_btn_x + 2.0;
+        let viz_shown = vol_btn.x - viz_x >= 24.0;
+        if viz_shown {
+            draw_visualizer_scaled(
+                r,
+                viz_x,
+                ctrl_y,
+                1.0,
+                self.media.is_playing,
+                self.eq_phase,
+                &self.config.visualizer_style,
+                &self.viz_smooth,
+                self.spectrum_beat,
+                accent,
+            );
+        }
+        // Zodiac glass: the sign's glyph + constellation as a small emblem in the stretch the
+        // media controls leave before the volume button. The constellation is the main figure,
+        // so the glyph goes first when room is short (all of shuffle / repeat / like showing).
+        if let Some((_, z)) = self.config.sign() {
+            let gap_l = if viz_shown { viz_x + 16.0 + 8.0 } else { next_btn_x + 4.0 };
+            let gap_r = vol_btn.x - 8.0;
+            let room = gap_r - gap_l;
+            let fade = if self.ctrl_passthrough { 0.42 } else { 1.0 };
+            let gsz = 18.0;
+            let glyph = crate::zodiac::sign(z.id);
+            let (gr, gg, gb) = z.glow;
+            let glow = Rgba::new(gr, gg, gb, 0.92 * fade);
+            if room >= 34.0 {
+                let max_h = 30.0;
+                let with_glyph = room >= gsz + 8.0 + 44.0;
+                let left = if with_glyph { gap_l + gsz + 8.0 } else { gap_l };
+                let con_w = (gap_r - left).min(max_h / z.constellation.aspect);
+                let con_mid = (left + gap_r) * 0.5;
+                draw_constellation(r, z, con_mid, ctrl_y, con_w, max_h, fade);
+                if let (true, Some(sg)) = (with_glyph, glyph) {
+                    // Midway between the visualizer and the constellation's left edge.
+                    let gx = (gap_l - 8.0 + con_mid - con_w * 0.5) * 0.5 - gsz * 0.5;
+                    r.stroke_glyph(sg.id, sg.glyph, gx, ctrl_y - gsz * 0.5, gsz, 1.6, glow);
+                }
+            } else if let (true, Some(sg)) = (room >= gsz, glyph) {
+                r.stroke_glyph(sg.id, sg.glyph, gap_l + (room - gsz) * 0.5, ctrl_y - gsz * 0.5, gsz, 1.6, glow);
+            }
+        }
+
         let vol_hov = vol_btn.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
             vol_btn.x + 13.5,
@@ -5591,9 +6346,9 @@ impl UiState {
         });
 
         let vol_track = RectF {
-            x: vol_btn.x + 34.0,
+            x: vol_btn.x + 32.0,
             y: ctrl_y - 10.0,
-            w: 100.0,
+            w: 90.0,
             h: 20.0,
         };
         let vol_pct = if self.volume.muted {
@@ -5615,10 +6370,11 @@ impl UiState {
         let picker_top = cy + media_base_h + 2.0;
         let picker_avail = (cy + ch - 10.0) - picker_top;
         if self.audio_picker_open && picker_avail > 28.0 {
+            let picker_w = (cw - pad_x - pad_r).max(80.0);
             r.fill_rounded_rect(
                 cx + pad_x,
                 picker_top,
-                cw - pad_x * 2.0,
+                picker_w,
                 1.0,
                 0.5,
                 Rgba::new(1.0, 1.0, 1.0, 0.16),
@@ -5627,7 +6383,7 @@ impl UiState {
                 &tr.audio_output_title.to_uppercase(),
                 cx + pad_x,
                 picker_top + 6.0,
-                cw - pad_x * 2.0,
+                picker_w,
                 16.0,
                 family,
                 10.0 * fscale,
@@ -5639,7 +6395,7 @@ impl UiState {
 
             let list_y = picker_top + 26.0;
             let list_h = (cy + ch - 10.0 - list_y).max(1.0);
-            let row_w = cw - pad_x * 2.0;
+            let row_w = picker_w;
             let row_h = 30.0;
             let row_gap = 4.0;
 
@@ -5960,85 +6716,6 @@ impl UiState {
 
         match self.studio_tab {
             StudioTab::Engine => {
-                // Hardware Telemetry Strip (TRUE Total RAM!)
-                let strip_h = 36.0;
-                r.fill_rounded_rect(inner_x, y, row_w, strip_h, 12.0, accent.with_alpha(0.14));
-                r.draw_rounded_rect(inner_x, y, row_w, strip_h, 12.0, 1.0, accent.with_alpha(0.32));
-                let fps_label = if self.live_fps > 0 {
-                    format!("{} FPS", self.live_fps)
-                } else {
-                    match lang {
-                        Lang::Vi => "Nghỉ (0% GPU)".to_string(),
-                        Lang::Zh => "休眠 (0% GPU)".to_string(),
-                        Lang::En => "Idle (0% GPU)".to_string(),
-                    }
-                };
-                let hw_txt = format!(
-                    "{}Hz · {}  |  RAM: {:.1} MB  |  {}C · {:.0}GB",
-                    self.hardware.detected_refresh_hz,
-                    fps_label,
-                    self.hardware.app_ram_mb,
-                    self.hardware.cpu_cores,
-                    self.hardware.total_ram_gb,
-                );
-                r.draw_text(
-                    &hw_txt,
-                    inner_x + 12.0,
-                    y,
-                    row_w - 94.0,
-                    strip_h,
-                    family,
-                    11.5 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.95),
-                    TextAlign::Left,
-                    crisp,
-                );
-                let trim_btn = RectF {
-                    x: inner_x + row_w - 78.0,
-                    y: y + 6.0,
-                    w: 70.0,
-                    h: 24.0,
-                };
-                let hov = trim_btn.contains(self.mouse_x, self.mouse_y);
-                r.fill_rounded_rect(
-                    trim_btn.x,
-                    trim_btn.y,
-                    trim_btn.w,
-                    trim_btn.h,
-                    12.0,
-                    Rgba::u8(52, 211, 153, if hov { 0.36 } else { 0.22 }),
-                );
-                r.draw_rounded_rect(
-                    trim_btn.x,
-                    trim_btn.y,
-                    trim_btn.w,
-                    trim_btn.h,
-                    12.0,
-                    1.0,
-                    Rgba::u8(52, 211, 153, 0.5),
-                );
-                r.draw_text(
-                    tr.trim_ram,
-                    trim_btn.x,
-                    trim_btn.y,
-                    trim_btn.w,
-                    trim_btn.h,
-                    family,
-                    11.0 * fscale,
-                    700,
-                    Rgba::u8(167, 243, 208, 1.0),
-                    TextAlign::Center,
-                    crisp,
-                );
-                if trim_btn.y + trim_btn.h > view_y && trim_btn.y < view_y + view_h {
-                    self.widgets.push(HitItem {
-                        rect: trim_btn,
-                        action: WidgetAction::TrimRam,
-                    });
-                }
-                y += strip_h + 8.0;
-
                 // Target Refresh Rate (Hz)
                 let det = self.hardware.detected_refresh_hz;
                 let fps_sub = i18n::target_fps_sub(lang, self.config.target_fps, det);
@@ -6560,6 +7237,225 @@ impl UiState {
             }
 
             StudioTab::Island => {
+                // Spotify Login (OAuth PKCE) — pinned at the very top of Island Behavior
+                {
+                    let card_h = 122.0;
+                    if y + card_h > view_y && y < view_y + view_h {
+                        r.fill_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            14.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.08),
+                        );
+                        r.draw_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            card_h,
+                            14.0,
+                            1.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.14),
+                        );
+                        r.draw_text(
+                            tr.spotify_auth_title,
+                            inner_x + 12.0,
+                            y + 7.0,
+                            row_w - 110.0,
+                            17.0,
+                            family,
+                            12.5 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        if self.spotify_connected {
+                            let status_txt = format!("\u{25CF} {}", tr.spotify_connected);
+                            r.draw_text(
+                                &status_txt,
+                                inner_x + row_w - 102.0,
+                                y + 7.0,
+                                90.0,
+                                17.0,
+                                family,
+                                11.0 * fscale,
+                                700,
+                                accent,
+                                TextAlign::Right,
+                                crisp,
+                            );
+                        }
+                        r.draw_text(
+                            tr.spotify_step1,
+                            inner_x + 12.0,
+                            y + 26.0,
+                            row_w - 24.0,
+                            16.0,
+                            family,
+                            11.0 * fscale,
+                            base_w,
+                            Rgba::new(1.0, 1.0, 1.0, 0.72),
+                            TextAlign::Left,
+                            crisp,
+                        );
+
+                        // Redirect URI box + 1-click Copy URI button
+                        let copy_w = 82.0;
+                        let uri_w = (row_w - copy_w - 30.0).max(120.0);
+                        let uri_y = y + 45.0;
+                        r.fill_rounded_rect(
+                            inner_x + 12.0,
+                            uri_y,
+                            uri_w,
+                            22.0,
+                            7.0,
+                            Rgba::new(0.0, 0.0, 0.0, 0.24),
+                        );
+                        r.draw_text(
+                            crate::spotify_auth::REDIRECT_URI,
+                            inner_x + 19.0,
+                            uri_y,
+                            uri_w - 14.0,
+                            22.0,
+                            family,
+                            11.0 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.86),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let copy_rect = RectF {
+                            x: inner_x + row_w - copy_w - 10.0,
+                            y: uri_y,
+                            w: copy_w,
+                            h: 22.0,
+                        };
+                        let copied_active = self
+                            .spotify_uri_copied_until
+                            .is_some_and(|t| Instant::now() < t);
+                        let copy_hov = copy_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            copy_rect.x,
+                            copy_rect.y,
+                            copy_rect.w,
+                            copy_rect.h,
+                            11.0,
+                            copy_hov,
+                            copied_active,
+                            accent,
+                        );
+                        r.draw_text(
+                            if copied_active {
+                                tr.spotify_copied
+                            } else {
+                                tr.spotify_copy_uri
+                            },
+                            copy_rect.x,
+                            copy_rect.y,
+                            copy_rect.w,
+                            copy_rect.h,
+                            family,
+                            11.0 * fscale,
+                            600,
+                            if copied_active {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.92)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: copy_rect,
+                            action: WidgetAction::CopySpotifyUri,
+                        });
+
+                        // Step 2 + Client ID input + Connect/Disconnect
+                        r.draw_text(
+                            tr.spotify_step2,
+                            inner_x + 12.0,
+                            y + 71.0,
+                            row_w - 24.0,
+                            16.0,
+                            family,
+                            11.0 * fscale,
+                            base_w,
+                            Rgba::new(1.0, 1.0, 1.0, 0.72),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let btn_w = 96.0;
+                        let input_y = y + 90.0;
+                        let btn_rect = RectF {
+                            x: inner_x + row_w - btn_w - 10.0,
+                            y: input_y,
+                            w: btn_w,
+                            h: 24.0,
+                        };
+                        let id_rect = RectF {
+                            x: inner_x + 12.0,
+                            y: input_y,
+                            w: (row_w - btn_w - 30.0).max(120.0),
+                            h: 24.0,
+                        };
+                        self.draw_field_box(
+                            r,
+                            id_rect,
+                            FieldId::SpotifyClientId,
+                            "",
+                            view_y,
+                            view_h,
+                            accent,
+                            family,
+                            fscale,
+                            crisp,
+                        );
+                        let btn_hov = btn_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            btn_rect.x,
+                            btn_rect.y,
+                            btn_rect.w,
+                            btn_rect.h,
+                            11.5,
+                            btn_hov,
+                            self.spotify_connected,
+                            accent,
+                        );
+                        r.draw_text(
+                            if self.spotify_connected {
+                                tr.spotify_disconnect
+                            } else {
+                                tr.spotify_connect
+                            },
+                            btn_rect.x,
+                            btn_rect.y,
+                            btn_rect.w,
+                            btn_rect.h,
+                            family,
+                            11.0 * fscale,
+                            600,
+                            if self.spotify_connected {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.94)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: btn_rect,
+                            action: if self.spotify_connected {
+                                WidgetAction::SpotifyDisconnect
+                            } else {
+                                WidgetAction::SpotifyConnect
+                            },
+                        });
+                    }
+                    y += card_h + 8.0;
+                }
+
                 let pos = self.config.dock_position.clone();
                 y = self.draw_pills_row(
                     r,
@@ -6818,18 +7714,13 @@ impl UiState {
                             &[
                                 (
                                     tr.trans_fade,
-                                    lt == "fade",
+                                    lt == "fade" || lt == "wipe",
                                     WidgetAction::SetLyricsTransition("fade"),
                                 ),
                                 (
                                     tr.trans_slide,
                                     lt == "slide",
                                     WidgetAction::SetLyricsTransition("slide"),
-                                ),
-                                (
-                                    tr.trans_wipe,
-                                    lt == "wipe",
-                                    WidgetAction::SetLyricsTransition("wipe"),
                                 ),
                                 (
                                     tr.trans_karaoke,
@@ -7151,6 +8042,63 @@ impl UiState {
                     crisp,
                 );
 
+                let auto_hide_edge = self.config.auto_hide_edge;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.auto_hide_edge_title,
+                    tr.auto_hide_edge_sub,
+                    auto_hide_edge,
+                    WidgetAction::ToggleAutoHideEdge,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let keep_expanded = self.config.keep_expanded;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.keep_expanded_title,
+                    tr.keep_expanded_sub,
+                    keep_expanded,
+                    WidgetAction::ToggleKeepExpanded,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let magnetic_snap = self.config.magnetic_snap;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.magnetic_snap_title,
+                    tr.magnetic_snap_sub,
+                    magnetic_snap,
+                    WidgetAction::ToggleMagneticSnap,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 let sys_huds = self.config.show_system_huds;
                 y = self.draw_toggle_row(
                     r,
@@ -7307,6 +8255,9 @@ impl UiState {
         crisp: bool,
     ) -> f32 {
         let h = 48.0;
+        if y + h <= view_y || y >= view_y + view_h {
+            return y + h + 8.0;
+        }
         r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
         let auto_w = (r.measure_text_width(auto_label, family, 11.0 * fscale, 600) + 18.0).max(48.0);
         let right_reserved = 86.0 + auto_w + 18.0;
@@ -7706,17 +8657,20 @@ impl UiState {
         crisp: bool,
     ) -> f32 {
         let h = 48.0;
+        if y + h <= view_y || y >= view_y + view_h {
+            return y + h + 8.0;
+        }
         r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
 
         // Measure total pills width first so they NEVER wrap!
-        let mut widths: Vec<f32> = Vec::with_capacity(pills.len());
+        let mut widths = [0.0f32; 8];
         let mut total_pw = 0.0f32;
-        for (lbl, _, _) in pills {
+        for (i, (lbl, _, _)) in pills.iter().take(widths.len()).enumerate() {
             let pw = (r.measure_text_width(lbl, family, 11.0 * fscale, 600) + 18.0).max(40.0);
-            widths.push(pw);
+            widths[i] = pw;
             total_pw += pw;
         }
-        total_pw += (pills.len().saturating_sub(1) as f32) * 5.0;
+        total_pw += (pills.len().min(widths.len()).saturating_sub(1) as f32) * 5.0;
 
         let label_w = (w - total_pw - 26.0).max(110.0);
         r.draw_text(
@@ -7826,6 +8780,9 @@ impl UiState {
         crisp: bool,
     ) -> f32 {
         let h = 48.0;
+        if y + h <= view_y || y >= view_y + view_h {
+            return y + h + 8.0;
+        }
         r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
 
         // 3 clean presets rendered in their own font: native Segoe Var + embedded Inter & Plus Jakarta Sans (SIL OFL)
@@ -7956,6 +8913,9 @@ impl UiState {
         crisp: bool,
     ) -> f32 {
         let h = 48.0;
+        if y + h <= view_y || y >= view_y + view_h {
+            return y + h + 8.0;
+        }
         r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
         r.draw_text(
             title,
@@ -8044,6 +9004,9 @@ impl UiState {
         crisp: bool,
     ) -> f32 {
         let h = 48.0;
+        if y + h <= view_y || y >= view_y + view_h {
+            return y + h + 8.0;
+        }
         r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
         r.draw_text(
             title,
@@ -8141,23 +9104,33 @@ impl UiState {
             },
         );
 
-        let blink = (SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            / 500)
-            .is_multiple_of(2);
         let text = if focused {
+            let blink = (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                / 500)
+                .is_multiple_of(2);
             if blink {
                 format!("{}|", self.edit_buffer)
             } else {
                 self.edit_buffer.clone()
             }
         } else {
-            self.read_field_text(field)
+            let val = self.read_field_text(field);
+            if field == FieldId::SpotifyClientId && val.is_empty() {
+                "Client ID".to_string()
+            } else {
+                val
+            }
         };
 
         let unit_w = if unit.is_empty() { 0.0 } else { 20.0 };
+        let align = if field == FieldId::SpotifyClientId {
+            TextAlign::Left
+        } else {
+            TextAlign::Right
+        };
         r.draw_text(
             &text,
             rect.x + 8.0,
@@ -8168,7 +9141,7 @@ impl UiState {
             12.0 * fscale,
             600,
             Rgba::new(1.0, 1.0, 1.0, 0.98),
-            TextAlign::Right,
+            align,
             crisp,
         );
         if !unit.is_empty() {
@@ -8295,25 +9268,23 @@ fn draw_wavy_progress(
             let amp = 2.6f32;
             let freq = 0.28f32;
             let step = 3.0f32;
-            let mut x0 = rect.x;
-            let mut y0 = mid_y;
-            while x0 < rect.x + fill_w {
-                let x1 = (x0 + step).min(rect.x + fill_w);
-                let env0 = ((x0 - rect.x) / 8.0)
-                    .min((rect.x + fill_w - x0) / 8.0)
+            let mut pts = [(0.0f32, 0.0f32); 180];
+            let mut n = 0usize;
+            let end_x = rect.x + fill_w;
+            let mut x = rect.x;
+            loop {
+                let env = ((x - rect.x) / 8.0)
+                    .min((end_x - x) / 8.0)
                     .clamp(0.0, 1.0);
-                let env1 = ((x1 - rect.x) / 8.0)
-                    .min((rect.x + fill_w - x1) / 8.0)
-                    .clamp(0.0, 1.0);
-                let py0 = mid_y + (x0 * freq - phase).sin() * amp * env0;
-                let py1 = mid_y + (x1 * freq - phase).sin() * amp * env1;
-                if x0 == rect.x {
-                    y0 = py0;
+                let py = mid_y + (x * freq - phase).sin() * amp * env;
+                pts[n] = (x, py);
+                n += 1;
+                if x >= end_x || n >= pts.len() {
+                    break;
                 }
-                r.draw_line(x0, y0, x1, py1, 2.8, accent);
-                x0 = x1;
-                y0 = py1;
+                x = (x + step).min(end_x);
             }
+            r.draw_polyline(&pts[..n], 2.8, accent);
         } else {
             r.fill_rounded_rect(rect.x, mid_y - rail_h * 0.5, fill_w, rail_h, 2.2, accent);
         }
@@ -8384,6 +9355,67 @@ fn draw_lock_icon(r: &NativeRenderer, cx: f32, cy: f32, locked: bool, color: Rgb
     r.draw_line(cx - 1.2, cy - 5.2, cx + 1.2, cy - 5.2, 1.45, color);
     r.draw_line(cx + 1.2, cy - 5.2, cx + 2.6, cy - 3.6, 1.45, color);
     r.draw_line(cx + 2.6, cy - 3.6, cx + 2.6, sh_y, 1.45, color);
+}
+
+fn draw_pin_icon(r: &NativeRenderer, cx: f32, cy: f32, pinned: bool, color: Rgba) {
+    // Minimalist thumbtack / pushpin icon
+    let head_r = if pinned { 3.2 } else { 2.7 };
+    r.fill_rounded_rect(cx - head_r, cy - 5.0, head_r * 2.0, 2.2, 1.1, color);
+    r.fill_rounded_rect(cx - 2.2, cy - 2.8, 4.4, 3.4, 1.0, color);
+    r.fill_rounded_rect(cx - 4.4, cy + 0.4, 8.8, 1.8, 0.9, color);
+    r.draw_line(cx, cy + 2.2, cx, cy + 5.8, 1.5, color);
+}
+
+fn draw_shuffle_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Two crossing shuffle paths with small right arrowheads
+    r.draw_line(cx - 5.2, cy + 2.8, cx - 1.6, cy + 2.8, 1.4, color);
+    r.draw_line(cx - 1.6, cy + 2.8, cx + 1.8, cy - 2.8, 1.4, color);
+    r.draw_line(cx + 1.8, cy - 2.8, cx + 5.0, cy - 2.8, 1.4, color);
+    r.fill_triangle((cx + 3.4, cy - 4.8), (cx + 3.4, cy - 0.8), (cx + 6.0, cy - 2.8), color);
+
+    r.draw_line(cx - 5.2, cy - 2.8, cx - 1.6, cy - 2.8, 1.4, color);
+    r.draw_line(cx - 1.6, cy - 2.8, cx + 1.8, cy + 2.8, 1.4, color);
+    r.draw_line(cx + 1.8, cy + 2.8, cx + 5.0, cy + 2.8, 1.4, color);
+    r.fill_triangle((cx + 3.4, cy + 0.8), (cx + 3.4, cy + 4.8), (cx + 6.0, cy + 2.8), color);
+}
+
+fn draw_repeat_icon(r: &NativeRenderer, cx: f32, cy: f32, mode: u8, color: Rgba) {
+    // Top loop left -> right with arrowhead, bottom loop right -> left with arrowhead
+    r.draw_line(cx - 4.8, cy - 0.8, cx - 4.8, cy - 3.2, 1.4, color);
+    r.draw_line(cx - 4.8, cy - 3.2, cx + 3.8, cy - 3.2, 1.4, color);
+    r.fill_triangle((cx + 2.4, cy - 5.2), (cx + 2.4, cy - 1.2), (cx + 5.2, cy - 3.2), color);
+
+    r.draw_line(cx + 4.8, cy + 0.8, cx + 4.8, cy + 3.2, 1.4, color);
+    r.draw_line(cx + 4.8, cy + 3.2, cx - 3.8, cy + 3.2, 1.4, color);
+    r.fill_triangle((cx - 2.4, cy + 1.2), (cx - 2.4, cy + 5.2), (cx - 5.2, cy + 3.2), color);
+
+    if mode == 2 {
+        // Subtle "1" bar in center for Repeat Track
+        r.draw_line(cx, cy - 1.6, cx, cy + 1.8, 1.5, color);
+    }
+}
+
+fn draw_heart_icon(r: &NativeRenderer, cx: f32, cy: f32, filled: bool, color: Rgba) {
+    if filled {
+        r.fill_circle(cx - 2.8, cy - 1.6, 3.1, color);
+        r.fill_circle(cx + 2.8, cy - 1.6, 3.1, color);
+        r.fill_triangle(
+            (cx - 5.6, cy - 0.5),
+            (cx + 5.6, cy - 0.5),
+            (cx, cy + 5.6),
+            color,
+        );
+    } else {
+        // Crisp outline heart
+        r.draw_line(cx, cy - 1.8, cx - 2.0, cy - 4.0, 1.5, color);
+        r.draw_line(cx - 2.0, cy - 4.0, cx - 4.6, cy - 3.6, 1.5, color);
+        r.draw_line(cx - 4.6, cy - 3.6, cx - 5.6, cy - 1.0, 1.5, color);
+        r.draw_line(cx - 5.6, cy - 1.0, cx, cy + 5.0, 1.5, color);
+        r.draw_line(cx, cy - 1.8, cx + 2.0, cy - 4.0, 1.5, color);
+        r.draw_line(cx + 2.0, cy - 4.0, cx + 4.6, cy - 3.6, 1.5, color);
+        r.draw_line(cx + 4.6, cy - 3.6, cx + 5.6, cy - 1.0, 1.5, color);
+        r.draw_line(cx + 5.6, cy - 1.0, cx, cy + 5.0, 1.5, color);
+    }
 }
 
 fn draw_folder_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
@@ -8587,14 +9619,30 @@ fn format_clock_now(is24h: bool) -> String {
     }
 }
 
-fn format_duration(secs: f64) -> String {
-    if !secs.is_finite() || secs < 0.0 {
-        return "0:00".to_string();
-    }
-    let total = secs.floor() as u64;
+fn hash_measure_sig(text: &str, family: &str, size: f32, weight: u16) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    0xffu8.hash(&mut h);
+    family.hash(&mut h);
+    (size * 10.0).round().to_bits().hash(&mut h);
+    weight.hash(&mut h);
+    h.finish()
+}
+
+fn format_duration_buf(secs: f64, buf: &mut [u8; 16]) -> &str {
+    use std::io::Write;
+    let total = if !secs.is_finite() || secs < 0.0 {
+        0u64
+    } else {
+        secs.floor() as u64
+    };
     let m = total / 60;
     let s = total % 60;
-    format!("{m}:{s:02}")
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    let _ = write!(cur, "{m}:{s:02}");
+    let len = cur.position() as usize;
+    std::str::from_utf8(&buf[..len]).unwrap_or("0:00")
 }
 
 /// Smooth Apple Music-style ping-pong horizontal scroll offset (pause -> glide left -> pause -> glide back).
@@ -8843,6 +9891,12 @@ fn wrap_lyric_for_align<'a>(
 /// - Applies Chromium's `kOrphansPenalty` (`12_000`) to prevent stranding a lonely 1-word orphan
 /// - Prefers natural musical breaks after `,` / `;` / `!` / `?` or before `(`
 /// - Runs ONCE per sentence change and caches pre-measured widths -> ZERO per-frame DirectWrite allocs!
+fn measure_space_width(r: &mut NativeRenderer, family: &str, size: f32, weight: u16) -> f32 {
+    (r.measure_text_width("a a", family, size, weight)
+        - r.measure_text_width("aa", family, size, weight))
+    .max(size * 0.24)
+}
+
 fn score_wrap_lyric_dp(
     r: &mut NativeRenderer,
     text: &str,
@@ -8851,6 +9905,21 @@ fn score_wrap_lyric_dp(
     family: &str,
     size: f32,
     weight: u16,
+) -> WrappedBlock {
+    let sp = measure_space_width(r, family, size, weight);
+    score_wrap_lyric_dp_with_space(r, text, max_col_w, max_fit_w, family, size, weight, sp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn score_wrap_lyric_dp_with_space(
+    r: &mut NativeRenderer,
+    text: &str,
+    max_col_w: f32,
+    max_fit_w: f32,
+    family: &str,
+    size: f32,
+    weight: u16,
+    sp: f32,
 ) -> WrappedBlock {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -8891,10 +9960,6 @@ fn score_wrap_lyric_dp(
         };
     }
 
-    // Measure individual word widths once + space advance
-    let sp = (r.measure_text_width("a a", family, size, weight)
-        - r.measure_text_width("aa", family, size, weight))
-    .max(size * 0.24);
     let mut ww: Vec<f32> = Vec::with_capacity(m);
     for &w in &words {
         ww.push(r.measure_text_width(w, family, size, weight));
@@ -8915,24 +9980,25 @@ fn score_wrap_lyric_dp(
     };
 
     let total_w = span_w(0, m);
+    let stride = m + 1;
+    let max_k = 4.min(m).max(2);
+    let mut dp = vec![f32::INFINITY; (max_k + 1) * stride];
+    let mut prev = vec![0usize; (max_k + 1) * stride];
 
-    // Chromium ScoreLineBreaker + ParagraphLineBreaker DP solver for `n_lines`:
-    // Try `n_lines = 2` FIRST, then `3`, then `4` — picking the SMALLEST `n_lines` whose actual
-    // DirectWrite-measured sub-lines fit `<= max_col_w + 3.0`! That guarantees medium 45-85 char
-    // sentences ALWAYS render on 2 balanced lines instead of splitting into 3 short lines!
-    let run_dp = |n_lines: usize| -> Vec<(usize, usize)> {
+    let mut run_dp = |n_lines: usize| -> Vec<(usize, usize)> {
         let target_w = (total_w / n_lines as f32).clamp(max_col_w * 0.45, max_col_w);
-        let mut dp = vec![vec![f32::INFINITY; m + 1]; n_lines + 1];
-        let mut prev = vec![vec![0usize; m + 1]; n_lines + 1];
-        dp[0][0] = 0.0;
+        dp[..(n_lines + 1) * stride].fill(f32::INFINITY);
+        dp[0] = 0.0;
 
         for k in 1..=n_lines {
+            let row = k * stride;
+            let prev_row = (k - 1) * stride;
             for j in k..=m {
                 if k == n_lines && j != m {
                     continue;
                 }
                 for i in (k - 1)..j {
-                    let base = dp[k - 1][i];
+                    let base = dp[prev_row + i];
                     if !base.is_finite() {
                         continue;
                     }
@@ -8942,14 +10008,11 @@ fn score_wrap_lyric_dp(
                         let over = lw - max_col_w;
                         penalty += 50_000.0 + over * over * 50.0;
                     }
-                    // Squared raggedness: equalizes line widths tightly!
                     let diff = target_w - lw;
                     penalty += diff * diff;
-                    // Chromium kOrphansPenalty: avoid stranding a single short word on the final line
                     if k == n_lines && j == m && (j - i) == 1 && m >= 4 && lw < target_w * 0.48 {
                         penalty += 12_000.0;
                     }
-                    // Natural phrasing bonus for breaks right after punctuation or before parentheticals
                     if j < m {
                         let last_ch = words[j - 1].chars().last().unwrap_or('\0');
                         let next_ch = words[j].chars().next().unwrap_or('\0');
@@ -8958,9 +10021,9 @@ fn score_wrap_lyric_dp(
                         }
                     }
                     let total = base + penalty;
-                    if total < dp[k][j] {
-                        dp[k][j] = total;
-                        prev[k][j] = i;
+                    if total < dp[row + j] {
+                        dp[row + j] = total;
+                        prev[row + j] = i;
                     }
                 }
             }
@@ -8969,7 +10032,7 @@ fn score_wrap_lyric_dp(
         let mut bounds: Vec<(usize, usize)> = Vec::with_capacity(n_lines);
         let mut cur = m;
         for k in (1..=n_lines).rev() {
-            let start = prev[k][cur];
+            let start = prev[k * stride + cur];
             bounds.push((start, cur));
             cur = start;
         }
@@ -8977,7 +10040,6 @@ fn score_wrap_lyric_dp(
         bounds
     };
 
-    let max_k = 4.min(m).max(2);
     let mut lines: Vec<String> = Vec::new();
     let mut widths: Vec<f32> = Vec::new();
     let mut widest = 0.0f32;
@@ -9068,51 +10130,93 @@ fn draw_wrapped_block(
     if count == 1 {
         draw_line(r, &block.lines[0], block.widths[0], y, h);
     } else {
-        let line_h = (sz * 1.15).max(12.0);
+        let line_h = (sz * 1.26).max(13.5);
         let top = y + (h - line_h * count as f32) * 0.5;
         for (i, (line, &lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
-            draw_line(r, line, lw, top + line_h * i as f32, line_h);
+            // Give 4 DIP extra vertical headroom so D2D1_DRAW_TEXT_OPTIONS_CLIP never slices descenders/diacritics
+            draw_line(r, line, lw, top + line_h * i as f32 - 2.0, line_h + 4.0);
         }
     }
 }
 
-/// Draws a lyric line aligned Left / Center / Right that automatically wraps into 1, 2, or 3
-/// sub-lines whenever it exceeds `wrap_w`, and gently auto-fits if any sub-line exceeds
-/// `fit_w` — guaranteeing ZERO "..." truncation and sleek compact pill width!
+/// Draws a sequential line-by-line karaoke highlight overlay across a wrapped lyric block:
+/// sweeps sub-line 0 left-to-right from 0%→100% FIRST, then sub-line 1, then sub-line 2...
 #[allow(clippy::too_many_arguments)]
-fn draw_lyric_wrapped(
+fn draw_wrapped_block_karaoke(
     r: &mut NativeRenderer,
-    text: &str,
+    block: &WrappedBlock,
     x: f32,
     y: f32,
     w: f32,
-    wrap_w: f32,
-    fit_w: f32,
     h: f32,
     family: &str,
-    size: f32,
     weight: u16,
     color: Rgba,
     align: TextAlign,
     crisp: bool,
+    progress: f32,
 ) {
-    if text.is_empty() || w <= 2.0 || color.a <= 0.01 {
+    let count = block.lines.len();
+    if count == 0 || w <= 2.0 || color.a <= 0.01 {
         return;
     }
-    let draw_untrimmed = |r: &mut NativeRenderer, line: &str, dy: f32, dh: f32, sz: f32| {
-        let lw = r.measure_text_width(line, family, sz, weight).ceil();
-        let box_w = w.max(lw + 16.0);
+    let sz = block.fit_sz;
+    let total_w: f32 = block
+        .widths
+        .iter()
+        .copied()
+        .map(|lw| lw.min(w).max(1.0))
+        .sum();
+    if total_w <= 1.0 {
+        return;
+    }
+    let mut rem = total_w * progress.clamp(0.0, 1.0);
+    let line_h = if count == 1 {
+        h
+    } else {
+        (sz * 1.26).max(13.5)
+    };
+    let top = if count == 1 {
+        y
+    } else {
+        y + (h - line_h * count as f32) * 0.5
+    };
+
+    for (i, (line, &raw_lw)) in block.lines.iter().zip(block.widths.iter()).enumerate() {
+        let lw = raw_lw.min(w).max(1.0);
+        let sub_lit = rem.clamp(0.0, lw);
+        rem = (rem - lw).max(0.0);
+        if sub_lit <= 0.5 {
+            break;
+        }
+        let dy = if count == 1 {
+            y
+        } else {
+            top + line_h * i as f32
+        };
+        let box_w = w.max(raw_lw + 16.0);
         let draw_x = match align {
             TextAlign::Left => x,
             TextAlign::Right => x + w - box_w,
             TextAlign::Center => x - (box_w - w) * 0.5,
         };
+        let line_left = match align {
+            TextAlign::Left => x,
+            TextAlign::Right => x + (w - lw).max(0.0),
+            TextAlign::Center => x + ((w - lw) * 0.5).max(0.0),
+        };
+        let (clip_y, clip_h, text_y, text_h) = if count == 1 {
+            (dy + 1.0, (line_h - 2.0).max(1.0), dy, line_h)
+        } else {
+            (dy - 2.0, line_h + 4.0, dy - 2.0, line_h + 4.0)
+        };
+        r.push_rect_clip(line_left, clip_y, sub_lit, clip_h);
         r.draw_text(
             line,
             draw_x,
-            dy,
+            text_y,
             box_w,
-            dh,
+            text_h,
             family,
             sz,
             weight,
@@ -9120,41 +10224,163 @@ fn draw_lyric_wrapped(
             align,
             crisp,
         );
-    };
-
-    let max_fit = fit_w.max(w).max(20.0);
-    let (parts, count) = wrap_lyric_for_align(
-        r,
-        text,
-        wrap_w.min(max_fit - 2.0),
-        family,
-        size,
-        weight,
-        align,
-    );
-    if count == 0 {
-        return;
+        r.pop_rect_clip();
     }
+}
+
+fn restyle_wrapped_block(
+    r: &mut NativeRenderer,
+    mut block: WrappedBlock,
+    max_fit_w: f32,
+    family: &str,
+    render_size: f32,
+    render_weight: u16,
+) -> WrappedBlock {
+    if block.lines.is_empty() {
+        return block;
+    }
+    let max_fit = max_fit_w.max(20.0);
+    let mut widths = Vec::with_capacity(block.lines.len());
     let mut widest = 0.0f32;
-    for part in parts.iter().take(count) {
-        let pw = r.measure_text_width(part, family, size, weight);
+    for line in &block.lines {
+        let pw = r
+            .measure_text_width(line, family, render_size, render_weight)
+            .ceil();
         if pw > widest {
             widest = pw;
         }
+        widths.push(pw);
     }
-    let fit_sz = if widest > max_fit - 2.0 {
-        (size * ((max_fit - 2.0) / widest)).clamp(9.0, size)
+    let fit_sz = if widest > max_fit - 2.0 && widest > 1.0 {
+        (render_size * ((max_fit - 2.0) / widest)).clamp(9.0, render_size)
     } else {
-        size
+        render_size
     };
-    if count == 1 {
-        draw_untrimmed(r, parts[0], y, h, fit_sz);
-    } else {
-        let line_h = (fit_sz * 1.15).max(12.0);
-        let top = y + (h - line_h * count as f32) * 0.5;
-        for (i, part) in parts.iter().take(count).enumerate() {
-            draw_untrimmed(r, part, top + line_h * i as f32, line_h, fit_sz);
+    if (fit_sz - render_size).abs() > 0.05 {
+        for (line, slot) in block.lines.iter().zip(widths.iter_mut()) {
+            *slot = r
+                .measure_text_width(line, family, fit_sz, render_weight)
+                .ceil();
         }
+    }
+    block.widths = widths;
+    block.fit_sz = fit_sz;
+    block
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wrap_lyric_to_block_with_layout(
+    r: &mut NativeRenderer,
+    text: &str,
+    max_w: f32,
+    family: &str,
+    layout_size: f32,
+    layout_weight: u16,
+    render_size: f32,
+    render_weight: u16,
+    align: TextAlign,
+) -> WrappedBlock {
+    if text.trim().is_empty() || max_w <= 2.0 {
+        return WrappedBlock::default();
+    }
+    let max_fit = max_w.max(20.0);
+    let (parts, count) = wrap_lyric_for_align(
+        r,
+        text,
+        (max_fit - 2.0).max(20.0),
+        family,
+        layout_size,
+        layout_weight,
+        align,
+    );
+    if count == 0 {
+        return WrappedBlock::default();
+    }
+    let block = WrappedBlock {
+        lines: parts.iter().take(count).map(|s| (*s).to_string()).collect(),
+        widths: Vec::new(),
+        fit_sz: render_size,
+    };
+    restyle_wrapped_block(r, block, max_fit, family, render_size, render_weight)
+}
+
+fn wrap_lyric_to_block(
+    r: &mut NativeRenderer,
+    text: &str,
+    max_w: f32,
+    family: &str,
+    size: f32,
+    weight: u16,
+    align: TextAlign,
+) -> WrappedBlock {
+    wrap_lyric_to_block_with_layout(r, text, max_w, family, size, weight, size, weight, align)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MagneticSnapResult {
+    pub left: f32,
+    pub top: f32,
+    pub preset: Option<&'static str>,
+}
+
+/// Magnetically snaps a dragged capsule `(left, top, w, h)` in monitor-relative DIPs to canonical
+/// anchor points (top-center, top-left, top-right, taskbar-left, bottom work-area/center/edges)
+/// whenever within `threshold` DIPs.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn compute_magnetic_snap(
+    left: f32,
+    top: f32,
+    w: f32,
+    h: f32,
+    mon_w: f32,
+    mon_h: f32,
+    work_bottom: f32,
+    notch_mode: bool,
+    threshold: f32,
+) -> MagneticSnapResult {
+    let left_edge = 12.0f32;
+    let center_x = ((mon_w - w) * 0.5).max(4.0);
+    let right_edge = (mon_w - w - 12.0).max(4.0);
+
+    let h_targets: [(u8, f32); 3] = [(0, left_edge), (1, center_x), (2, right_edge)];
+    let mut best_h: Option<(u8, f32, f32)> = None;
+    for (idx, tx) in h_targets {
+        let d = (left - tx).abs();
+        if d <= threshold && best_h.is_none_or(|(_, _, bd)| d < bd) {
+            best_h = Some((idx, tx, d));
+        }
+    }
+
+    let top_edge = if notch_mode { 0.0f32 } else { 10.0f32 };
+    let tb_h = (mon_h - work_bottom).max(48.0);
+    let tb_top = (mon_h - tb_h).max(0.0);
+    let tb_pill_top = (tb_top + (tb_h - h) * 0.5).clamp(4.0, (mon_h - h - 2.0).max(4.0));
+    let work_pill_top = (work_bottom - h - 8.0).clamp(4.0, (mon_h - h - 4.0).max(4.0));
+
+    let v_targets: [(u8, f32); 3] = [(0, top_edge), (1, tb_pill_top), (2, work_pill_top)];
+    let mut best_v: Option<(u8, f32, f32)> = None;
+    for (idx, ty) in v_targets {
+        let d = (top - ty).abs();
+        if d <= threshold && best_v.is_none_or(|(_, _, bd)| d < bd) {
+            best_v = Some((idx, ty, d));
+        }
+    }
+
+    let snapped_left = best_h.map(|(_, tx, _)| tx).unwrap_or(left);
+    let snapped_top = best_v.map(|(_, ty, _)| ty).unwrap_or(top);
+    let preset = match (best_h.map(|x| x.0), best_v.map(|y| y.0)) {
+        (Some(1), Some(0)) => Some("top-center"),
+        (Some(0), Some(0)) => Some("top-left"),
+        (Some(2), Some(0)) => Some("top-right"),
+        (Some(0), Some(1)) => Some("taskbar-left"),
+        _ => None,
+    };
+
+    MagneticSnapResult {
+        left: snapped_left,
+        top: snapped_top,
+        preset,
     }
 }
 
@@ -9376,6 +10602,7 @@ mod tests {
             tab_index: Some(0),
             tab_title: "Nếu Những Tiếc Nuối - YouTube Music".to_string(),
             video_id: Some("e5Td3zrVdX4".to_string()),
+            is_spotify_web: false,
         });
         assert_eq!(
             ui.active_song_offset_key().as_deref(),
@@ -9389,5 +10616,294 @@ mod tests {
         // Switching to the Official Audio cut (different videoId) uses its own 0.0s per-song offset!
         ui.media.browser_tab_hint.as_mut().unwrap().video_id = Some("AAAAAAAAAAA".to_string());
         assert!((ui.effective_lyrics_offset() - 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn file_drop_shelf_height_stays_above_render_threshold_and_auto_collapses_unhovered() {
+        let cfg = AppConfig {
+            scale: 0.85,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw.clone());
+        let fx = ui.on_files_dropped(vec!["C:\\tmp\\report.pdf".to_string()]);
+        assert!(!fx.is_empty());
+        assert!(ui.expanded);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
+        assert!(ui.collapse_at.is_some()); // unhovered drop schedules graceful collapse
+        let (_tw, th, _tr) = ui.target_size();
+        assert!(th > 90.0 * 0.85 + 20.0);
+
+        // Empty/whitespace drop does not trap the pill expanded
+        let mut ui2 = UiState::new(AppConfig::default(), hw);
+        assert!(ui2.on_files_dropped(vec!["   ".to_string()]).is_empty());
+        assert!(!ui2.expanded);
+    }
+
+    #[test]
+    fn auto_hide_edge_tucks_to_slim_lip_and_widens_hover_trigger() {
+        let cfg = AppConfig {
+            auto_hide_edge: true,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.set_anchor(false, 1);
+        assert!(ui.is_edge_tucked());
+        let (tw, th, _tr) = ui.target_size();
+        assert!((th - 4.5).abs() < 0.01);
+        ui.capsule_rect = RectF {
+            x: ui.target_x(tw),
+            y: ui.capsule_y(th),
+            w: tw,
+            h: th,
+        };
+        assert!(ui.capsule_rect.y <= 2.5);
+        let hit = ui.hover_hit_rect();
+        assert!(hit.y <= 0.1 && hit.h >= 14.0 && hit.w >= 140.0);
+
+        ui.media.has_session = true;
+        ui.on_hover_enter();
+        // With hover_open_delay_ms > 0, Island stays tucked until expanded (skipping compact pill)
+        assert!(ui.is_edge_tucked());
+        ui.expanded = true;
+        assert!(!ui.is_edge_tucked());
+        // Once revealed (e.g. expanded at y=12, h=164), top-edge cursor (y=4) MUST stay inside hover_hit_rect
+        // so holding the cursor at the top monitor bezel never oscillates open/closed!
+        ui.capsule_rect = RectF {
+            x: ui.target_x(210.0),
+            y: 12.0,
+            w: 210.0,
+            h: 36.0,
+        };
+        let revealed_hit = ui.hover_hit_rect();
+        assert!(revealed_hit.y <= 0.1);
+        assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 4.0));
+        assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 30.0));
+        assert!(!revealed_hit.contains(ui.capsule_rect.x + 105.0, 56.0));
+    }
+
+    #[test]
+    fn auto_hide_edge_skips_idle_rustamic_pill() {
+        let cfg = AppConfig {
+            auto_hide_edge: true,
+            instant_collapse: true,
+            show_clock: false,
+            show_battery: false,
+            show_sys_stats: false,
+            show_media_in_idle: false,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.set_anchor(false, 1);
+        // Stays tucked on hover until expanded, even when media is active
+        ui.on_hover_enter();
+        assert!(ui.is_edge_tucked());
+        ui.media.has_session = true;
+        assert!(ui.is_edge_tucked());
+        ui.media.has_session = false;
+        ui.expanded = true;
+        assert!(!ui.is_edge_tucked());
+        // Collapsing tucks straight back to top edge without lingering on any compact pill
+        ui.on_hover_leave();
+        assert!(!ui.expanded);
+        assert!(ui.is_edge_tucked());
+
+        // When auto_hide_edge is off and nothing is shown in idle, target_size() is a clean circle
+        ui.config.auto_hide_edge = false;
+        let (cw, ch, cr) = ui.target_size();
+        assert!((cw - ch).abs() < 0.01);
+        assert!((cr - ch * 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn magnetic_snap_clicks_to_canonical_anchors_and_edges() {
+        let top_c = compute_magnetic_snap(855.0, 18.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
+        assert_eq!(top_c.preset, Some("top-center"));
+        assert!((top_c.left - 860.0).abs() < 0.01);
+        assert!((top_c.top - 10.0).abs() < 0.01);
+
+        let tb_l = compute_magnetic_snap(18.0, 1044.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
+        assert_eq!(tb_l.preset, Some("taskbar-left"));
+        assert!((tb_l.left - 12.0).abs() < 0.01);
+
+        let free = compute_magnetic_snap(420.0, 360.0, 200.0, 36.0, 1920.0, 1080.0, 1032.0, false, 24.0);
+        assert_eq!(free.preset, None);
+        assert!((free.left - 420.0).abs() < 0.01);
+        assert!((free.top - 360.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn keep_expanded_prevents_auto_collapse_on_leave_and_tick() {
+        let cfg = AppConfig {
+            keep_expanded: true,
+            instant_collapse: true,
+            auto_collapse_ms: 500,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        assert!(ui.expanded);
+        ui.on_hover_enter();
+        ui.on_hover_leave();
+        assert!(ui.expanded);
+        ui.collapse_at = Some(Instant::now() - std::time::Duration::from_secs(1));
+        ui.tick(1.0 / 60.0);
+        assert!(ui.expanded);
+    }
+
+    #[test]
+    fn two_subline_compact_lyric_pill_has_descender_clearance() {
+        let cfg = AppConfig {
+            show_lyrics: true,
+            lyrics_idle_lines: 1,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.media.has_session = true;
+        ui.media.is_playing = true;
+        ui.media.title = "Song".to_string();
+        ui.media.artist = "Artist".to_string();
+        ui.lyrics.track_key = "Song|Artist".to_string();
+        ui.lyrics.status = LyricStatus::Ready;
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 1.0,
+            text: "Nếu lời nói mày không thể giữ thì còn giá trị gì lời thề?".to_string(),
+        });
+        ui.lyric_is_real = true;
+        ui.lyric_active_sublines = 2;
+        let (_w, h, _r) = ui.target_size();
+        // 2 * 16.128 + 22.0 = ~54 DIP (ample room for Vietnamese descenders & dot-below diacritics)
+        assert!(h >= 52.0, "expected >= 52.0 DIP for 2-subline lyric pill, got {h}");
+    }
+
+    #[test]
+    fn focus_timer_custom_duration_clamps_and_emits_completion_effect() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Focus;
+        ui.widgets.push(HitItem {
+            rect: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+            },
+            action: WidgetAction::FocusAdjustMinutes(5),
+        });
+        let fx = ui.on_mouse_down(5.0, 5.0);
+        assert_eq!(ui.focus_total_secs, 30 * 60);
+        assert_eq!(ui.config.focus_default_mins, 30);
+        assert!(fx.0.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+
+        // Clamp upper bound at 180 minutes
+        ui.widgets.push(HitItem {
+            rect: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+            },
+            action: WidgetAction::FocusAdjustMinutes(200),
+        });
+        let _ = ui.on_mouse_down(5.0, 5.0);
+        assert_eq!(ui.focus_total_secs, 180 * 60);
+
+        // Completion emits FocusTimerCompleted
+        ui.focus_running = true;
+        ui.focus_rem_secs = 1;
+        ui.focus_last_tick = Instant::now() - std::time::Duration::from_secs(2);
+        let tick_fx = ui.tick(0.016);
+        assert!(!ui.focus_running);
+        assert!(tick_fx
+            .iter()
+            .any(|e| matches!(e, UiEffect::FocusTimerCompleted)));
+    }
+
+    #[test]
+    fn second_order_hover_spring_eases_in_softly_and_settles() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let (w0, h0, r0) = ui.target_size();
+        ui.cur_w = w0;
+        ui.cur_h = h0;
+        ui.cur_r = r0;
+        ui.cur_x = ui.target_x(w0);
+
+        // Hovering triggers gentle tactile anticipation swell before full expand
+        ui.on_hover_enter();
+        let (hw_t, hh_t, _) = ui.target_size();
+        assert!(hw_t > w0 && hw_t < w0 + 20.0);
+        assert!(hh_t > h0 && hh_t < h0 + 6.0);
+
+        // Expanding uses 2nd-order ease-in: frame 1 at 16ms moves gently (< 12% of total delta)
+        ui.expanded = true;
+        let (tw, _, _) = ui.target_size();
+        let total_dw = (tw - w0).abs();
+        let _ = ui.tick(0.016);
+        let frame1_dw = (ui.cur_w - w0).abs();
+        assert!(
+            frame1_dw < total_dw * 0.12,
+            "Frame 1 should ease in softly: {frame1_dw} vs {total_dw}"
+        );
+        assert!(ui.is_spring_moving());
+
+        // Settles cleanly within 1.2s
+        for _ in 0..75 {
+            let _ = ui.tick(0.016);
+        }
+        assert!(!ui.is_spring_moving());
     }
 }

@@ -17,7 +17,8 @@ use windows::Win32::Media::Audio::{
     DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -120,26 +121,37 @@ fn read_device_id(device: &IMMDevice) -> String {
     unsafe { guard.0.to_string().unwrap_or_default() }
 }
 
-fn read_friendly_name(device: &IMMDevice) -> String {
-    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
-        return String::new();
-    };
-    let Ok(prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
-        return String::new();
-    };
-    prop.to_string()
+struct ComInitGuard(bool);
+
+impl ComInitGuard {
+    unsafe fn new() -> Self {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        Self(hr.is_ok())
+    }
 }
 
-fn read_is_bluetooth(device: &IMMDevice, name: &str) -> bool {
-    if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) } {
-        if let Ok(prop) = unsafe { store.GetValue(&PKEY_DEVICE_ENUMERATOR_NAME) } {
-            let enumerator = prop.to_string().to_uppercase();
-            if enumerator.starts_with("BTH") {
-                return true;
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
             }
         }
     }
-    looks_like_bluetooth_name(name)
+}
+
+fn read_device_props(device: &IMMDevice) -> (String, bool) {
+    let Ok(store) = (unsafe { device.OpenPropertyStore(STGM_READ) }) else {
+        return (String::new(), false);
+    };
+    let name = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }
+        .map(|p| p.to_string())
+        .unwrap_or_default();
+    let is_bt = unsafe { store.GetValue(&PKEY_DEVICE_ENUMERATOR_NAME) }
+        .ok()
+        .is_some_and(|p| p.to_string().to_ascii_uppercase().starts_with("BTH"))
+        || looks_like_bluetooth_name(&name);
+    (name, is_bt)
 }
 
 pub fn looks_like_bluetooth_name(name: &str) -> bool {
@@ -183,7 +195,7 @@ fn looks_like_headphone(name: &str) -> bool {
 /// Enumerates all active audio playback (render) endpoints: speakers, headphones, monitors, Bluetooth.
 pub fn list_output_devices() -> Vec<AudioDevice> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComInitGuard::new();
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         else {
@@ -209,12 +221,11 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
             if id.is_empty() {
                 continue;
             }
-            let name = read_friendly_name(&dev);
+            let (name, is_bluetooth) = read_device_props(&dev);
             if name.is_empty() {
                 continue;
             }
             let is_default = !default_id.is_empty() && id == default_id;
-            let is_bluetooth = read_is_bluetooth(&dev, &name);
             let is_headphone = is_bluetooth || looks_like_headphone(&name);
             devices.push(AudioDevice {
                 id,
@@ -344,7 +355,7 @@ where
     F: FnOnce(&IAudioEndpointVolume) -> Result<R, String>,
 {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com = ComInitGuard::new();
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("CoCreateInstance failed: {e}"))?;
@@ -581,25 +592,58 @@ impl AudioSpectrum {
     }
 }
 
+struct FftTables {
+    hann: [f32; 64],
+    // Packed twiddles for stages len=2,4,8,16,32,64: total 1+2+4+8+16+32 = 63 entries
+    sin_t: [f32; 63],
+    cos_t: [f32; 63],
+}
+
+fn fft_tables() -> &'static FftTables {
+    static TABLES: std::sync::OnceLock<FftTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut hann = [0.0f32; 64];
+        for (i, slot) in hann.iter_mut().enumerate() {
+            *slot = 0.5 * (1.0 - ((2.0 * std::f32::consts::PI * i as f32) / 63.0).cos());
+        }
+        let mut sin_t = [0.0f32; 63];
+        let mut cos_t = [0.0f32; 63];
+        let mut off = 0usize;
+        let mut len = 2usize;
+        while len <= 64 {
+            let half = len / 2;
+            let angle = -2.0 * std::f32::consts::PI / len as f32;
+            for k in 0..half {
+                let (s, c) = (angle * k as f32).sin_cos();
+                sin_t[off + k] = s;
+                cos_t[off + k] = c;
+            }
+            off += half;
+            len <<= 1;
+        }
+        FftTables { hann, sin_t, cos_t }
+    })
+}
+
 /// Zero-allocation 64-point Radix-2 Cooley-Tukey FFT producing 5 perceptual frequency bands + beat energy.
 fn compute_5band_spectrum(samples: &[f32; 64]) -> ([f32; 5], f32) {
+    let tbl = fft_tables();
     let mut re = [0.0f32; 64];
     let mut im = [0.0f32; 64];
 
     for (i, &s) in samples.iter().enumerate() {
-        let w = 0.5 * (1.0 - ((2.0 * std::f32::consts::PI * i as f32) / 63.0).cos());
         let rev = (i as u8).reverse_bits() >> 2;
-        re[rev as usize] = s * w;
+        re[rev as usize] = s * tbl.hann[i];
     }
 
+    let mut off = 0usize;
     let mut len = 2usize;
     while len <= 64 {
         let half = len / 2;
-        let angle = -2.0 * std::f32::consts::PI / len as f32;
         for start in (0..64).step_by(len) {
             for k in 0..half {
-                let theta = angle * k as f32;
-                let (sin_t, cos_t) = theta.sin_cos();
+                let sin_t = tbl.sin_t[off + k];
+                let cos_t = tbl.cos_t[off + k];
                 let u_re = re[start + k];
                 let u_im = im[start + k];
                 let v_re = re[start + k + half] * cos_t - im[start + k + half] * sin_t;
@@ -610,6 +654,7 @@ fn compute_5band_spectrum(samples: &[f32; 64]) -> ([f32; 5], f32) {
                 im[start + k + half] = u_im - v_im;
             }
         }
+        off += half;
         len <<= 1;
     }
 
@@ -713,7 +758,29 @@ fn run_wasapi_loopback_fft(
                                     let p = data_ptr.add(k * ch * 4) as *const f32;
                                     let mut acc = 0.0f32;
                                     for c in 0..ch.min(2) {
-                                        acc += *p.add(c);
+                                        let v = *p.add(c);
+                                        if v.is_finite() {
+                                            acc += v;
+                                        }
+                                    }
+                                    acc / (ch.min(2) as f32)
+                                } else if !is_float && bits_per_sample == 32 {
+                                    let p = data_ptr.add(k * ch * 4) as *const i32;
+                                    let mut acc = 0.0f32;
+                                    for c in 0..ch.min(2) {
+                                        acc += (*p.add(c) as f32) / 2_147_483_648.0;
+                                    }
+                                    acc / (ch.min(2) as f32)
+                                } else if !is_float && bits_per_sample == 24 {
+                                    let p = data_ptr.add(k * ch * 3);
+                                    let mut acc = 0.0f32;
+                                    for c in 0..ch.min(2) {
+                                        let b = p.add(c * 3);
+                                        let raw = ((*b as i32)
+                                            | ((*b.add(1) as i32) << 8)
+                                            | ((*b.add(2) as i8 as i32) << 16))
+                                            as f32;
+                                        acc += raw / 8_388_608.0;
                                     }
                                     acc / (ch.min(2) as f32)
                                 } else if bits_per_sample == 16 {
@@ -758,8 +825,8 @@ fn run_wasapi_loopback_fft(
                     1.0
                 };
                 let mut norm_ring = [0.0f32; 64];
-                for i in 0..64 {
-                    norm_ring[i] = (ring[i] * gain).clamp(-1.0, 1.0);
+                for (i, slot) in norm_ring.iter_mut().enumerate() {
+                    *slot = (ring[(ring_idx + i) & 63] * gain).clamp(-1.0, 1.0);
                 }
                 let (raw_bands, raw_beat) = compute_5band_spectrum(&norm_ring);
                 for i in 0..5 {
@@ -841,7 +908,17 @@ unsafe fn open_loopback_capture(
     let fmt = *mix_ptr;
     let channels = fmt.nChannels;
     let bits = fmt.wBitsPerSample;
-    let is_float = fmt.wFormatTag == 3 || (fmt.wFormatTag == 0xFFFE && bits == 32);
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x0000_0003_0000_0010_8000_00AA_0038_9B71);
+    let is_float = if fmt.wFormatTag == 3 {
+        true
+    } else if fmt.wFormatTag == 0xFFFE && fmt.cbSize >= 22 {
+        // WAVEFORMATEXTENSIBLE::SubFormat sits at byte offset 24 (18B WAVEFORMATEX + 2B Samples + 4B ChannelMask)
+        let subformat = std::ptr::read_unaligned((mix_ptr as *const u8).add(24) as *const GUID);
+        subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
+    } else {
+        false
+    };
 
     let init_res = client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
@@ -857,6 +934,94 @@ unsafe fn open_loopback_capture(
     let capture: IAudioCaptureClient = client.GetService().ok()?;
     client.Start().ok()?;
     Some((client, capture, channels, bits, is_float, dev_id))
+}
+
+static FOCUS_CHIME_PLAYING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Synthesizes a 4.6-second 16-bit mono 22,050 Hz PCM WAV chime (3 warm bell strikes at 0s, 1.5s, 3.0s).
+pub fn build_focus_chime_wav() -> Vec<u8> {
+    const SAMPLE_RATE: u32 = 22_050;
+    const TOTAL_SAMPLES: usize = (SAMPLE_RATE as usize * 46) / 10; // 4.6s
+    const STRIKES: [f32; 3] = [0.0, 1.5, 3.0];
+    const HARMONICS: [(f32, f32); 4] = [
+        (523.25, 0.45), // C5
+        (659.25, 0.28), // E5
+        (783.99, 0.17), // G5
+        (1046.50, 0.10), // C6
+    ];
+
+    let data_bytes = (TOTAL_SAMPLES * 2) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    wav.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+
+    for i in 0..TOTAL_SAMPLES {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let mut acc = 0.0f32;
+        for &start in &STRIKES {
+            let local = t - start;
+            if (0.0..1.65).contains(&local) {
+                let attack = (local / 0.012).min(1.0);
+                let decay = (-local * 2.6).exp();
+                let env = attack * decay;
+                let mut tone = 0.0f32;
+                for &(freq, weight) in &HARMONICS {
+                    tone += (2.0 * std::f32::consts::PI * freq * local).sin() * weight;
+                }
+                acc += tone * env;
+            }
+        }
+        let sample = (acc * 0.34 * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
+}
+
+/// Plays the ~4.6-second focus completion bell chime asynchronously via WinMM without blocking UI.
+pub fn play_focus_complete_chime() {
+    if FOCUS_CHIME_PLAYING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("focus-chime".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn PlaySoundW(psz_sound: *const u8, hmod: *mut core::ffi::c_void, fdw_sound: u32) -> i32;
+            }
+            const SND_SYNC: u32 = 0x0000;
+            const SND_MEMORY: u32 = 0x0004;
+            const SND_NODEFAULT: u32 = 0x0002;
+            let wav = build_focus_chime_wav();
+            unsafe {
+                let _ = PlaySoundW(
+                    wav.as_ptr(),
+                    std::ptr::null_mut(),
+                    SND_MEMORY | SND_SYNC | SND_NODEFAULT,
+                );
+            }
+            FOCUS_CHIME_PLAYING.store(false, std::sync::atomic::Ordering::Release);
+        });
 }
 
 #[cfg(test)]
@@ -885,5 +1050,14 @@ mod tests {
         assert!(looks_like_bluetooth_name("AirPods Pro (Stereo)"));
         assert!(looks_like_bluetooth_name("Sony WH-1000XM5 Bluetooth"));
         assert!(!looks_like_bluetooth_name("Speakers (Realtek(R) Audio)"));
+    }
+
+    #[test]
+    fn focus_chime_wav_has_valid_header_and_duration() {
+        let wav = build_focus_chime_wav();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(&wav[36..40], b"data");
+        assert!(wav.len() > 44 + 22_050 * 2 * 4);
     }
 }

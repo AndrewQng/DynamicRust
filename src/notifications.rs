@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::VARIANT;
+use windows::core::{Interface, VARIANT};
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
@@ -21,14 +21,15 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
-    IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationRangeValuePattern, IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, TreeScope_Descendants, TreeScope_Element,
+    CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+    IUIAutomationCondition, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, ToggleState_On, TreeScope_Descendants, TreeScope_Element,
     UIA_AutomationIdPropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId,
-    UIA_NamePropertyId, UIA_RangeValuePatternId, UIA_SelectionItemPatternId,
-    UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_ValuePatternId,
+    UIA_EditControlTypeId, UIA_InvokePatternId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
+    UIA_RangeValuePatternId, UIA_SelectionItemPatternId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
@@ -412,7 +413,15 @@ impl UiaTabScanner {
     fn new() -> Option<Self> {
         unsafe {
             let uia: IUIAutomation =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                    .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                    .ok()?;
+            // Bound cross-process UIA RPC timeouts tightly so a busy browser UI thread
+            // (e.g. Chrome during Alt+Tab / tab switch) can NEVER stall for 1–20 seconds!
+            if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
+                let _ = uia2.SetConnectionTimeout(250);
+                let _ = uia2.SetTransactionTimeout(400);
+            }
             let tab_item_val = VARIANT::from(UIA_TabItemControlTypeId.0);
             let tab_item_cond = uia
                 .CreatePropertyCondition(UIA_ControlTypePropertyId, &tab_item_val)
@@ -596,9 +605,16 @@ fn scan_all_social_tabs(
 
     // Background tabs path via cached TabStrip + FindAllBuildCache (0 web DOM traversal!)
     if scan_background_uia {
+        let fg = unsafe { GetForegroundWindow() };
         if let Some(s) = scanner.as_mut() {
             s.prune_closed_windows(browser_wins);
             for &hwnd in browser_wins {
+                // Skip cross-process UIA on the actively focused browser window so we never
+                // contend with Chrome's UI thread during Alt+Tab or active typing (its active
+                // title was already inspected above via zero-IPC GetWindowTextW).
+                if hwnd == fg {
+                    continue;
+                }
                 s.scan_window_tabs(hwnd, &mut seen_brand_in_win, &mut found);
             }
         }
@@ -619,16 +635,9 @@ fn try_select_browser_tab(hwnd: HWND, brand_hint: &str) -> bool {
         let Ok(root_el) = scanner.uia.ElementFromHandle(hwnd) else {
             return false;
         };
-        let search_root = scanner.find_tab_strip_element(&root_el).unwrap_or(root_el);
-        let tabs_res = if let Some(ref req) = scanner.name_cache_req {
-            search_root.FindAllBuildCache(TreeScope_Descendants, &scanner.tab_item_cond, req)
-        } else {
-            search_root.FindAll(TreeScope_Descendants, &scanner.tab_item_cond)
-        };
-        let Ok(tabs) = tabs_res else {
+        let Some((tabs, use_cached)) = find_browser_tab_items(&scanner, &root_el) else {
             return false;
         };
-        let use_cached = scanner.name_cache_req.is_some();
         let len = tabs.Length().unwrap_or(0);
         for i in 0..len {
             let Ok(tab_el) = tabs.GetElement(i) else {
@@ -763,6 +772,8 @@ pub struct BrowserTabHint {
     /// Optional 11-char YouTube / YouTube Music video ID read from the active browser address bar
     /// (used for privacy-preserving SponsorBlock intro-offset alignment on Official MVs).
     pub video_id: Option<String>,
+    /// True when the matched browser tab is Spotify Web (`open.spotify.com`).
+    pub is_spotify_web: bool,
 }
 
 /// Extracts an 11-character YouTube / YouTube Music video ID from a browser address-bar URL
@@ -885,7 +896,8 @@ unsafe fn read_active_browser_youtube_video_id(
 }
 
 /// Lists all UIA `TabItem` elements for a browser window, handling BOTH classic horizontal tabs
-/// AND Chrome/Edge/Brave/Zen Vertical Tabs (where a collapsed top `Tab` strip may contain 0 items!).
+/// AND Chrome/Edge/Brave/Zen Vertical Tabs — strictly skipping `UIA_DocumentControlTypeId` so we
+/// NEVER trigger a full-DOM UIA crawl inside Chrome/Chromium!
 unsafe fn find_browser_tab_items(
     scanner: &UiaTabScanner,
     root_el: &IUIAutomationElement,
@@ -904,17 +916,51 @@ unsafe fn find_browser_tab_items(
         }
     };
 
-    if let Some(tab_strip) = scanner.find_tab_strip_element(root_el) {
-        if let Some((arr, cached)) = query(&tab_strip) {
-            if arr.Length().unwrap_or(0) > 0 {
-                return Some((arr, cached));
+    // Walk browser chrome ONLY via `no_doc_walker` (never enters web page Document DOM!),
+    // inspecting up to 4 TabControl containers so both horizontal and vertical sidebar tab strips work.
+    let walker = scanner.no_doc_walker.as_ref()?;
+    let mut stack: Vec<(IUIAutomationElement, u8)> = Vec::with_capacity(16);
+    stack.push((root_el.clone(), 0));
+    let mut visited = 0u32;
+    let mut tab_controls_checked = 0u8;
+
+    while let Some((el, depth)) = stack.pop() {
+        visited += 1;
+        if visited > 112 {
+            break;
+        }
+        if depth > 0 {
+            if let Ok(ct) = el.CurrentControlType() {
+                if ct == UIA_TabControlTypeId {
+                    tab_controls_checked += 1;
+                    if let Some((arr, cached)) = query(&el) {
+                        if arr.Length().unwrap_or(0) > 0 {
+                            return Some((arr, cached));
+                        }
+                    }
+                    if tab_controls_checked >= 4 {
+                        break;
+                    }
+                    continue;
+                }
             }
         }
-    }
-    // Fallback for Vertical Tabs (collapsed top TabControl has 0 items, real TabItems live in sidebar!)
-    if let Some((arr, cached)) = query(root_el) {
-        if arr.Length().unwrap_or(0) > 0 {
-            return Some((arr, cached));
+        if depth >= 10 {
+            continue;
+        }
+        let Ok(mut child) = walker.GetFirstChildElement(&el) else {
+            continue;
+        };
+        let mut siblings = 0u32;
+        loop {
+            siblings += 1;
+            if siblings <= 16 {
+                stack.push((child.clone(), depth + 1));
+            }
+            match walker.GetNextSiblingElement(&child) {
+                Ok(next) => child = next,
+                Err(_) => break,
+            }
         }
     }
     None
@@ -1139,11 +1185,17 @@ pub fn inspect_browser_media_tab(
                         "",
                         false,
                     );
+                    let tab_title_clean = strip_browser_suffix(&name_str);
+                    let is_spotify_web = !is_am
+                        && (tab_lower.contains("spotify")
+                            || tab_title_clean.contains(" \u{2022} ")
+                            || tab_title_clean.contains(" \u{00B7} "));
                     let hint = BrowserTabHint {
                         hwnd: hwnd.0 as isize,
                         tab_index: Some(i as usize),
-                        tab_title: strip_browser_suffix(&name_str),
+                        tab_title: tab_title_clean,
                         video_id: None,
+                        is_spotify_web,
                     };
                     if is_am && is_audio_playing && is_playing {
                         active_am_hint = Some(hint.clone());
@@ -1552,6 +1604,7 @@ fn poll_winrt_toasts(
     };
     let count = list.Size().unwrap_or(0);
     let mut live_ids = HashSet::with_capacity(count as usize);
+    let toast_binding = KnownNotificationBindings::ToastGeneric().ok();
 
     for i in 0..count {
         let Ok(n) = list.GetAt(i) else { continue };
@@ -1559,6 +1612,13 @@ fn poll_winrt_toasts(
         live_ids.insert(id);
 
         let creation_ticks = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
+        if *winrt_seeded
+            && seen_toasts
+                .get(&id)
+                .is_some_and(|prev| prev.creation_ticks == creation_ticks)
+        {
+            continue;
+        }
 
         let raw_app = n
             .AppInfo()
@@ -1571,8 +1631,8 @@ fn poll_winrt_toasts(
         let mut lines: Vec<String> = Vec::new();
         if let Ok(notif) = n.Notification() {
             if let Ok(vis) = notif.Visual() {
-                if let Ok(binding_name) = KnownNotificationBindings::ToastGeneric() {
-                    if let Ok(binding) = vis.GetBinding(&binding_name) {
+                if let Some(ref binding_name) = toast_binding {
+                    if let Ok(binding) = vis.GetBinding(binding_name) {
                         if let Ok(texts) = binding.GetTextElements() {
                             let tcount = texts.Size().unwrap_or(0);
                             for j in 0..tcount {
@@ -1760,11 +1820,7 @@ pub fn start_notification_service(
                 // 2. Background & Active Browser Tab Watcher using cached TabStrip + FindAllBuildCache
                 // (ZERO web DOM traversal, ZERO Electron UIA traffic, adaptive backoff when idle!)
                 collect_browser_windows(&mut browser_wins, &mut browser_hwnd_cache);
-                let uia_interval = if browser_wins.is_empty() {
-                    Duration::from_secs(6)
-                } else {
-                    Duration::from_millis(3500)
-                };
+                let uia_interval = Duration::from_secs(8);
 
                 if !tabs_seeded || last_uia_scan.elapsed() >= uia_interval {
                     last_uia_scan = Instant::now();
@@ -1922,6 +1978,12 @@ fn combine_current_and_duration(
     Some((cur, total))
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AppleMusicControlsState {
+    pub shuffle: Option<bool>,
+    pub repeat_mode: Option<u8>,
+}
+
 #[derive(Default)]
 struct AppleMusicUiaReader {
     uia: Option<IUIAutomation>,
@@ -1929,6 +1991,8 @@ struct AppleMusicUiaReader {
     current_time_el: Option<IUIAutomationElement>,
     duration_el: Option<IUIAutomationElement>,
     scrubber_el: Option<IUIAutomationElement>,
+    shuffle_el: Option<IUIAutomationElement>,
+    repeat_el: Option<IUIAutomationElement>,
     last_discover_at: Option<Instant>,
 }
 
@@ -1938,11 +2002,26 @@ impl AppleMusicUiaReader {
         self.current_time_el = None;
         self.duration_el = None;
         self.scrubber_el = None;
+        self.shuffle_el = None;
+        self.repeat_el = None;
     }
 
     fn ensure_uia(&mut self) -> Option<&IUIAutomation> {
         if self.uia.is_none() {
-            self.uia = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+            let uia: Option<IUIAutomation> = unsafe {
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                    .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                    .ok()
+            };
+            if let Some(ref u) = uia {
+                if let Ok(u2) = u.cast::<IUIAutomation2>() {
+                    unsafe {
+                        let _ = u2.SetConnectionTimeout(250);
+                        let _ = u2.SetTransactionTimeout(400);
+                    }
+                }
+            }
+            self.uia = uia;
         }
         self.uia.as_ref()
     }
@@ -1959,7 +2038,7 @@ impl AppleMusicUiaReader {
             let Some(stem) = window_exe_name(hwnd) else {
                 return BOOL(1);
             };
-            if stem != "applemusic" {
+            if stem.trim_end_matches(".exe") != "applemusic" {
                 return BOOL(1);
             }
             let len = GetWindowTextLengthW(hwnd);
@@ -2028,25 +2107,36 @@ impl AppleMusicUiaReader {
                 return false;
             };
             // Narrow main-window searches to TransportBar -> LCD so we only scan ~15 nodes.
-            let container = if is_mini {
-                root
-            } else if let Some(tb) = Self::find_by_automation_id(&uia, &root, "TransportBar") {
-                Self::find_by_automation_id(&uia, &tb, "LCD").unwrap_or(tb)
+            let transport_root = if is_mini {
+                root.clone()
             } else {
-                Self::find_by_automation_id(&uia, &root, "LCD").unwrap_or(root)
+                Self::find_by_automation_id(&uia, &root, "TransportBar").unwrap_or(root)
+            };
+            let lcd_container = if is_mini {
+                transport_root.clone()
+            } else {
+                Self::find_by_automation_id(&uia, &transport_root, "LCD")
+                    .unwrap_or_else(|| transport_root.clone())
             };
 
-            self.current_time_el = Self::find_by_automation_id(&uia, &container, "CurrentTime");
-            self.duration_el = Self::find_by_automation_id(&uia, &container, "Duration");
+            self.current_time_el =
+                Self::find_by_automation_id(&uia, &lcd_container, "CurrentTime");
+            self.duration_el = Self::find_by_automation_id(&uia, &lcd_container, "Duration");
             self.scrubber_el = if is_mini {
-                Self::find_by_automation_id(&uia, &container, "Scrubber")
-                    .or_else(|| Self::find_by_automation_id(&uia, &container, "LCDScrubber"))
+                Self::find_by_automation_id(&uia, &lcd_container, "Scrubber")
+                    .or_else(|| Self::find_by_automation_id(&uia, &lcd_container, "LCDScrubber"))
             } else {
-                Self::find_by_automation_id(&uia, &container, "LCDScrubber")
-                    .or_else(|| Self::find_by_automation_id(&uia, &container, "Scrubber"))
+                Self::find_by_automation_id(&uia, &lcd_container, "LCDScrubber")
+                    .or_else(|| Self::find_by_automation_id(&uia, &lcd_container, "Scrubber"))
             };
+            self.shuffle_el =
+                Self::find_by_automation_id(&uia, &transport_root, "ShuffleButton");
+            self.repeat_el = Self::find_by_automation_id(&uia, &transport_root, "RepeatButton");
         }
-        self.current_time_el.is_some() || self.scrubber_el.is_some()
+        self.current_time_el.is_some()
+            || self.scrubber_el.is_some()
+            || self.shuffle_el.is_some()
+            || self.repeat_el.is_some()
     }
 
     fn read_timeline(&mut self) -> Option<AppleMusicTimeline> {
@@ -2162,6 +2252,106 @@ impl AppleMusicUiaReader {
             pat.SetValue(target).is_ok()
         }
     }
+
+    fn read_controls(&mut self) -> Option<AppleMusicControlsState> {
+        if !self.ensure_elements() {
+            return None;
+        }
+        let shuffle = self.shuffle_el.as_ref().and_then(|el| unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .ok()
+                .and_then(|p| p.CurrentToggleState().ok())
+                .map(|st| st == ToggleState_On)
+        });
+        let repeat_mode = self.repeat_el.as_ref().and_then(|el| unsafe {
+            let name = el
+                .CurrentName()
+                .ok()
+                .map(|b| b.to_string().to_lowercase())
+                .unwrap_or_default();
+            if name.contains("one") || name.contains("một") || name.contains('1') {
+                Some(2)
+            } else if name.contains("all")
+                || name.contains("tất cả")
+                || name.contains("on")
+                || name.contains("bật")
+            {
+                Some(1)
+            } else if name.contains("off") || name.contains("tắt") || name.contains("none") {
+                Some(0)
+            } else {
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .ok()
+                    .and_then(|p| p.CurrentToggleState().ok())
+                    .map(|st| if st == ToggleState_On { 1 } else { 0 })
+            }
+        });
+        if shuffle.is_none() && repeat_mode.is_none() {
+            None
+        } else {
+            Some(AppleMusicControlsState {
+                shuffle,
+                repeat_mode,
+            })
+        }
+    }
+
+    fn toggle_shuffle(&mut self) -> bool {
+        if !self.ensure_elements() {
+            return false;
+        }
+        let Some(ref el) = self.shuffle_el else {
+            return false;
+        };
+        unsafe {
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                if pat.Toggle().is_ok() {
+                    return true;
+                }
+            }
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            {
+                return pat.Invoke().is_ok();
+            }
+            false
+        }
+    }
+
+    fn cycle_repeat(&mut self) -> bool {
+        if !self.ensure_elements() {
+            return false;
+        }
+        let Some(ref el) = self.repeat_el else {
+            return false;
+        };
+        unsafe {
+            if let Ok(pat) = el
+                .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                )
+            {
+                if pat.DoDefaultAction().is_ok() {
+                    return true;
+                }
+            }
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+            {
+                if pat.Invoke().is_ok() {
+                    return true;
+                }
+            }
+            if let Ok(pat) =
+                el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                return pat.Toggle().is_ok();
+            }
+            false
+        }
+    }
 }
 
 thread_local! {
@@ -2179,6 +2369,21 @@ pub fn read_apple_music_uia_timeline() -> Option<AppleMusicTimeline> {
 /// WinRT SMTC `TryChangePlaybackPositionAsync` is ignored by Apple Music.
 pub fn seek_apple_music_uia(secs: f64, duration_hint: f64) -> bool {
     APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().seek(secs, duration_hint))
+}
+
+/// Reads Apple Music Windows `ShuffleButton` and `RepeatButton` state via UI Automation.
+pub fn read_apple_music_uia_controls() -> Option<AppleMusicControlsState> {
+    APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().read_controls())
+}
+
+/// Toggles Apple Music Windows `ShuffleButton` in the background via UI Automation.
+pub fn toggle_apple_music_shuffle_uia() -> bool {
+    APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().toggle_shuffle())
+}
+
+/// Cycles Apple Music Windows `RepeatButton` (Off -> All -> One) in the background via UI Automation.
+pub fn cycle_apple_music_repeat_uia() -> bool {
+    APPLE_MUSIC_UIA.with(|cell| cell.borrow_mut().cycle_repeat())
 }
 
 #[cfg(test)]

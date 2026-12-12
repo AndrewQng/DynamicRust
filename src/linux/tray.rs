@@ -48,7 +48,7 @@ impl RustamicSni {
 
     #[zbus(property)]
     fn icon_name(&self) -> &str {
-        "audio-x-generic"
+        "rustamic"
     }
 
     #[zbus(property)]

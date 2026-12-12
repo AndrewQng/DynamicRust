@@ -738,21 +738,25 @@ fn strip_enhanced_lrc_tags(raw: &str) -> (String, Option<f64>) {
 const INSTRUMENTAL_GAP_SECS: f64 = 5.0;
 
 fn insert_instrumental_breaks(
-    timed_lines: Vec<(f64, Option<f64>, String)>,
+    mut timed_lines: Vec<(f64, Option<f64>, String)>,
     song_secs: Option<f64>,
 ) -> Vec<LyricLine> {
     let mut out = Vec::with_capacity(timed_lines.len() + 4);
     let n = timed_lines.len();
-    for (i, (start, end_opt, text)) in timed_lines.iter().enumerate() {
+    for i in 0..n {
+        let start = timed_lines[i].0;
+        let end_opt = timed_lines[i].1;
+        let text = std::mem::take(&mut timed_lines[i].2);
+        let is_empty = text.is_empty();
         out.push(LyricLine {
-            time_secs: *start,
-            text: text.clone(),
+            time_secs: start,
+            text,
         });
-        if text.is_empty() {
+        if is_empty {
             continue;
         }
-        if let Some(end) = *end_opt {
-            if end > *start {
+        if let Some(end) = end_opt {
+            if end > start {
                 let next_start = timed_lines.get(i + 1).map(|(s, _, _)| *s);
                 let next_is_empty = timed_lines.get(i + 1).is_some_and(|(_, _, t)| t.is_empty());
                 if let Some(ns) = next_start {
@@ -874,8 +878,10 @@ pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLi
             } else {
                 String::new()
             };
-            let multi = timestamps.len() > 1;
-            for ts in timestamps {
+            let ts_len = timestamps.len();
+            let multi = ts_len > 1;
+            let mut text_opt = Some(text);
+            for (ti, ts) in timestamps.into_iter().enumerate() {
                 if entries.len() >= 2000 {
                     break;
                 }
@@ -887,7 +893,12 @@ pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLi
                 } else {
                     None
                 };
-                entries.push((start, end_opt, text.clone()));
+                let line_text = if ti + 1 == ts_len {
+                    text_opt.take().unwrap_or_default()
+                } else {
+                    text_opt.as_ref().cloned().unwrap_or_default()
+                };
+                entries.push((start, end_opt, line_text));
             }
         }
     }
@@ -1348,7 +1359,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 6;
+const DISK_CACHE_VERSION: u32 = 9;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -1529,26 +1540,26 @@ impl LyricsDiskCache {
                 }
                 continue;
             }
-            let expired = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<DiskCacheEntry>(&b).ok())
-                .is_none_or(|en| {
-                    let ttl = if en.lines.is_empty() {
-                        self.ttl_none
-                    } else {
-                        self.ttl_found
-                    };
-                    en.version != DISK_CACHE_VERSION || now.saturating_sub(en.saved_secs) >= ttl
-                });
-            if expired {
-                let _ = std::fs::remove_file(&path);
-                continue;
+            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+            let mtime_secs = mtime.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let fast_fresh = mtime_secs <= now
+                && now.saturating_sub(mtime_secs) < self.ttl_none.min(self.ttl_found)
+                && meta.len() > 2;
+            if !fast_fresh {
+                let remove_file = std::fs::read(&path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<DiskCacheEntry>(&b).ok())
+                    .is_none_or(|en| {
+                        en.version != DISK_CACHE_VERSION
+                            || (en.lines.is_empty()
+                                && now.saturating_sub(en.saved_secs) >= self.ttl_none)
+                    });
+                if remove_file {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
             }
-            kept.push((
-                meta.modified().unwrap_or(UNIX_EPOCH),
-                meta.len(),
-                path,
-            ));
+            kept.push((mtime, meta.len(), path));
         }
         let mut total: u64 = kept.iter().map(|k| k.1).sum();
         if total <= cap_bytes {
@@ -1643,7 +1654,7 @@ impl WinHttpClient {
         extra_headers: &str,
         body: &[u8],
     ) -> Result<(u32, String), ()> {
-        self.request_method(host, true, path_and_query, extra_headers, body, 768 * 1024)
+        self.request_method(host, true, path_and_query, extra_headers, body, 1536 * 1024)
     }
 
     fn request_method(
@@ -1761,17 +1772,17 @@ impl WinHttpClient {
             };
 
             let mut body: Vec<u8> = Vec::with_capacity(4096);
+            let mut buf = [0u8; 16 * 1024];
             while body.len() < max_body_bytes {
                 let mut avail: u32 = 0;
                 if WinHttpQueryDataAvailable(req, &mut avail).is_err() || avail == 0 {
                     break;
                 }
                 let remaining = max_body_bytes - body.len();
-                let chunk_len = (avail as usize).min(16 * 1024).min(remaining);
+                let chunk_len = (avail as usize).min(buf.len()).min(remaining);
                 if chunk_len == 0 {
                     break;
                 }
-                let mut buf = vec![0u8; chunk_len];
                 let mut read: u32 = 0;
                 if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, chunk_len as u32, &mut read)
                     .is_err()
@@ -1783,9 +1794,21 @@ impl WinHttpClient {
             }
 
             let _ = WinHttpCloseHandle(req);
-            String::from_utf8(body)
-                .map(|s| (status_code, s, retry_after_secs))
-                .map_err(|_| ())
+            let text = match String::from_utf8(body) {
+                Ok(s) => s,
+                Err(e) => {
+                    let valid_up_to = e.utf8_error().valid_up_to();
+                    let incomplete_tail = e.utf8_error().error_len().is_none();
+                    let mut raw = e.into_bytes();
+                    if incomplete_tail && raw.len().saturating_sub(valid_up_to) <= 3 {
+                        raw.truncate(valid_up_to);
+                        String::from_utf8(raw).map_err(|_| ())?
+                    } else {
+                        String::from_utf8_lossy(&raw).into_owned()
+                    }
+                }
+            };
+            Ok((status_code, text, retry_after_secs))
         }
     }
 }
@@ -1852,8 +1875,10 @@ impl WinHttpClient {
                 "3",
                 "--max-time",
                 "5",
+                "--max-filesize",
+                "786432",
                 "-A",
-                "Rustamic/1.3 (https://github.com/vietthai104/DynamicRustFork)",
+                "Rustamic/1.5 (https://github.com/vietthai104/DynamicRustFork)",
                 "-w",
                 "\n%{http_code}",
             ]);
@@ -2018,6 +2043,8 @@ fn title_looks_like_mv(raw_title: &str) -> bool {
         || low.contains("official music video")
         || low.contains("music video")
         || low.contains("official video")
+        || low.contains("official lyric")
+        || low.contains("lyric video")
         || low.contains("videoclip")
         || low.contains("m/v")
     {
@@ -2123,8 +2150,124 @@ fn collect_ytm_video_candidates(val: &Value, depth: u8, out: &mut Vec<(String, S
     }
 }
 
+fn collect_yt_web_video_candidates(val: &Value, out: &mut Vec<(String, String, f64)>) {
+    fn push_video_renderer(v: &Value, out: &mut Vec<(String, String, f64)>) {
+        if out.len() >= 24 {
+            return;
+        }
+        let Some(vid) = v.get("videoId").and_then(Value::as_str) else {
+            return;
+        };
+        if !is_valid_yt_video_id(vid) {
+            return;
+        }
+        let dur = v
+            .pointer("/lengthText/simpleText")
+            .and_then(Value::as_str)
+            .and_then(parse_mmss_duration);
+        let Some(d) = dur else {
+            return;
+        };
+        let title = if let Some(runs) = v.pointer("/title/runs").and_then(Value::as_array) {
+            let mut s = String::new();
+            for r in runs {
+                if let Some(t) = r.get("text").and_then(Value::as_str) {
+                    s.push_str(t);
+                }
+            }
+            s
+        } else {
+            v.pointer("/title/simpleText")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        if !title.is_empty() {
+            out.push((vid.to_string(), title, d));
+        }
+    }
+
+    if let Some(sections) = val
+        .pointer("/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/contents")
+        .and_then(Value::as_array)
+    {
+        for sec in sections {
+            if let Some(items) = sec
+                .pointer("/itemSectionRenderer/contents")
+                .and_then(Value::as_array)
+            {
+                for item in items {
+                    if let Some(vr) = item.get("videoRenderer") {
+                        push_video_renderer(vr, out);
+                    } else if let Some(shelf_items) = item
+                        .pointer("/shelfRenderer/content/verticalListRenderer/items")
+                        .and_then(Value::as_array)
+                    {
+                        for si in shelf_items {
+                            if let Some(vr) = si.get("videoRenderer") {
+                                push_video_renderer(vr, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn candidate_derivative_penalty(item_title: &str, raw_title: &str) -> f64 {
+    let it = item_title.to_lowercase();
+    let rt = raw_title.to_lowercase();
+    const DERIVATIVE_TAGS: &[&str] = &[
+        "karaoke",
+        "instrumental",
+        "beat",
+        "cover",
+        "remix",
+        "slowed",
+        "sped up",
+        "nightcore",
+        "1 hour",
+        "1 giờ",
+    ];
+    if DERIVATIVE_TAGS
+        .iter()
+        .any(|tag| it.contains(tag) && !rt.contains(tag))
+    {
+        3.0
+    } else {
+        0.0
+    }
+}
+
+fn pick_best_yt_video_candidate(
+    cands: &[(String, String, f64)],
+    raw_title: &str,
+    clean_title: &str,
+    clean_artist: &str,
+    duration_secs: f64,
+) -> Option<String> {
+    let mut best: Option<(&str, f64)> = None;
+    for (vid, item_title, item_dur) in cands {
+        let diff = (*item_dur - duration_secs).abs();
+        if diff > 4.0 {
+            continue;
+        }
+        let title_ok = track_title_matches(item_title, clean_title, clean_artist)
+            || track_title_matches(item_title, raw_title, clean_artist);
+        if !title_ok {
+            continue;
+        }
+        let score = diff + candidate_derivative_penalty(item_title, raw_title);
+        if best.is_none_or(|b| score < b.1) {
+            best = Some((vid.as_str(), score));
+        }
+    }
+    best.map(|(vid, _)| vid.to_string())
+}
+
 /// Resolves the exact 11-char YouTube video ID for a background YouTube / YouTube Music MV tab
-/// by matching title + duration against the public music search endpoint (0 auth/cookies).
+/// by matching title + duration against public YouTube search (0 auth/cookies).
 fn resolve_youtube_video_id(
     http: &mut WinHttpClient,
     raw_title: &str,
@@ -2135,49 +2278,85 @@ fn resolve_youtube_video_id(
     if duration_secs < 45.0 {
         return None;
     }
-    let query = if title_looks_like_mv(raw_title) || raw_title.contains('|') {
-        format!("{} {}", truncate_chars(raw_title, 100), clean_artist)
-    } else {
-        format!("{clean_title} {clean_artist} MV")
-    };
-    let payload = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB_REMIX",
-                "clientVersion": "1.20241120.01.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        },
-        "query": query.trim(),
-        "params": "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D"
-    });
-    let body_bytes = serde_json::to_vec(&payload).ok()?;
     let headers = "Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n";
-    let Ok((200, body)) = http.post("music.youtube.com", "/youtubei/v1/search", headers, &body_bytes)
-    else {
-        return None;
-    };
-    let val = serde_json::from_str::<Value>(&body).ok()?;
-    let mut cands = Vec::new();
-    collect_ytm_video_candidates(&val, 0, &mut cands);
 
-    let mut best: Option<(String, f64)> = None;
-    for (vid, item_title, item_dur) in cands {
-        let diff = (item_dur - duration_secs).abs();
-        if diff > 4.0 {
-            continue;
+    let search_yt_web = |http: &mut WinHttpClient, q: &str| -> Option<String> {
+        let q_trim = q.trim();
+        if q_trim.is_empty() {
+            return None;
         }
-        let title_ok = track_title_matches(&item_title, clean_title, clean_artist)
-            || track_title_matches(&item_title, raw_title, clean_artist);
-        if !title_ok {
-            continue;
+        let payload = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20241120.01.00",
+                    "hl": "en"
+                }
+            },
+            "query": q_trim
+        });
+        let body_bytes = serde_json::to_vec(&payload).ok()?;
+        let Ok((200, body)) = http.post(
+            "www.youtube.com",
+            "/youtubei/v1/search?prettyPrint=false",
+            headers,
+            &body_bytes,
+        )
+        else {
+            return None;
+        };
+        let val = serde_json::from_str::<Value>(&body).ok()?;
+        let mut cands = Vec::new();
+        collect_yt_web_video_candidates(&val, &mut cands);
+        pick_best_yt_video_candidate(&cands, raw_title, clean_title, clean_artist, duration_secs)
+    };
+
+    let search_ytm = |http: &mut WinHttpClient, q: &str| -> Option<String> {
+        let q_trim = q.trim();
+        if q_trim.is_empty() {
+            return None;
         }
-        if best.as_ref().is_none_or(|b| diff < b.1) {
-            best = Some((vid, diff));
+        let payload = serde_json::json!({
+            "context": {
+                "client": {
+                    "clientName": "WEB_REMIX",
+                    "clientVersion": "1.20241120.01.00",
+                    "hl": "en"
+                }
+            },
+            "query": q_trim,
+            "params": "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D"
+        });
+        let body_bytes = serde_json::to_vec(&payload).ok()?;
+        let Ok((200, body)) = http.post(
+            "music.youtube.com",
+            "/youtubei/v1/search?prettyPrint=false",
+            headers,
+            &body_bytes,
+        )
+        else {
+            return None;
+        };
+        let val = serde_json::from_str::<Value>(&body).ok()?;
+        let mut cands = Vec::new();
+        collect_ytm_video_candidates(&val, 0, &mut cands);
+        pick_best_yt_video_candidate(&cands, raw_title, clean_title, clean_artist, duration_secs)
+    };
+
+    // Primary: YouTube Web search with clean "{title} {artist}" reliably ranks Official MVs,
+    // Official Lyric Videos, and Official Audio cuts side-by-side (unlike YTM's filtered Videos
+    // shelf which frequently omits the Official MV in favor of covers).
+    let primary_q = format!("{clean_title} {clean_artist}");
+    if let Some(vid) = search_yt_web(http, &primary_q) {
+        return Some(vid);
+    }
+    let raw_q = format!("{} {}", truncate_chars(raw_title, 100), clean_artist);
+    if raw_q.trim() != primary_q.trim() {
+        if let Some(vid) = search_yt_web(http, &raw_q) {
+            return Some(vid);
         }
     }
-    best.map(|(vid, _)| vid)
+    search_ytm(http, &primary_q)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2301,13 +2480,28 @@ pub fn apply_sponsorblock_mv_shift(
     // through the song's normal musical instrumental intro to the first vocal (common on Live
     // Sessions / Acoustic videos), `total_skip` exceeds `music_end - matched_dur`. Clamp the
     // leading intro to the true extra non-music duration so lyrics are never shifted 10-20s late!
+    //
+    // Exception: some community uploaders submit *unshifted* studio LRC timestamps tagged with the
+    // YouTube MV's longer duration (`extra_dur < 1.5`, e.g. 302s Lyric Video with 8.3s non-music
+    // intro whose LRC ends at 282.8s). When `total_skip <= 18s` and the LRC's final timestamp has
+    // >= `total_skip + 4s` of trailing slack before `music_end`, allow the SponsorBlock shift
+    // while still refusing double-shifts on genuinely MV-timed LRCs!
     if let Some(md) = matched_dur.filter(|&d| d >= 45.0) {
         let extra_dur = music_end - md;
         if total_skip > extra_dur + 3.5 {
             if extra_dur < 1.5 {
-                return false;
-            }
-            if let Some((seg_start, seg_end)) = interior.first_mut() {
+                let last_any_ts = lines
+                    .iter()
+                    .map(|l| l.time_secs)
+                    .reduce(f64::max)
+                    .unwrap_or(0.0);
+                let unshifted_mv_upload = lines.len() >= 2
+                    && last_any_ts >= music_end * 0.55
+                    && last_any_ts + total_skip <= music_end - 4.0;
+                if !unshifted_mv_upload {
+                    return false;
+                }
+            } else if let Some((seg_start, seg_end)) = interior.first_mut() {
                 if *seg_start <= 2.5 {
                     let overshoot = total_skip - extra_dur;
                     let trimmed_end = (*seg_end - overshoot).max(*seg_start);
@@ -2386,8 +2580,20 @@ fn maybe_align_mv_lyrics(
         return;
     }
     let hint_low = source_hint.to_ascii_lowercase();
-    let looks_youtube =
-        video_id.is_some() || hint_low.contains("youtube") || title_looks_like_mv(raw_title);
+    let is_browser_source = hint_low.contains("chrome")
+        || hint_low.contains("edge")
+        || hint_low.contains("brave")
+        || hint_low.contains("firefox")
+        || hint_low.contains("opera")
+        || hint_low.contains("vivaldi")
+        || hint_low.contains("cốc cốc")
+        || hint_low.contains("coccoc")
+        || hint_low.contains("zen")
+        || hint_low.contains("arc");
+    let looks_youtube = video_id.is_some()
+        || hint_low.contains("youtube")
+        || title_looks_like_mv(raw_title)
+        || is_browser_source;
     if !looks_youtube {
         return;
     }
@@ -2489,16 +2695,32 @@ fn parse_ttml_clock(raw: &str) -> Option<f64> {
 }
 
 fn extract_xml_attr<'a>(tag_attrs: &'a str, name: &str) -> Option<&'a str> {
-    let needle = format!("{name}=");
-    let pos = tag_attrs.find(&needle)?;
-    let rest = tag_attrs[pos + needle.len()..].trim_start();
-    let quote = rest.chars().next()?;
-    if quote != '"' && quote != '\'' {
+    let bytes = tag_attrs.as_bytes();
+    let nb = name.as_bytes();
+    if nb.is_empty() || bytes.len() < nb.len() + 3 {
         return None;
     }
-    let inner = &rest[1..];
-    let end = inner.find(quote)?;
-    Some(&inner[..end])
+    let mut offset = 0;
+    while offset + nb.len() < bytes.len() {
+        let rel = tag_attrs[offset..].find(name)?;
+        let pos = offset + rel;
+        let boundary_ok = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+        let after_name = pos + nb.len();
+        if boundary_ok && after_name < bytes.len() {
+            let after_ws = tag_attrs[after_name..].trim_start();
+            if let Some(after_eq) = after_ws.strip_prefix('=') {
+                let rest = after_eq.trim_start();
+                let quote = rest.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let inner = &rest[1..];
+                    let end = inner.find(quote)?;
+                    return Some(&inner[..end]);
+                }
+            }
+        }
+        offset = after_name;
+    }
+    None
 }
 
 /// Lightweight zero-crate TTML `<p begin="..." end="...">...</p>` parser for community synced lyrics.
@@ -2506,6 +2728,9 @@ pub fn parse_ttml_lines(xml: &str, song_dur: Option<f64>) -> Vec<LyricLine> {
     let mut timed_lines: Vec<(f64, Option<f64>, String)> = Vec::new();
     let mut rest = xml;
     while let Some(open) = rest.find("<p") {
+        if timed_lines.len() >= 2000 {
+            break;
+        }
         let after_p = &rest[open + 2..];
         let next_ch = after_p.chars().next().unwrap_or(' ');
         if !next_ch.is_whitespace() && next_ch != '>' {
@@ -2538,7 +2763,7 @@ pub fn parse_ttml_lines(xml: &str, song_dur: Option<f64>) -> Vec<LyricLine> {
             }
             let decoded = decode_xml_entities(&stripped);
             let clean: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !clean.is_empty() {
+            if !clean.is_empty() && !is_credit_or_notice_line(&clean) {
                 timed_lines.push((begin.max(0.0), end_opt.map(|e| e.max(0.0)), clean));
             }
         }
@@ -2609,6 +2834,7 @@ fn fetch_unison_by_video_id(
     (lines, matched_vid, true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_synced_lyrics(
     http: &mut WinHttpClient,
     raw_title: &str,
@@ -2617,10 +2843,19 @@ fn fetch_synced_lyrics(
     duration_secs: f64,
     source_hint: &str,
     video_id: Option<&str>,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> FetchOutcome {
     let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
     let clean_title = truncate_chars(&raw_ct, 160);
     let clean_artist = truncate_chars(&raw_ca, 120);
+
+    if cancelled() {
+        return FetchOutcome {
+            lines: Vec::new(),
+            duration_secs: None,
+            clean: false,
+        };
+    }
 
     // 0. For YouTube / YouTube Music tracks with a known videoId, check Unison's videoId-keyed
     // community synced lyrics first — when matched by exact videoId, timestamps already match that cut!
@@ -2629,11 +2864,11 @@ fn fetch_synced_lyrics(
             fetch_unison_by_video_id(http, vid, &clean_title, &clean_artist, duration_secs);
         if !u_lines.is_empty() {
             let mut lines = u_lines;
-            if !exact_vid {
+            if !exact_vid && !cancelled() {
                 maybe_align_mv_lyrics(
                     http,
                     &mut lines,
-                    (duration_secs >= 15.0).then_some(duration_secs),
+                    None,
                     raw_title,
                     &clean_title,
                     &clean_artist,
@@ -2650,9 +2885,17 @@ fn fetch_synced_lyrics(
         }
     }
 
+    if cancelled() {
+        return FetchOutcome {
+            lines: Vec::new(),
+            duration_secs: None,
+            clean: false,
+        };
+    }
+
     let mut outcome =
-        fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs);
-    if !outcome.lines.is_empty() {
+        fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs, cancelled);
+    if !outcome.lines.is_empty() && !cancelled() {
         maybe_align_mv_lyrics(
             http,
             &mut outcome.lines,
@@ -2674,6 +2917,7 @@ fn fetch_synced_lyrics_raw(
     raw_artist: &str,
     raw_album: &str,
     duration_secs: f64,
+    cancelled: &mut dyn FnMut() -> bool,
 ) -> FetchOutcome {
     let (raw_ct, raw_ca) = clean_track_query(raw_title, raw_artist);
     let clean_title = truncate_chars(&raw_ct, 160);
@@ -2725,6 +2969,9 @@ fn fetch_synced_lyrics_raw(
         };
 
         if !clean_album.is_empty() {
+            if cancelled() {
+                return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
+            }
             if let Some((lines, dur)) = try_get(http, true) {
                 return FetchOutcome {
                     lines,
@@ -2733,6 +2980,9 @@ fn fetch_synced_lyrics_raw(
                 };
             }
         }
+        if cancelled() {
+            return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
+        }
         if let Some((lines, dur)) = try_get(http, false) {
             return FetchOutcome {
                 lines,
@@ -2740,6 +2990,10 @@ fn fetch_synced_lyrics_raw(
                 clean: true,
             };
         }
+    }
+
+    if cancelled() {
+        return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
     }
 
     // 2. Smart LRCLIB search fallback (handles Spotify, Apple Music, and YouTube Music live/MV performances!)
@@ -2796,30 +3050,38 @@ fn fetch_synced_lyrics_raw(
             };
         }
 
+        if cancelled() {
+            return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
+        }
         let q_pair = format!(
             "/api/search?q={}",
             url_encode_component(&format!("{left} {right}"))
         );
-        let (lines, dur, ok) =
-            pick_best_from_search(http, &q_pair, duration_secs, &left, 16.0, true);
+        let (records, ok) = fetch_search_records(http, &q_pair);
         all_ok &= ok;
-        if !lines.is_empty() {
-            return FetchOutcome {
-                lines,
-                duration_secs: dur,
-                clean: true,
-            };
+        if let Some(recs) = records {
+            let (lines, dur) = pick_best_from_records(&recs, duration_secs, &left, 16.0, true);
+            if !lines.is_empty() {
+                return FetchOutcome {
+                    lines,
+                    duration_secs: dur,
+                    clean: true,
+                };
+            }
+            let (lines_r, dur_r) =
+                pick_best_from_records(&recs, duration_secs, &right, 16.0, true);
+            if !lines_r.is_empty() {
+                return FetchOutcome {
+                    lines: lines_r,
+                    duration_secs: dur_r,
+                    clean: true,
+                };
+            }
         }
-        let (lines_r, dur_r, ok_r) =
-            pick_best_from_search(http, &q_pair, duration_secs, &right, 16.0, true);
-        all_ok &= ok_r;
-        if !lines_r.is_empty() {
-            return FetchOutcome {
-                lines: lines_r,
-                duration_secs: dur_r,
-                clean: true,
-            };
-        }
+    }
+
+    if cancelled() {
+        return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
     }
 
     // 4. Broader combined fallback (when artist tag differs slightly)
@@ -2889,6 +3151,10 @@ fn fetch_synced_lyrics_raw(
         }
     }
 
+    if cancelled() {
+        return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
+    }
+
     // 7. NetEase Cloud Music fallback (C-pop, J-pop, K-pop, V-pop, anime OSTs).
     if duration_secs >= 15.0 && !clean_artist.is_empty() {
         let (lines, ok) = fetch_netease_lyrics(http, &clean_title, &clean_artist, duration_secs);
@@ -2954,25 +3220,30 @@ fn fetch_netease_lyrics(
     (Vec::new(), all_ok)
 }
 
-fn pick_best_from_search(
+fn fetch_search_records(
     http: &mut WinHttpClient,
     path_and_query: &str,
+) -> (Option<Vec<LrcLibRecord>>, bool) {
+    let Ok((status, body)) = http.get("lrclib.net", path_and_query, "Accept: application/json\r\n")
+    else {
+        return (None, false);
+    };
+    if status != 200 {
+        return (None, status == 404);
+    }
+    match serde_json::from_str::<Vec<LrcLibRecord>>(&body) {
+        Ok(records) => (Some(records), true),
+        Err(_) => (None, true),
+    }
+}
+
+fn pick_best_from_records(
+    records: &[LrcLibRecord],
     duration_secs: f64,
     expected_title: &str,
     max_dur_diff: f64,
     require_title_match: bool,
-) -> (Vec<LyricLine>, Option<f64>, bool) {
-    let Ok((status, body)) = http.get("lrclib.net", path_and_query, "Accept: application/json\r\n")
-    else {
-        return (Vec::new(), None, false);
-    };
-    if status != 200 {
-        return (Vec::new(), None, status == 404);
-    }
-    let Ok(records) = serde_json::from_str::<Vec<LrcLibRecord>>(&body) else {
-        return (Vec::new(), None, true);
-    };
-
+) -> (Vec<LyricLine>, Option<f64>) {
     let song_dur_opt = (duration_secs >= 15.0).then_some(duration_secs);
     let mut best_lines: Vec<LyricLine> = Vec::new();
     let mut best_dur: Option<f64> = None;
@@ -3006,10 +3277,32 @@ fn pick_best_from_search(
                 best_dur = rec.duration;
             }
         } else {
-            return (parsed, rec.duration, true);
+            return (parsed, rec.duration);
         }
     }
-    (best_lines, best_dur, true)
+    (best_lines, best_dur)
+}
+
+fn pick_best_from_search(
+    http: &mut WinHttpClient,
+    path_and_query: &str,
+    duration_secs: f64,
+    expected_title: &str,
+    max_dur_diff: f64,
+    require_title_match: bool,
+) -> (Vec<LyricLine>, Option<f64>, bool) {
+    let (records, ok) = fetch_search_records(http, path_and_query);
+    let Some(records) = records else {
+        return (Vec::new(), None, ok);
+    };
+    let (lines, dur) = pick_best_from_records(
+        &records,
+        duration_secs,
+        expected_title,
+        max_dur_diff,
+        require_title_match,
+    );
+    (lines, dur, true)
 }
 
 #[cfg(target_os = "windows")]
@@ -3046,7 +3339,7 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                 DISK_CACHE_TTL_FOUND_SECS,
                 DISK_CACHE_TTL_NONE_SECS,
             );
-            disk_cache.sweep_to(unix_secs(), DISK_CACHE_MAX_BYTES);
+            let mut initial_sweep_done = false;
             let mut http = WinHttpClient::new();
 
             let notify_ui = |data: TrackLyrics| {
@@ -3060,6 +3353,17 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
             loop {
                 let mut msg = match pending.take() {
                     Some(m) => m,
+                    None if !initial_sweep_done => {
+                        match rx.recv_timeout(std::time::Duration::from_secs(4)) {
+                            Ok(m) => m,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                disk_cache.sweep_to(unix_secs(), DISK_CACHE_MAX_BYTES);
+                                initial_sweep_done = true;
+                                continue;
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
                     None => match rx.recv() {
                         Ok(m) => m,
                         Err(_) => break,
@@ -3129,15 +3433,31 @@ fn start_lyrics_service_inner(wake_ui: Arc<dyn Fn() + Send + Sync>) -> LyricsCon
                             duration_secs: None,
                         });
 
-                        let mut outcome = fetch_synced_lyrics(
-                            &mut http,
-                            &title,
-                            &artist,
-                            &album,
-                            duration_secs,
-                            &source_hint,
-                            video_id.as_deref(),
-                        );
+                        let mut was_cancelled = false;
+                        let mut outcome = {
+                            let mut check_cancel = || {
+                                if let Ok(newer) = rx.try_recv() {
+                                    pending = Some(newer);
+                                    was_cancelled = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            fetch_synced_lyrics(
+                                &mut http,
+                                &title,
+                                &artist,
+                                &album,
+                                duration_secs,
+                                &source_hint,
+                                video_id.as_deref(),
+                                &mut check_cancel,
+                            )
+                        };
+                        if was_cancelled {
+                            continue;
+                        }
 
                         // Stale-while-outage fallback: if upstream failed transiently, serve any
                         // expired-but-previously-found lyrics on disk instead of showing NotFound!
@@ -3605,5 +3925,229 @@ mod tests {
         assert_eq!(sung[0].text, "Hello world & friends");
         assert!((sung[1].time_secs - 65.25).abs() < 0.01);
         assert_eq!(sung[1].text, "Second \"line\"");
+
+        // Ensure substring attribute names (e.g. `append=`) never shadow `end=` or `begin=`
+        let xml_tricky = r#"<p append="99:99.0" prebegin="99:00.0" begin="00:10.0" end="00:15.0">Clean line</p>"#;
+        let tricky = parse_ttml_lines(xml_tricky, Some(60.0));
+        let sung2: Vec<&LyricLine> = tricky.iter().filter(|l| !l.text.is_empty()).collect();
+        assert_eq!(sung2.len(), 1);
+        assert!((sung2[0].time_secs - 10.0).abs() < 0.01);
+        assert_eq!(sung2[0].text, "Clean line");
+    }
+
+    #[test]
+    fn test_sponsorblock_shifts_unshifted_lrc_with_mv_duration_and_guards_already_shifted() {
+        // Real-world case (Official Lyric Video 302s with 8.325s non-music intro [0.675, 9.0]):
+        // LRCLIB record tagged with duration=302s but unshifted studio timestamps (21.22..282.81s).
+        let segs = vec![OfftopicSegment {
+            start: 0.675,
+            end: 9.0,
+            video_duration: 301.781,
+        }];
+        let mut unshifted = vec![
+            LyricLine {
+                time_secs: 21.22,
+                text: "Cách đây vài năm thôi".into(),
+            },
+            LyricLine {
+                time_secs: 273.57,
+                text: "Câu chuyện thật đẹp".into(),
+            },
+            LyricLine {
+                time_secs: 282.81,
+                text: String::new(),
+            },
+        ];
+        assert!(apply_sponsorblock_mv_shift(
+            &mut unshifted,
+            &segs,
+            302.0,
+            Some(302.0)
+        ));
+        assert!((unshifted[0].time_secs - 29.545).abs() < 0.02);
+        assert!((unshifted[1].time_secs - 281.895).abs() < 0.02);
+
+        // Already-shifted MV LRC (29.55..291.14s) must NOT be double-shifted!
+        assert!(!apply_sponsorblock_mv_shift(
+            &mut unshifted,
+            &segs,
+            302.0,
+            Some(302.0)
+        ));
+        assert!((unshifted[0].time_secs - 29.545).abs() < 0.02);
+
+        // Long cinematic MV intro (360s MV with 54.58s intro [0, 54.578] + outro [347, 360.221],
+        // LRCLIB record tagged with duration=361s but unshifted studio timestamps 20.30..283.17s)
+        let long_segs = vec![
+            OfftopicSegment {
+                start: 0.0,
+                end: 54.578,
+                video_duration: 360.221,
+            },
+            OfftopicSegment {
+                start: 347.0,
+                end: 360.221,
+                video_duration: 360.221,
+            },
+        ];
+        let mut long_mv = vec![
+            LyricLine {
+                time_secs: 20.30,
+                text: "Anh như thấy quá khứ chúng ta quay về".into(),
+            },
+            LyricLine {
+                time_secs: 271.10,
+                text: "Một ngày chúng ta sẽ bình an suốt đời".into(),
+            },
+            LyricLine {
+                time_secs: 283.17,
+                text: String::new(),
+            },
+        ];
+        assert!(apply_sponsorblock_mv_shift(
+            &mut long_mv,
+            &long_segs,
+            361.0,
+            Some(361.0)
+        ));
+        assert!((long_mv[0].time_secs - 74.878).abs() < 0.02);
+        assert!((long_mv[1].time_secs - 325.678).abs() < 0.02);
+        // Must NOT double-shift once aligned!
+        assert!(!apply_sponsorblock_mv_shift(
+            &mut long_mv,
+            &long_segs,
+            361.0,
+            Some(361.0)
+        ));
+    }
+
+    #[test]
+    fn test_collect_yt_web_video_candidates_and_pick_best() {
+        let sample = serde_json::json!({
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "cX2uLlc0su4",
+                                                "title": { "runs": [{ "text": "HOÀNG DŨNG - ĐOẠN KẾT MỚI | OFFICIAL AUDIO" }] },
+                                                "lengthText": { "simpleText": "4:55" }
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "I-Y4kN5LXy8",
+                                                "title": { "runs": [{ "text": "ĐOẠN KẾT MỚI | OFFICIAL MV | EP 'YÊN' - 3/3" }] },
+                                                "lengthText": { "simpleText": "6:01" }
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "8n_r-bfiAr0",
+                                                "title": { "runs": [{ "text": "NẾU NGÀY ẤY - Soobin Hoàng Sơn [Acoustic Piano Instrumental Beat]" }] },
+                                                "lengthText": { "simpleText": "5:02" }
+                                            }
+                                        },
+                                        {
+                                            "videoRenderer": {
+                                                "videoId": "BMtaUb-E5Uc",
+                                                "title": { "runs": [{ "text": "NẾU NGÀY ẤY | SOOBIN HOÀNG SƠN [Official Lyric Video]" }] },
+                                                "lengthText": { "simpleText": "5:03" }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let mut cands = Vec::new();
+        collect_yt_web_video_candidates(&sample, &mut cands);
+        assert_eq!(cands.len(), 4);
+
+        // Matches the 6:01 Official MV even when SMTC reports the counterpart Piano Version title
+        assert_eq!(
+            pick_best_yt_video_candidate(
+                &cands,
+                "Đoạn Kết Mới (Piano Version)",
+                "Đoạn Kết Mới",
+                "Hoàng Dũng",
+                361.0
+            )
+            .as_deref(),
+            Some("I-Y4kN5LXy8")
+        );
+
+        // Official Lyric Video (5:03, diff=1s) beats an exact-duration Instrumental Beat (5:02, diff=0s)
+        assert_eq!(
+            pick_best_yt_video_candidate(
+                &cands,
+                "NẾU NGÀY ẤY | SOOBIN HOÀNG SƠN [Official Lyric Video]",
+                "NẾU NGÀY ẤY",
+                "SOOBIN",
+                302.0
+            )
+            .as_deref(),
+            Some("BMtaUb-E5Uc")
+        );
+    }
+
+    #[test]
+    #[ignore = "live network check for YouTube search + SponsorBlock alignment"]
+    fn live_youtube_mv_alignment_smoke() {
+        let mut http = WinHttpClient::new();
+        let mut never_cancel = || false;
+
+        let out1 = fetch_synced_lyrics(
+            &mut http,
+            "Đoạn Kết Mới (Piano Version)",
+            "Hoàng Dũng",
+            "",
+            361.0,
+            "Chrome",
+            None,
+            &mut never_cancel,
+        );
+        assert!(!out1.lines.is_empty(), "expected lyrics for I-Y4kN5LXy8");
+        eprintln!(
+            "I-Y4kN5LXy8 first={:.3}s text={:?} count={}",
+            out1.lines[0].time_secs,
+            out1.lines[0].text,
+            out1.lines.len()
+        );
+        assert!(
+            out1.lines[0].time_secs > 70.0 && out1.lines[0].time_secs < 80.0,
+            "expected ~74.88s, got {:.3}s",
+            out1.lines[0].time_secs
+        );
+
+        let out2 = fetch_synced_lyrics(
+            &mut http,
+            "NẾU NGÀY ẤY | SOOBIN HOÀNG SƠN [Official Lyric Video]",
+            "SOOBIN Official",
+            "",
+            302.0,
+            "Chrome",
+            None,
+            &mut never_cancel,
+        );
+        assert!(!out2.lines.is_empty(), "expected lyrics for BMtaUb-E5Uc");
+        eprintln!(
+            "BMtaUb-E5Uc first={:.3}s text={:?} count={}",
+            out2.lines[0].time_secs,
+            out2.lines[0].text,
+            out2.lines.len()
+        );
+        assert!(
+            out2.lines[0].time_secs > 28.0 && out2.lines[0].time_secs < 32.0,
+            "expected ~29.55s, got {:.3}s",
+            out2.lines[0].time_secs
+        );
     }
 }

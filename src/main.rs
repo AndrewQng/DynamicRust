@@ -12,6 +12,7 @@
 mod audio;
 #[cfg(target_os = "windows")]
 mod backdrop;
+mod browser_bridge;
 mod config;
 mod i18n;
 mod lyrics;
@@ -26,6 +27,7 @@ mod notifications;
 mod perf;
 #[cfg_attr(any(target_os = "linux", target_os = "macos"), path = "linux/renderer.rs")]
 mod renderer;
+mod spotify_auth;
 #[cfg_attr(target_os = "linux", path = "linux/system.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/system.rs")]
 mod system;

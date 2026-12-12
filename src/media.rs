@@ -14,6 +14,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
     PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Storage::Streams::{DataReader, DataReaderLoadOperation};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
@@ -48,6 +49,12 @@ pub struct MediaInfo {
     pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
     pub thumbnail_id: u64,
     pub browser_tab_hint: Option<crate::notifications::BrowserTabHint>,
+    pub spotify_liked: Option<bool>,
+    pub shuffle_active: bool,
+    pub repeat_mode: u8,
+    pub can_shuffle: bool,
+    pub can_repeat: bool,
+    pub can_like: bool,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -65,6 +72,12 @@ impl PartialEq for MediaInfo {
             && self.duration_secs == other.duration_secs
             && (self.playback_rate - other.playback_rate).abs() < 0.001
             && self.thumbnail_id == other.thumbnail_id
+            && self.spotify_liked == other.spotify_liked
+            && self.shuffle_active == other.shuffle_active
+            && self.repeat_mode == other.repeat_mode
+            && self.can_shuffle == other.can_shuffle
+            && self.can_repeat == other.can_repeat
+            && self.can_like == other.can_like
             && self.session_index == other.session_index
             && self.session_count == other.session_count
     }
@@ -84,22 +97,33 @@ impl MediaInfo {
 #[derive(Debug, Clone)]
 pub enum MediaCommand {
     TogglePlay,
+    Pause,
     Next,
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    ToggleLike,
+    ToggleShuffle,
+    CycleRepeat,
 }
 
 enum MediaMsg {
     Cmd(MediaCommand),
     PropsChanged,
     SmcEvent,
+    TriggerSpotifySync,
+    SpotifyLikedResult {
+        track_key: String,
+        track_id: String,
+        liked: bool,
+    },
 }
 
 pub struct MediaController {
     pub latest: Arc<Mutex<MediaInfo>>,
     tx: Sender<MediaMsg>,
     web_browsing_mode: Arc<AtomicBool>,
+    spotify_client_id: Arc<Mutex<String>>,
 }
 
 impl MediaController {
@@ -112,6 +136,20 @@ impl MediaController {
         if prev != enabled {
             let _ = self.tx.send(MediaMsg::PropsChanged);
         }
+    }
+
+    pub fn set_spotify_client_id(&self, id: &str) {
+        if let Ok(mut g) = self.spotify_client_id.lock() {
+            let trimmed = id.trim().to_string();
+            if *g != trimmed {
+                *g = trimmed;
+                let _ = self.tx.send(MediaMsg::TriggerSpotifySync);
+            }
+        }
+    }
+
+    pub fn trigger_spotify_sync(&self) {
+        let _ = self.tx.send(MediaMsg::TriggerSpotifySync);
     }
 }
 
@@ -273,6 +311,12 @@ fn detect_youtube_window_fallback() -> Option<MediaInfo> {
         thumbnail_bytes: None,
         thumbnail_id: 0,
         browser_tab_hint: None,
+        spotify_liked: None,
+        shuffle_active: false,
+        repeat_mode: 0,
+        can_shuffle: false,
+        can_repeat: false,
+        can_like: false,
         session_index: 0,
         session_count: 1,
     })
@@ -865,6 +909,25 @@ fn execute_command(
                 }
                 handled_by_smtc = true;
             }
+            MediaCommand::Pause => {
+                if let Ok(sessions) = collect_real_sessions(mgr) {
+                    for s in sessions {
+                        let is_playing = s
+                            .GetPlaybackInfo()
+                            .ok()
+                            .and_then(|i| i.PlaybackStatus().ok())
+                            == Some(
+                                GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+                            );
+                        if is_playing {
+                            if let Ok(op) = s.TryPauseAsync() {
+                                let _ = await_op(&op, Duration::from_millis(250));
+                            }
+                        }
+                    }
+                }
+                handled_by_smtc = true;
+            }
             ref other => {
                 if let Ok((Some(s), _, _)) = pick_session(mgr, pinned_app_id, active_app_id, None) {
                     handled_by_smtc = true;
@@ -916,7 +979,66 @@ fn execute_command(
                                 }
                             }
                         }
-                        MediaCommand::SwitchSession(_) => {}
+                        MediaCommand::ToggleShuffle => {
+                            let app_id = s
+                                .SourceAppUserModelId()
+                                .map(|v| v.to_string())
+                                .unwrap_or_default();
+                            if prettify_app_id(&app_id) == "Apple Music" {
+                                let _ = crate::notifications::toggle_apple_music_shuffle_uia();
+                            } else if is_browser_app_id(&app_id)
+                                && crate::browser_bridge::live_state()
+                                    .is_some_and(|st| st.can_shuffle)
+                            {
+                                let _ = crate::browser_bridge::send_command("toggle_shuffle");
+                            } else {
+                                let cur = s
+                                    .GetPlaybackInfo()
+                                    .ok()
+                                    .and_then(|pb| pb.IsShuffleActive().ok())
+                                    .and_then(|v| v.Value().ok())
+                                    .unwrap_or(false);
+                                if let Ok(op) = s.TryChangeShuffleActiveAsync(!cur) {
+                                    let _ = await_op(&op, Duration::from_millis(400));
+                                }
+                            }
+                        }
+                        MediaCommand::CycleRepeat => {
+                            let app_id = s
+                                .SourceAppUserModelId()
+                                .map(|v| v.to_string())
+                                .unwrap_or_default();
+                            if prettify_app_id(&app_id) == "Apple Music" {
+                                let _ = crate::notifications::cycle_apple_music_repeat_uia();
+                            } else if is_browser_app_id(&app_id)
+                                && crate::browser_bridge::live_state()
+                                    .is_some_and(|st| st.can_repeat)
+                            {
+                                let _ = crate::browser_bridge::send_command("cycle_repeat");
+                            } else {
+                                let cur = s
+                                    .GetPlaybackInfo()
+                                    .ok()
+                                    .and_then(|pb| pb.AutoRepeatMode().ok())
+                                    .and_then(|v| v.Value().ok())
+                                    .unwrap_or(MediaPlaybackAutoRepeatMode::None);
+                                let next = match cur {
+                                    MediaPlaybackAutoRepeatMode::None => {
+                                        MediaPlaybackAutoRepeatMode::List
+                                    }
+                                    MediaPlaybackAutoRepeatMode::List => {
+                                        MediaPlaybackAutoRepeatMode::Track
+                                    }
+                                    _ => MediaPlaybackAutoRepeatMode::None,
+                                };
+                                if let Ok(op) = s.TryChangeAutoRepeatModeAsync(next) {
+                                    let _ = await_op(&op, Duration::from_millis(400));
+                                }
+                            }
+                        }
+                        MediaCommand::SwitchSession(_)
+                        | MediaCommand::ToggleLike
+                        | MediaCommand::Pause => {}
                     }
                 }
             }
@@ -939,7 +1061,9 @@ fn execute_command(
 #[derive(Debug, Clone)]
 struct AppleMusicSyncState {
     track_key: String,
+    track_started_at: Instant,
     last_uia_pos: Option<f64>,
+    prev_poll_at: Option<Instant>,
     anchor_pos: f64,
     anchor_at: Instant,
     duration_secs: f64,
@@ -951,7 +1075,9 @@ impl AppleMusicSyncState {
     fn new(now: Instant) -> Self {
         Self {
             track_key: String::new(),
+            track_started_at: now,
             last_uia_pos: None,
+            prev_poll_at: None,
             anchor_pos: 0.0,
             anchor_at: now,
             duration_secs: 0.0,
@@ -962,7 +1088,9 @@ impl AppleMusicSyncState {
 
     fn reset(&mut self, track_key: String, dur_secs: f64, is_playing: bool, now: Instant) {
         self.track_key = track_key;
+        self.track_started_at = now;
         self.last_uia_pos = None;
+        self.prev_poll_at = None;
         self.anchor_pos = 0.0;
         self.anchor_at = now;
         self.duration_secs = dur_secs.max(0.0);
@@ -1012,16 +1140,37 @@ impl AppleMusicSyncState {
             };
 
             if let Some(pos) = sample_pos {
-                let step_changed = self
-                    .last_uia_pos
-                    .map(|prev| (pos - prev).abs() >= 0.5)
-                    .unwrap_or(true);
-                let big_drift = (pos - predicted).abs() >= 1.8;
-                if step_changed || big_drift {
-                    self.anchor_pos = pos;
+                let is_integer_tick = pos.fract().abs() < 0.01;
+                let est_pos = if is_integer_tick && is_playing {
+                    if self.last_uia_pos.is_none() {
+                        if pos > 0.0 { pos + 0.35 } else { 0.0 }
+                    } else {
+                        let poll_half_lag = self
+                            .prev_poll_at
+                            .map(|t| now.duration_since(t).as_secs_f64().min(0.6) * 0.5)
+                            .unwrap_or(0.2);
+                        pos + poll_half_lag
+                    }
+                } else {
+                    pos
+                };
+                let est_pos = if self.duration_secs > 0.0 {
+                    est_pos.min(self.duration_secs)
+                } else {
+                    est_pos
+                };
+
+                let big_drift = (est_pos - predicted).abs() >= 1.5;
+                if self.last_uia_pos.is_none() || big_drift || !is_playing {
+                    self.anchor_pos = est_pos;
                     self.anchor_at = now;
-                    self.last_uia_pos = Some(pos);
+                } else if est_pos > predicted + 0.20 {
+                    // Blend smoothly forward without ever snapping backwards on integer-second UIA ticks
+                    self.anchor_pos = predicted + (est_pos - predicted) * 0.5;
+                    self.anchor_at = now;
                 }
+                self.last_uia_pos = Some(pos);
+                self.prev_poll_at = Some(now);
             }
         }
 
@@ -1137,6 +1286,7 @@ fn spawn_media_thread(
     tx_events: Sender<MediaMsg>,
     rx: Receiver<MediaMsg>,
     web_browsing_mode: Arc<AtomicBool>,
+    spotify_client_id: Arc<Mutex<String>>,
 ) {
     let _ = std::thread::Builder::new()
         .name("media-smtc".to_string())
@@ -1144,6 +1294,12 @@ fn spawn_media_thread(
         .spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            {
+                let tx_bridge = tx_events.clone();
+                crate::browser_bridge::start(Arc::new(move || {
+                    let _ = tx_bridge.send(MediaMsg::SmcEvent);
+                }));
             }
 
             let mut manager: Option<GlobalSystemMediaTransportControlsSessionManager> = None;
@@ -1167,7 +1323,11 @@ fn spawn_media_thread(
             let mut prev_was_playing = false;
             let mut cached_is_apple_music = false;
             let mut cached_tab_hint: Option<crate::notifications::BrowserTabHint> = None;
+            let mut tab_hint_attempts: u8 = 0;
             let mut am_sync = AppleMusicSyncState::new(Instant::now());
+            let mut spotify_liked_override: Option<(String, bool)> = None;
+            let mut cached_spotify_track_id: Option<(String, String)> = None;
+            let mut spotify_checked_key = String::new();
 
             loop {
                 if manager.is_none() {
@@ -1186,7 +1346,72 @@ fn spawn_media_thread(
                 let mut handle_msg = |msg: MediaMsg,
                                       mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>,
                                       pinned: &mut Option<String>,
-                                      active_id: Option<&str>| match msg {
+                                      active_id: Option<&str>,
+                                      track_key: &str,
+                                      liked_ov: &mut Option<(String, bool)>,
+                                      tid_cache: &mut Option<(String, String)>,
+                                      checked_key: &mut String| match msg {
+                    MediaMsg::Cmd(MediaCommand::ToggleLike) => {
+                        let browser_like = active_id
+                            .is_some_and(is_browser_app_id)
+                            && crate::browser_bridge::live_state().is_some_and(|st| st.can_like);
+                        if browser_like {
+                            let _ = crate::browser_bridge::send_command("toggle_like");
+                            had_smtc_event = true;
+                        } else {
+                            let cid = spotify_client_id
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            if !cid.is_empty() && crate::spotify_auth::is_connected() {
+                                let tk = track_key.to_string();
+                                let cached_tid = tid_cache.as_ref().and_then(|(k, id)| {
+                                    if k == &tk {
+                                        Some(id.clone())
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let cur_liked = liked_ov.as_ref().and_then(|(k, l)| {
+                                    if k == &tk {
+                                        Some(*l)
+                                    } else {
+                                        None
+                                    }
+                                });
+                                let tx_done = tx_events.clone();
+                                let _ = std::thread::Builder::new()
+                                    .name("spotify-like-toggle".to_string())
+                                    .stack_size(256 * 1024)
+                                    .spawn(move || {
+                                        let (tid, now_liked) =
+                                            if let (Some(id), Some(cur)) = (cached_tid, cur_liked) {
+                                                (id, cur)
+                                            } else if let Some((id, cur)) =
+                                                crate::spotify_auth::fetch_current_track_liked(&cid)
+                                            {
+                                                (id, cur)
+                                            } else {
+                                                return;
+                                            };
+                                        let target = !now_liked;
+                                        let liked = if crate::spotify_auth::set_track_liked(
+                                            &cid, &tid, target,
+                                        ) {
+                                            target
+                                        } else {
+                                            now_liked
+                                        };
+                                        let _ = tx_done.send(MediaMsg::SpotifyLikedResult {
+                                            track_key: tk,
+                                            track_id: tid,
+                                            liked,
+                                        });
+                                    });
+                            }
+                            had_smtc_event = true;
+                        }
+                    }
                     MediaMsg::Cmd(cmd) => {
                         execute_command(cmd, mgr, pinned, active_id);
                         had_command = true;
@@ -1200,13 +1425,44 @@ fn spawn_media_thread(
                     MediaMsg::SmcEvent => {
                         had_smtc_event = true;
                     }
+                    MediaMsg::TriggerSpotifySync => {
+                        checked_key.clear();
+                        had_smtc_event = true;
+                    }
+                    MediaMsg::SpotifyLikedResult {
+                        track_key: tk,
+                        track_id,
+                        liked,
+                    } => {
+                        *tid_cache = Some((tk.clone(), track_id));
+                        *liked_ov = Some((tk, liked));
+                        had_smtc_event = true;
+                    }
                 };
 
                 if let Some(msg) = pending_msg.take() {
-                    handle_msg(msg, &manager, &mut pinned_app_id, active_app_id.as_deref());
+                    handle_msg(
+                        msg,
+                        &manager,
+                        &mut pinned_app_id,
+                        active_app_id.as_deref(),
+                        &cached_track_key,
+                        &mut spotify_liked_override,
+                        &mut cached_spotify_track_id,
+                        &mut spotify_checked_key,
+                    );
                 }
                 while let Ok(msg) = rx.try_recv() {
-                    handle_msg(msg, &manager, &mut pinned_app_id, active_app_id.as_deref());
+                    handle_msg(
+                        msg,
+                        &manager,
+                        &mut pinned_app_id,
+                        active_app_id.as_deref(),
+                        &cached_track_key,
+                        &mut spotify_liked_override,
+                        &mut cached_spotify_track_id,
+                        &mut spotify_checked_key,
+                    );
                 }
                 if had_command {
                     std::thread::sleep(Duration::from_millis(45));
@@ -1282,6 +1538,40 @@ fn spawn_media_thread(
                                             if r > 0.1 && r <= 4.0 {
                                                 playback_rate = r;
                                             }
+                                        }
+                                    }
+                                    if let Ok(ctrls) = pb.Controls() {
+                                        next_info.can_shuffle =
+                                            ctrls.IsShuffleEnabled().unwrap_or(false);
+                                        next_info.can_repeat =
+                                            ctrls.IsRepeatEnabled().unwrap_or(false);
+                                    }
+                                    next_info.shuffle_active = pb
+                                        .IsShuffleActive()
+                                        .ok()
+                                        .and_then(|v| v.Value().ok())
+                                        .unwrap_or(false);
+                                    next_info.repeat_mode = match pb
+                                        .AutoRepeatMode()
+                                        .ok()
+                                        .and_then(|v| v.Value().ok())
+                                    {
+                                        Some(MediaPlaybackAutoRepeatMode::List) => 1,
+                                        Some(MediaPlaybackAutoRepeatMode::Track) => 2,
+                                        _ => 0,
+                                    };
+                                }
+                                if next_info.is_apple_music {
+                                    next_info.can_shuffle = true;
+                                    next_info.can_repeat = true;
+                                    if let Some(am_ctrl) =
+                                        crate::notifications::read_apple_music_uia_controls()
+                                    {
+                                        if let Some(sh) = am_ctrl.shuffle {
+                                            next_info.shuffle_active = sh;
+                                        }
+                                        if let Some(rp) = am_ctrl.repeat_mode {
+                                            next_info.repeat_mode = rp;
                                         }
                                     }
                                 }
@@ -1576,16 +1866,22 @@ fn spawn_media_thread(
                                             if !next_info.has_valid_position
                                                 || next_info.duration_secs <= 0.0
                                             {
+                                                let poll_interval = if am_sync
+                                                    .track_started_at
+                                                    .elapsed()
+                                                    < Duration::from_millis(2500)
+                                                {
+                                                    Duration::from_millis(250)
+                                                } else {
+                                                    Duration::from_millis(850)
+                                                };
                                                 let poll_due = track_changed
                                                     || props_changed
                                                     || had_command
                                                     || (next_info.is_playing
                                                         && am_sync
                                                             .last_uia_poll
-                                                            .map(|t| {
-                                                                t.elapsed()
-                                                                    >= Duration::from_millis(450)
-                                                            })
+                                                            .map(|t| t.elapsed() >= poll_interval)
                                                             .unwrap_or(true));
                                                 let uia_sample = if poll_due {
                                                     am_sync.last_uia_poll = Some(now_inst);
@@ -1617,20 +1913,26 @@ fn spawn_media_thread(
                                         if next_info.app_name == "Apple Music" {
                                             cached_is_apple_music = true;
                                             cached_tab_hint = None;
+                                            tab_hint_attempts = 0;
                                         } else if !is_browser_app_id(&next_info.raw_app_id)
                                             || next_info.title.trim().is_empty()
                                         {
                                             cached_is_apple_music = false;
                                             cached_tab_hint = None;
-                                        } else if track_changed || cached_tab_hint.is_none() {
+                                            tab_hint_attempts = 0;
+                                        } else if track_changed
+                                            || (cached_tab_hint.is_none() && tab_hint_attempts < 2)
+                                        {
                                             let cooldown_ok = last_apple_music_uia_check
                                                 .map(|t| t.elapsed() >= Duration::from_millis(1200))
                                                 .unwrap_or(true);
                                             if track_changed {
                                                 cached_tab_hint = None;
+                                                tab_hint_attempts = 0;
                                             }
                                             if cooldown_ok {
                                                 last_apple_music_uia_check = Some(Instant::now());
+                                                tab_hint_attempts = tab_hint_attempts.saturating_add(1);
                                                 let (is_am, hint) =
                                                     crate::notifications::inspect_browser_media_tab(
                                                         &next_info.raw_app_id,
@@ -1663,6 +1965,77 @@ fn spawn_media_thread(
                                         }
                                         next_info.thumbnail_bytes = fresh_thumb;
                                         next_info.thumbnail_id = thumb_tracker.current_id;
+                                        if track_changed {
+                                            spotify_liked_override = None;
+                                            cached_spotify_track_id = None;
+                                            spotify_checked_key.clear();
+                                        }
+                                        let is_spotify_session = next_info
+                                            .app_name
+                                            .eq_ignore_ascii_case("Spotify")
+                                            || cached_tab_hint
+                                                .as_ref()
+                                                .is_some_and(|h| h.is_spotify_web);
+                                        if is_spotify_session
+                                            && !cached_track_key.is_empty()
+                                            && spotify_checked_key != cached_track_key
+                                            && crate::spotify_auth::is_connected()
+                                        {
+                                            let cid = spotify_client_id
+                                                .lock()
+                                                .map(|g| g.clone())
+                                                .unwrap_or_default();
+                                            if !cid.is_empty() {
+                                                spotify_checked_key = cached_track_key.clone();
+                                                let tk = cached_track_key.clone();
+                                                let tx_done = tx_events.clone();
+                                                let _ = std::thread::Builder::new()
+                                                    .name("spotify-like-sync".to_string())
+                                                    .stack_size(256 * 1024)
+                                                    .spawn(move || {
+                                                        std::thread::sleep(Duration::from_millis(250));
+                                                        let res = crate::spotify_auth::fetch_current_track_liked(&cid)
+                                                            .or_else(|| {
+                                                                std::thread::sleep(Duration::from_millis(900));
+                                                                crate::spotify_auth::fetch_current_track_liked(&cid)
+                                                            });
+                                                        if let Some((tid, liked)) = res {
+                                                            let _ = tx_done.send(
+                                                                MediaMsg::SpotifyLikedResult {
+                                                                    track_key: tk,
+                                                                    track_id: tid,
+                                                                    liked,
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                            }
+                                        }
+                                        next_info.spotify_liked = spotify_liked_override
+                                            .as_ref()
+                                            .and_then(|(k, liked)| {
+                                                if k == &cached_track_key {
+                                                    Some(*liked)
+                                                } else {
+                                                    None
+                                                }
+                                            });
+                                        if is_browser_app_id(&next_info.raw_app_id) {
+                                            if let Some(bs) = crate::browser_bridge::live_state() {
+                                                next_info.can_shuffle = bs.can_shuffle;
+                                                next_info.can_repeat = bs.can_repeat;
+                                                next_info.can_like = bs.can_like;
+                                                if let Some(sh) = bs.shuffle {
+                                                    next_info.shuffle_active = sh;
+                                                }
+                                                if let Some(rp) = bs.repeat {
+                                                    next_info.repeat_mode = rp;
+                                                }
+                                                if let Some(lk) = bs.liked {
+                                                    next_info.spotify_liked = Some(lk);
+                                                }
+                                            }
+                                        }
 
                                         // Maintain the single-track PlayingMusicGuard ONLY for actively
                                         // playing real browser music; only clear THIS browser's guard
@@ -1779,6 +2152,12 @@ fn spawn_media_thread(
                             || guard.duration_secs != next_info.duration_secs
                             || (guard.effective_rate() - next_info.effective_rate()).abs() > 0.005
                             || guard.thumbnail_id != next_info.thumbnail_id
+                            || guard.spotify_liked != next_info.spotify_liked
+                            || guard.shuffle_active != next_info.shuffle_active
+                            || guard.repeat_mode != next_info.repeat_mode
+                            || guard.can_shuffle != next_info.can_shuffle
+                            || guard.can_repeat != next_info.can_repeat
+                            || guard.can_like != next_info.can_like
                             || guard.browser_tab_hint != next_info.browser_tab_hint
                             || guard.session_index != next_info.session_index
                             || guard.session_count != next_info.session_count;
@@ -1876,6 +2255,7 @@ pub fn start_media_service(
     let latest = Arc::new(Mutex::new(MediaInfo::default()));
     let (tx, rx) = mpsc::channel();
     let web_browsing_mode = Arc::new(AtomicBool::new(initial_web_browsing_mode));
+    let spotify_client_id = Arc::new(Mutex::new(String::new()));
     spawn_media_thread(
         hwnd_raw,
         msg_id,
@@ -1883,11 +2263,13 @@ pub fn start_media_service(
         tx.clone(),
         rx,
         web_browsing_mode.clone(),
+        spotify_client_id.clone(),
     );
     MediaController {
         latest,
         tx,
         web_browsing_mode,
+        spotify_client_id,
     }
 }
 
@@ -2101,7 +2483,7 @@ mod tests {
         let mut st = AppleMusicSyncState::new(t0);
         st.reset("Song|Artist".to_string(), 0.0, true, t0);
 
-        // First UIA sample at 12s / 210s anchors immediately
+        // First UIA sample at 12s / 210s applies +0.35s midpoint offset to eliminate integer-truncation lag
         let (p1, at1, d1) = st.update(
             t0 + Duration::from_millis(200),
             true,
@@ -2112,11 +2494,11 @@ mod tests {
                 progress_ratio: None,
             }),
         );
-        assert_eq!(p1, 12.0);
+        assert!((p1 - 12.35).abs() < 0.01);
         assert_eq!(at1, t0 + Duration::from_millis(200));
         assert_eq!(d1, 210.0);
 
-        // Same UIA integer second 450ms later must NOT snap anchor backwards!
+        // Same UIA integer second 450ms later must NEVER snap anchor backwards!
         let (p2, at2, _) = st.update(
             t0 + Duration::from_millis(650),
             true,
@@ -2127,11 +2509,11 @@ mod tests {
                 progress_ratio: None,
             }),
         );
-        assert_eq!(p2, 12.0);
+        assert_eq!(p2, p1);
         assert_eq!(at2, at1);
 
-        // Next integer second (13s) updates anchor cleanly
-        let (p3, at3, _) = st.update(
+        // Next integer second (13s) stays monotonic (no backward jump)
+        let (p3, _, _) = st.update(
             t0 + Duration::from_millis(1200),
             true,
             1.0,
@@ -2141,11 +2523,24 @@ mod tests {
                 progress_ratio: None,
             }),
         );
-        assert_eq!(p3, 13.0);
-        assert_eq!(at3, t0 + Duration::from_millis(1200));
+        assert!(p3 >= p2);
 
-        // Window minimized (UIA = None) + paused after 2s freezes at ~15s cleanly
-        let (p4, _, _) = st.update(t0 + Duration::from_millis(3200), false, 1.0, None);
-        assert!((p4 - 15.0).abs() < 0.05);
+        // User seek (>= 1.5s jump) snaps immediately
+        let (p_seek, at_seek, _) = st.update(
+            t0 + Duration::from_millis(2000),
+            true,
+            1.0,
+            Some(AppleMusicTimeline {
+                position_secs: 45.0,
+                duration_secs: 210.0,
+                progress_ratio: None,
+            }),
+        );
+        assert!((45.0..=45.5).contains(&p_seek));
+        assert_eq!(at_seek, t0 + Duration::from_millis(2000));
+
+        // Window minimized (UIA = None) + paused after 1.5s freezes at ~46.5s cleanly
+        let (p4, _, _) = st.update(t0 + Duration::from_millis(3500), false, 1.0, None);
+        assert!((p4 - (p_seek + 1.5)).abs() < 0.05);
     }
 }

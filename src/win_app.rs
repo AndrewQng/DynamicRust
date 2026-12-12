@@ -36,10 +36,11 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::{
-    RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK,
+    RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -71,6 +72,10 @@ const WM_APP_AUDIO_DEVICES: u32 = WM_APP + 6;
 const WM_APP_NOTIFICATION: u32 = WM_APP + 7;
 const WM_APP_LYRICS: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
+const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
+const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
+const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
+const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
 
@@ -183,6 +188,7 @@ const DBT_DEVICEARRIVAL: usize = 0x8000;
 const DBT_DEVICEREMOVECOMPLETE: usize = 0x8004;
 
 /// Returns `true` for primary and secondary Windows Taskbar window classes.
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_taskbar_class(class_name: &str) -> bool {
     matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
 }
@@ -264,6 +270,20 @@ fn sync_taskbar_owner(ctx: &mut AppContext) {
     }
 }
 
+#[inline]
+fn wide_eq_ascii(wide: &[u16], ascii: &str) -> bool {
+    let b = ascii.as_bytes();
+    if wide.len() != b.len() {
+        return false;
+    }
+    for (&w, &c) in wide.iter().zip(b.iter()) {
+        if w != c as u16 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Checks whether a visible Windows Taskbar (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) on the
 /// SAME monitor currently sits above `hwnd` in the Z-order. Walks up to 96 sibling handles (`<10 µs`).
 fn is_taskbar_above(hwnd: HWND) -> bool {
@@ -286,12 +306,10 @@ fn is_taskbar_above(hwnd: HWND) -> bool {
             if len == 0 || len >= buf.len() {
                 continue;
             }
-            if let Ok(name) = String::from_utf16(&buf[..len]) {
-                if is_taskbar_class(&name)
-                    && MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST) == target_mon
-                {
-                    return true;
-                }
+            let is_tb = wide_eq_ascii(&buf[..len], "Shell_TrayWnd")
+                || wide_eq_ascii(&buf[..len], "Shell_SecondaryTrayWnd");
+            if is_tb && MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST) == target_mon {
+                return true;
             }
         }
     }
@@ -381,7 +399,13 @@ struct AppContext {
     fullscreen_timer_on: bool,
     clock_timer_on: bool,
     pending_gpu_trim: bool,
-    _tray: TrayIcon,
+    pending_manual_trim: bool,
+    idle_trimmed: bool,
+    startup_trimmed: bool,
+    raw_mouse_registered: bool,
+    last_tray_menu_at: Instant,
+    pending_tray_pt: Option<POINT>,
+    tray: TrayIcon,
     visible: bool,
     hidden_by_fullscreen: bool,
 }
@@ -550,6 +574,30 @@ fn sync_timers(ctx: &mut AppContext) {
             ctx.hover_guard_ms = want_guard_ms;
         }
 
+        // 5b. Unregister global mouse Raw Input when hidden/fullscreen so 1000-4000Hz gaming mice
+        // never wake our UI thread while the Island is hidden!
+        let want_raw_mouse = ctx.visible && !ctx.hidden_by_fullscreen;
+        if want_raw_mouse != ctx.raw_mouse_registered {
+            let rid = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: if want_raw_mouse {
+                    RIDEV_INPUTSINK
+                } else {
+                    RIDEV_REMOVE
+                },
+                hwndTarget: if want_raw_mouse {
+                    ctx.hwnd
+                } else {
+                    HWND::default()
+                },
+            };
+            if RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32).is_ok()
+            {
+                ctx.raw_mouse_registered = want_raw_mouse;
+            }
+        }
+
         // 6. Laptop LCD brightness HUD monitor (ONLY on laptops with \\.\LCD + show_system_huds; 0 timers on desktops!)
         let want_bright = ctx.has_laptop_lcd && ctx.ui.config.show_system_huds && ctx.visible;
         if want_bright && !ctx.brightness_timer_on {
@@ -684,18 +732,51 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
         y: cap_cy_px.round() as i32,
     };
 
-    let (mon, _, new_dpi) = get_monitor_info_for_point(target_pt, ctx.dpi);
+    let (mon, work, new_dpi) = get_monitor_info_for_point(target_pt, ctx.dpi);
     let new_scale = (new_dpi / 96.0).max(1.0);
     let mon_w_dip = ((mon.right - mon.left) as f32 / new_scale).max(320.0);
     let mon_h_dip = ((mon.bottom - mon.top) as f32 / new_scale).max(320.0);
+    let work_bottom_dip = ((work.bottom - mon.top) as f32 / new_scale).clamp(120.0, mon_h_dip);
 
     let cap_cx_dip = (cap_cx_px - mon.left as f32) / new_scale;
     let cap_cy_dip = (cap_cy_px - mon.top as f32) / new_scale;
     let cap_left = cap_cx_dip - cap.w * 0.5;
     let cap_top = cap_cy_dip - cap.h * 0.5;
 
-    let c_left = cap_left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
-    let c_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
+    let mut c_left = cap_left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
+    let mut c_top = cap_top.clamp(4.0, (mon_h_dip - cap.h - 4.0).max(4.0));
+
+    let shift_held = unsafe { GetAsyncKeyState(VK_SHIFT.0 as i32) } < 0;
+    if ctx.ui.config.magnetic_snap && !shift_held {
+        let snap = crate::ui::compute_magnetic_snap(
+            c_left,
+            c_top,
+            cap.w,
+            cap.h,
+            mon_w_dip,
+            mon_h_dip,
+            work_bottom_dip,
+            ctx.ui.config.island_shape == "notch",
+            24.0,
+        );
+        if let Some(preset) = snap.preset {
+            ctx.ui.config.dock_position = preset.to_string();
+            ctx.ui.config.monitor_anchor_x = Some((mon.left + mon.right) / 2);
+            ctx.ui.config.monitor_anchor_y = Some((mon.top + mon.bottom) / 2);
+            let _ = config::save_config(&ctx.ui.config);
+
+            let (_, _, expand_up, align, rect, actual_dpi) =
+                position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
+            ctx.dpi = actual_dpi;
+            ctx.win_rect = rect;
+            ctx.ui.set_anchor(expand_up, align);
+            refresh_monitor_hz(ctx);
+            sync_timers(ctx);
+            return;
+        }
+        c_left = snap.left.clamp(4.0, (mon_w_dip - cap.w - 4.0).max(4.0));
+        c_top = snap.top.clamp(0.0, (mon_h_dip - cap.h - 2.0).max(4.0));
+    }
     let c_right = c_left + cap.w;
     let c_bottom = c_top + cap.h;
     let c_cx = c_left + cap.w * 0.5;
@@ -860,7 +941,7 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
     }
 
     let inside = if in_halo {
-        let cap = ctx.ui.capsule_rect;
+        let cap = ctx.ui.hover_hit_rect();
         let lx = (pt.x - wr.left) as f64 / scale;
         let ly = (pt.y - wr.top) as f64 / scale;
         let pad = 2.0;
@@ -919,7 +1000,9 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
         ctx.ui.config.fullscreen_auto_hide && system::is_fullscreen_app_active(ctx.hwnd);
     if should_hide && !ctx.hidden_by_fullscreen {
         ctx.hidden_by_fullscreen = true;
-        ctx.ui.expanded = false;
+        if !ctx.ui.config.keep_expanded {
+            ctx.ui.expanded = false;
+        }
         ctx.ui.audio_picker_open = false;
         unsafe {
             let _ = ShowWindow(ctx.hwnd, SW_HIDE);
@@ -927,6 +1010,9 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
         sync_timers(ctx);
     } else if !should_hide && ctx.hidden_by_fullscreen {
         ctx.hidden_by_fullscreen = false;
+        if ctx.ui.config.keep_expanded {
+            ctx.ui.expanded = true;
+        }
         unsafe {
             let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
         }
@@ -936,8 +1022,8 @@ fn check_fullscreen_state(ctx: &mut AppContext) {
 }
 
 /// Event-driven WinEventHook callback fired instantly (<1ms) on foreground changes and shell menu
-/// dismissals (e.g. pressing Win key / Start Menu / Taskbar popups): drives Fullscreen Auto-Hide
-/// and Taskbar Topmost reinforcement with ZERO continuous polling!
+/// dismissals: posts an asynchronous check to our UI queue and returns immediately so Alt+Tab
+/// (especially from Chromium/Chrome) NEVER experiences synchronous DWM or Z-order stalls!
 unsafe extern "system" fn win_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
@@ -950,18 +1036,10 @@ unsafe extern "system" fn win_event_proc(
     if event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MENUPOPUPEND {
         return;
     }
-    with_ctx(|ctx| {
-        if event == EVENT_SYSTEM_FOREGROUND {
-            check_fullscreen_state(ctx);
-        }
-        if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active {
-            // When owned by Shell_TrayWnd, avoid blindly calling SetWindowPos while Start Menu
-            // lifts the owner into ZBID_IMMERSIVE_MOGO; only re-seat if Shell_TrayWnd is above us.
-            let has_owner = !ctx.taskbar_owner.is_invalid();
-            ensure_above_taskbar(ctx.hwnd, !has_owner);
-            arm_topmost_burst(ctx);
-        }
-    });
+    let target_hwnd = with_ctx(|ctx| ctx.hwnd);
+    if let Some(hwnd) = target_hwnd {
+        let _ = PostMessageW(hwnd, WM_APP_FOREGROUND_CHECK, WPARAM(event as usize), LPARAM(0));
+    }
 }
 
 fn sync_lyrics_request(ctx: &mut AppContext) {
@@ -969,14 +1047,19 @@ fn sync_lyrics_request(ctx: &mut AppContext) {
         && ctx.ui.media.has_session
         && !ctx.ui.media.title.trim().is_empty()
     {
-        let source_hint = ctx
+        let tab_title = ctx
             .ui
             .media
             .browser_tab_hint
             .as_ref()
             .map(|h| h.tab_title.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&ctx.ui.media.app_name);
+            .filter(|s| !s.is_empty());
+        let source_hint_owned: std::borrow::Cow<'_, str> = match tab_title {
+            Some(t) if t.to_ascii_lowercase().contains("youtube") => std::borrow::Cow::Borrowed(t),
+            Some(t) => std::borrow::Cow::Owned(format!("{t} | {}", ctx.ui.media.app_name)),
+            None => std::borrow::Cow::Borrowed(&ctx.ui.media.app_name),
+        };
+        let source_hint = source_hint_owned.as_ref();
         let video_id = ctx
             .ui
             .media
@@ -1024,6 +1107,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 }
                 ctx.media_ctrl
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
+                ctx.media_ctrl
+                    .set_spotify_client_id(&ctx.ui.config.spotify_client_id);
                 if (ctx.ui.config.show_sys_stats && !prev_sys)
                     || (ctx.ui.config.show_battery && !prev_bat)
                     || (ctx.ui.config.show_privacy_dots && !prev_priv)
@@ -1152,8 +1237,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             }
             UiEffect::TrimRam => {
                 ctx.pending_gpu_trim = true;
-                perf::trim_process_working_set();
-                ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+                ctx.pending_manual_trim = ctx.ui.expanded;
             }
             UiEffect::ResetConfig => {
                 let mut def = AppConfig::default();
@@ -1185,6 +1269,92 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.ui.set_anchor(expand_up, align);
                 refresh_monitor_hz(ctx);
                 sync_timers(ctx);
+            }
+            UiEffect::PasteFocusedField => {
+                unsafe {
+                    use windows::Win32::System::DataExchange::{
+                        CloseClipboard, GetClipboardData, OpenClipboard,
+                    };
+                    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+                    if OpenClipboard(ctx.hwnd).is_ok() {
+                        if let Ok(handle) = GetClipboardData(13) {
+                            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+                            let ptr = GlobalLock(hmem) as *const u16;
+                            if !ptr.is_null() {
+                                let mut len = 0usize;
+                                while len < 256 && *ptr.add(len) != 0 {
+                                    len += 1;
+                                }
+                                let text =
+                                    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                                ctx.ui.paste_into_focused_field(&text);
+                                let _ = GlobalUnlock(hmem);
+                            }
+                        }
+                        let _ = CloseClipboard();
+                    }
+                }
+            }
+            UiEffect::CopyText(text) => {
+                unsafe {
+                    use windows::Win32::Foundation::HANDLE;
+                    use windows::Win32::System::DataExchange::{
+                        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+                    };
+                    use windows::Win32::System::Memory::{
+                        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+                    };
+                    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                    if OpenClipboard(ctx.hwnd).is_ok() {
+                        let _ = EmptyClipboard();
+                        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+                            let ptr = GlobalLock(hmem) as *mut u16;
+                            if !ptr.is_null() {
+                                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                                let _ = GlobalUnlock(hmem);
+                                let _ = SetClipboardData(13, HANDLE(hmem.0));
+                            }
+                        }
+                        let _ = CloseClipboard();
+                    }
+                }
+            }
+            UiEffect::SpotifyConnect => {
+                let cid = if ctx.ui.focused_field == Some(crate::ui::FieldId::SpotifyClientId) {
+                    ctx.ui.edit_buffer.trim().to_string()
+                } else {
+                    ctx.ui.config.spotify_client_id.trim().to_string()
+                };
+                if !cid.is_empty() {
+                    ctx.ui.config.spotify_client_id = cid.clone();
+                    ctx.ui.focused_field = None;
+                    let _ = config::save_config(&ctx.ui.config);
+                    ctx.media_ctrl.set_spotify_client_id(&cid);
+                    let hwnd_raw = ctx.hwnd.0 as isize;
+                    crate::spotify_auth::start_oauth_login(
+                        cid,
+                        Box::new(move |_| unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_APP_SPOTIFY_AUTH,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }),
+                    );
+                }
+            }
+            UiEffect::SpotifyDisconnect => {
+                crate::spotify_auth::disconnect();
+                ctx.ui.spotify_connected = false;
+                ctx.ui.spotify_liked_local = None;
+                ctx.ui.dirty = true;
+            }
+            UiEffect::FocusTimerCompleted => {
+                if ctx.ui.media.is_playing {
+                    ctx.media_ctrl.send(MediaCommand::Pause);
+                }
+                crate::audio::play_focus_complete_chime();
             }
         }
     }
@@ -1244,6 +1414,8 @@ unsafe extern "system" fn wnd_proc(
                 with_ctx(|ctx| {
                     let eff = ctx.ui.on_files_dropped(dropped);
                     apply_effects(ctx, eff);
+                    evaluate_hover_from_cursor(ctx, true);
+                    sync_timers(ctx);
                 });
             }
             LRESULT(0)
@@ -1283,25 +1455,62 @@ unsafe extern "system" fn wnd_proc(
                             sync_taskbar_owner(ctx);
                         }
                         if ctx.drag.active {
-                            let nx = ctx.drag.start_win_x + dx;
-                            let ny = ctx.drag.start_win_y + dy;
+                            let mut nx = ctx.drag.start_win_x + dx;
+                            let mut ny = ctx.drag.start_win_y + dy;
                             let w = ctx.win_rect.right - ctx.win_rect.left;
                             let h = ctx.win_rect.bottom - ctx.win_rect.top;
-                            let _ = SetWindowPos(
-                                ctx.hwnd,
-                                HWND_TOPMOST,
-                                nx,
-                                ny,
-                                0,
-                                0,
-                                SWP_NOSIZE | SWP_NOACTIVATE,
-                            );
-                            ctx.win_rect = RECT {
-                                left: nx,
-                                top: ny,
-                                right: nx + w,
-                                bottom: ny + h,
-                            };
+                            let shift_held = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                            if ctx.ui.config.magnetic_snap && !shift_held {
+                                let scale = (ctx.dpi / 96.0).max(1.0);
+                                let cap = ctx.ui.capsule_rect;
+                                let raw_cap_l = nx as f32 + cap.x * scale;
+                                let raw_cap_t = ny as f32 + cap.y * scale;
+                                let center_pt = POINT {
+                                    x: (raw_cap_l + cap.w * 0.5 * scale).round() as i32,
+                                    y: (raw_cap_t + cap.h * 0.5 * scale).round() as i32,
+                                };
+                                let (mon, work, mon_dpi) =
+                                    get_monitor_info_for_point(center_pt, ctx.dpi);
+                                let m_scale = (mon_dpi / 96.0).max(1.0);
+                                let mon_w_dip = ((mon.right - mon.left) as f32 / m_scale).max(320.0);
+                                let mon_h_dip = ((mon.bottom - mon.top) as f32 / m_scale).max(320.0);
+                                let work_b_dip = ((work.bottom - mon.top) as f32 / m_scale)
+                                    .clamp(120.0, mon_h_dip);
+                                let cap_l_dip = (raw_cap_l - mon.left as f32) / m_scale;
+                                let cap_t_dip = (raw_cap_t - mon.top as f32) / m_scale;
+                                let snap = crate::ui::compute_magnetic_snap(
+                                    cap_l_dip,
+                                    cap_t_dip,
+                                    cap.w,
+                                    cap.h,
+                                    mon_w_dip,
+                                    mon_h_dip,
+                                    work_b_dip,
+                                    ctx.ui.config.island_shape == "notch",
+                                    24.0,
+                                );
+                                nx = mon.left
+                                    + (snap.left * m_scale - cap.x * scale).round() as i32;
+                                ny = mon.top
+                                    + (snap.top * m_scale - cap.y * scale).round() as i32;
+                            }
+                            if nx != ctx.win_rect.left || ny != ctx.win_rect.top {
+                                let _ = SetWindowPos(
+                                    ctx.hwnd,
+                                    HWND_TOPMOST,
+                                    nx,
+                                    ny,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                                ctx.win_rect = RECT {
+                                    left: nx,
+                                    top: ny,
+                                    right: nx + w,
+                                    bottom: ny + h,
+                                };
+                            }
                             return;
                         }
                     }
@@ -1373,7 +1582,10 @@ unsafe extern "system" fn wnd_proc(
                                     ctx.ui.media.is_playing,
                                     ctx.ui.media.browser_tab_hint.clone(),
                                 );
-                                if was_collapsed && !ctx.ui.config.hover_to_open {
+                                if was_collapsed
+                                    && !ctx.ui.config.hover_to_open
+                                    && !ctx.ui.config.keep_expanded
+                                {
                                     ctx.ui.expanded = false;
                                     ctx.ui.dirty = true;
                                 }
@@ -1553,17 +1765,15 @@ unsafe extern "system" fn wnd_proc(
                 } else if wparam.0 == TIMER_STARTUP_TRIM_ID {
                     let _ = KillTimer(ctx.hwnd, TIMER_STARTUP_TRIM_ID);
                     ctx.pending_gpu_trim = true;
-                    perf::trim_process_working_set();
-                    ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                 } else if wparam.0 == TIMER_RAM_TRIM_ID {
-                    // Only run heavy OS/DXGI page eviction when music is paused/idle so active lyric
-                    // transitions NEVER suffer a soft-page-fault or GPU driver stall!
-                    if !ctx.ui.expanded
-                        && !ctx.ui.media.is_playing
-                        && ctx.ui.config.memory_mode != "performance"
-                    {
-                        ctx.pending_gpu_trim = true;
-                        perf::trim_process_working_set();
+                    // Gently reclaim cold OS/COM/DLL pages in the background; run full GPU trim
+                    // once per idle stretch when paused/collapsed so active animations never stutter.
+                    if ctx.ui.config.memory_mode != "performance" {
+                        if !ctx.idle_trimmed && !ctx.ui.expanded && !ctx.ui.media.is_playing {
+                            ctx.pending_gpu_trim = true;
+                        } else {
+                            perf::trim_process_working_set();
+                        }
                     }
                 } else if wparam.0 == TIMER_TOPMOST_ID
                     && ctx.visible
@@ -1598,18 +1808,19 @@ unsafe extern "system" fn wnd_proc(
                     }
                 } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
                     // Hybrid in-game / Admin-window hover guard:
-                    // If WM_INPUT is actively delivering events (normal desktop), stay relaxed at 120ms.
-                    // If WM_INPUT is blocked by a game (exclusive Raw Input / anti-cheat / Admin UIPI),
-                    // GetCursorPos still works -> boost to 16ms (60Hz) for crisp in-game hover!
+                    // Only boost to 16ms when WM_INPUT is silent AND the cursor actually moved
+                    // (never lock at 62.5Hz while the cursor is stationary near the Island!).
                     let raw_silent = ctx.last_raw_input_at.elapsed().as_millis() >= 150;
-                    if raw_silent || ctx.cursor_in_halo || ctx.ui.hovered {
-                        let moved = evaluate_hover_from_cursor(ctx, true);
-                        if raw_silent && (moved || ctx.cursor_in_halo || ctx.ui.hovered) {
+                    if raw_silent {
+                        let ctrl_now = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+                        let ctrl_changed = ctrl_now != ctx.ctrl_held;
+                        let moved = evaluate_hover_from_cursor(ctx, ctrl_changed);
+                        if moved {
                             set_hover_guard_ms(ctx, 16);
-                        } else {
+                        } else if ctx.hover_guard_ms != 120 {
                             set_hover_guard_ms(ctx, 120);
                         }
-                    } else {
+                    } else if ctx.hover_guard_ms != 120 {
                         set_hover_guard_ms(ctx, 120);
                     }
                 }
@@ -1633,21 +1844,48 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_FOREGROUND_CHECK => {
+            let event = wparam.0 as u32;
+            with_ctx(|ctx| {
+                if event == EVENT_SYSTEM_FOREGROUND {
+                    check_fullscreen_state(ctx);
+                }
+                // Only re-seat above Shell_TrayWnd when bottom-docked (top-docked WS_EX_TOPMOST
+                // never needs forced SetWindowPos on every Alt+Tab!).
+                if ctx.visible && !ctx.hidden_by_fullscreen && !ctx.drag.active && ctx.ui.expand_up
+                {
+                    ensure_above_taskbar(ctx.hwnd, false);
+                    arm_topmost_burst(ctx);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_SPOTIFY_AUTH => {
+            with_ctx(|ctx| {
+                ctx.ui.spotify_connected = crate::spotify_auth::is_connected();
+                ctx.ui.dirty = true;
+                ctx.media_ctrl.trigger_spotify_sync();
+            });
+            LRESULT(0)
+        }
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
-            if event == WM_RBUTTONUP {
-                // CRITICAL: Drop APP_CTX borrow AND detach cross-process Taskbar owner BEFORE
-                // TrackPopupMenu enters its blocking modal loop (prevents explorer input-queue stalls).
-                let lang = with_ctx(|ctx| {
-                    if !ctx.taskbar_owner.is_invalid() {
-                        set_window_owner(ctx.hwnd, HWND::default());
-                        ctx.taskbar_owner = HWND::default();
+            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                // Defer menu display via PostMessageW so Windows 11's System Tray Overflow XAML
+                // flyout finishes its click transition first and APP_CTX is guaranteed unborrowed.
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let should_post = with_ctx(|ctx| {
+                    if ctx.last_tray_menu_at.elapsed().as_millis() < 220 {
+                        return false;
                     }
-                    i18n::Lang::from_code(&ctx.ui.config.language)
-                });
-                if let Some(lang) = lang {
-                    tray::show_context_menu(hwnd, lang);
-                    with_ctx(sync_taskbar_owner);
+                    ctx.last_tray_menu_at = Instant::now();
+                    ctx.pending_tray_pt = Some(pt);
+                    true
+                })
+                .unwrap_or(true);
+                if should_post {
+                    let _ = PostMessageW(hwnd, WM_APP_TRAY_MENU, WPARAM(0), LPARAM(0));
                 }
             } else if event == WM_LBUTTONUP {
                 with_ctx(|ctx| {
@@ -1667,6 +1905,27 @@ unsafe extern "system" fn wnd_proc(
                     ctx.ui.dirty = true;
                     sync_timers(ctx);
                 });
+            }
+            LRESULT(0)
+        }
+        WM_APP_TRAY_MENU => {
+            // CRITICAL: Drop APP_CTX borrow AND detach cross-process Taskbar owner BEFORE
+            // TrackPopupMenu enters its blocking modal loop (prevents explorer input-queue stalls).
+            let (lang, anchor_pt) = with_ctx(|ctx| {
+                if !ctx.taskbar_owner.is_invalid() {
+                    set_window_owner(ctx.hwnd, HWND::default());
+                    ctx.taskbar_owner = HWND::default();
+                }
+                (
+                    i18n::Lang::from_code(&ctx.ui.config.language),
+                    ctx.pending_tray_pt.take(),
+                )
+            })
+            .unwrap_or((i18n::Lang::En, None));
+            let cmd = tray::show_context_menu(hwnd, lang, anchor_pt);
+            with_ctx(sync_taskbar_owner);
+            if cmd != 0 {
+                let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(cmd as usize), LPARAM(0));
             }
             LRESULT(0)
         }
@@ -1796,6 +2055,7 @@ unsafe extern "system" fn wnd_proc(
             let is_taskbar_created = with_ctx(|ctx| {
                 if ctx.wm_taskbar_created != 0 && msg == ctx.wm_taskbar_created {
                     ctx.taskbar_owner = HWND::default();
+                    ctx.tray.re_add();
                     sync_timers(ctx);
                     true
                 } else {
@@ -1994,7 +2254,10 @@ pub fn run() {
             win_rect: init_rect,
             ui: ui_state,
             perf: perf_state,
-            media_ctrl,
+            media_ctrl: {
+                media_ctrl.set_spotify_client_id(&config::load_config().spotify_client_id);
+                media_ctrl
+            },
             lyrics_ctrl,
             notif_ctrl,
             sys_ctrl,
@@ -2027,7 +2290,13 @@ pub fn run() {
             fullscreen_timer_on: false,
             clock_timer_on: false,
             pending_gpu_trim: false,
-            _tray: tray_icon,
+            pending_manual_trim: false,
+            idle_trimmed: false,
+            startup_trimmed: false,
+            raw_mouse_registered: true,
+            last_tray_menu_at: Instant::now() - std::time::Duration::from_secs(5),
+            pending_tray_pt: None,
+            tray: tray_icon,
             visible: true,
             hidden_by_fullscreen: false,
         };
@@ -2048,6 +2317,8 @@ pub fn run() {
     ensure_above_taskbar(hwnd, true);
 
     // Demand-driven 0%-idle-CPU / 240Hz-native GPU event loop!
+    let mut renderer_opt = Some(renderer);
+    let mut device_lost_retry_at: Option<Instant> = None;
     let frame_timer = HighResTimer::new();
     let mut last_frame = Instant::now();
     let mut msg = MSG::default();
@@ -2077,19 +2348,61 @@ pub fn run() {
                 }
                 if ctx.pending_gpu_trim {
                     ctx.pending_gpu_trim = false;
-                    if ctx.ui.media.is_playing && !ctx.ui.show_studio() {
-                        // Playing music/lyrics: drop only transient WIC decoder (0ms, zero stutter!)
-                        renderer.trim_transient_caches();
-                    } else {
-                        renderer.trim_gpu_memory();
+                    let manual = ctx.pending_manual_trim;
+                    ctx.pending_manual_trim = false;
+                    let first_startup_trim = !ctx.startup_trimmed;
+                    ctx.startup_trimmed = true;
+                    if let Some(renderer) = renderer_opt.as_mut() {
+                        if ctx.ui.media.is_playing && !manual {
+                            // Playing music/lyrics: drop only transient WIC decoder (0ms, zero stutter!)
+                            renderer.trim_transient_caches();
+                            if first_startup_trim {
+                                perf::trim_process_working_set();
+                            }
+                        } else {
+                            renderer.trim_gpu_memory();
+                            perf::trim_process_working_set();
+                            if !manual {
+                                ctx.idle_trimmed = true;
+                            }
+                        }
+                    } else if manual || first_startup_trim || !ctx.ui.media.is_playing {
                         perf::trim_process_working_set();
                     }
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
+                    if manual {
+                        ctx.ui.dirty = true;
+                    }
                 }
 
                 let scale = (ctx.dpi / 96.0).max(1.0);
                 let target_pw = (CANVAS_W * scale).round() as u32;
                 let target_ph = (CANVAS_H * scale).round() as u32;
+                let needs_rebuild = renderer_opt.as_ref().is_none_or(|r| r.device_lost);
+                if needs_rebuild
+                    && device_lost_retry_at.is_none_or(|retry_at| Instant::now() >= retry_at)
+                {
+                    // Drop the old renderer FIRST so DesktopWindowTarget / IDCompositionTarget
+                    // cleanly detaches from `hwnd` before NativeRenderer::new binds a new target.
+                    drop(renderer_opt.take());
+                    match NativeRenderer::new(hwnd, target_pw, target_ph, ctx.dpi) {
+                        Ok(rebuilt) => {
+                            renderer_opt = Some(rebuilt);
+                            device_lost_retry_at = None;
+                            ctx.ui.art = None;
+                            ctx.ui.art_id = 0;
+                            ctx.ui.dirty = true;
+                        }
+                        Err(_) => {
+                            device_lost_retry_at =
+                                Some(Instant::now() + std::time::Duration::from_millis(500));
+                        }
+                    }
+                }
+                let Some(renderer) = renderer_opt.as_mut() else {
+                    wait_us = Some(500_000);
+                    return;
+                };
                 renderer.resize(target_pw, target_ph, ctx.dpi);
 
                 let animating = ctx.ui.is_animating();
@@ -2145,7 +2458,8 @@ pub fn run() {
                     }
 
                     if animating || ctx.ui.dirty {
-                        ctx.ui.render(&mut renderer);
+                        ctx.idle_trimmed = false;
+                        ctx.ui.render(renderer);
                     }
 
                     // Schedule next wake: continuous animation budget OR single one-shot deadline sleep!
@@ -2196,7 +2510,7 @@ pub fn run() {
                     last_frame = Instant::now();
                 }
                 Some(us) if us >= 500 => {
-                    if let Some(h) = frame_timer.raw_handle() {
+                    let waited = if let Some(h) = frame_timer.raw_handle() {
                         if frame_timer.arm_us(us) {
                             let handles: [HANDLE; 1] = [h];
                             let _ = MsgWaitForMultipleObjectsEx(
@@ -2205,10 +2519,24 @@ pub fn run() {
                                 QS_ALLINPUT,
                                 MWMO_INPUTAVAILABLE,
                             );
-                            if us > 50_000 {
-                                last_frame = Instant::now();
-                            }
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if !waited {
+                        let ms = (us / 1000).clamp(1, u32::MAX as u64) as u32;
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            Some(&[]),
+                            ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                    }
+                    if us > 50_000 {
+                        last_frame = Instant::now();
                     }
                 }
                 _ => {}

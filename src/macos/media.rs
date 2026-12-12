@@ -25,6 +25,12 @@ pub struct MediaInfo {
     pub thumbnail_bytes: Option<Arc<Vec<u8>>>,
     pub thumbnail_id: u64,
     pub browser_tab_hint: Option<crate::notifications::BrowserTabHint>,
+    pub spotify_liked: Option<bool>,
+    pub shuffle_active: bool,
+    pub repeat_mode: u8,
+    pub can_shuffle: bool,
+    pub can_repeat: bool,
+    pub can_like: bool,
     pub session_index: usize,
     pub session_count: usize,
 }
@@ -42,6 +48,12 @@ impl PartialEq for MediaInfo {
             && self.duration_secs == other.duration_secs
             && (self.playback_rate - other.playback_rate).abs() < 0.001
             && self.thumbnail_id == other.thumbnail_id
+            && self.spotify_liked == other.spotify_liked
+            && self.shuffle_active == other.shuffle_active
+            && self.repeat_mode == other.repeat_mode
+            && self.can_shuffle == other.can_shuffle
+            && self.can_repeat == other.can_repeat
+            && self.can_like == other.can_like
             && self.session_index == other.session_index
             && self.session_count == other.session_count
     }
@@ -60,10 +72,14 @@ impl MediaInfo {
 #[derive(Debug, Clone)]
 pub enum MediaCommand {
     TogglePlay,
+    Pause,
     Next,
     Previous,
     Seek(f64),
     SwitchSession(i32),
+    ToggleLike,
+    ToggleShuffle,
+    CycleRepeat,
 }
 
 enum MediaMsg {
@@ -551,10 +567,14 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
         if let Some(bin) = mc_bin {
             let args: Vec<String> = match cmd {
                 MediaCommand::TogglePlay => vec!["toggle-play-pause".to_string()],
+                MediaCommand::Pause => vec!["pause".to_string()],
                 MediaCommand::Next => vec!["next-track".to_string()],
                 MediaCommand::Previous => vec!["previous-track".to_string()],
                 MediaCommand::Seek(pos) => vec!["seek".to_string(), format!("{:.2}", pos.max(0.0))],
-                MediaCommand::SwitchSession(_) => return,
+                MediaCommand::SwitchSession(_)
+                | MediaCommand::ToggleLike
+                | MediaCommand::ToggleShuffle
+                | MediaCommand::CycleRepeat => return,
             };
             let _ = Command::new(bin).args(&args).status();
             return;
@@ -571,12 +591,16 @@ fn send_session_command(active: &SessionSnapshot, cmd: &MediaCommand, mc_bin: Op
 
     let script = match cmd {
         MediaCommand::TogglePlay => format!(r#"tell application "{app}" to playpause"#),
+        MediaCommand::Pause => format!(r#"tell application "{app}" to pause"#),
         MediaCommand::Next => format!(r#"tell application "{app}" to next track"#),
         MediaCommand::Previous => format!(r#"tell application "{app}" to previous track"#),
         MediaCommand::Seek(pos) => {
             format!(r#"tell application "{app}" to set player position to {:.2}"#, pos.max(0.0))
         }
-        MediaCommand::SwitchSession(_) => return,
+        MediaCommand::SwitchSession(_)
+        | MediaCommand::ToggleLike
+        | MediaCommand::ToggleShuffle
+        | MediaCommand::CycleRepeat => return,
     };
     let _ = run_osascript(&script);
 }
@@ -589,6 +613,8 @@ fn run_media_loop(
 ) {
     let mc_bin = find_media_control_bin();
     let mut art_cache: HashMap<String, ArtEntry> = HashMap::new();
+    let mut last_b64_hash: u64 = 0;
+    let mut last_b64_art: Option<(Arc<Vec<u8>>, u64)> = None;
     let mut pinned_id: Option<String> = None;
 
     loop {
@@ -624,11 +650,22 @@ fn run_media_loop(
 
         let next_info = if let Some(active) = last_sessions.get(last_idx) {
             let art = if !active.art_base64.is_empty() {
-                decode_base64(&active.art_base64).map(|bytes| {
-                    let h = hash_bytes(&bytes);
-                    (Arc::new(bytes), h)
-                })
+                let b64_h = hash_bytes(active.art_base64.as_bytes());
+                if b64_h == last_b64_hash && last_b64_art.is_some() {
+                    last_b64_art.clone()
+                } else {
+                    let decoded = decode_base64(&active.art_base64).map(|bytes| {
+                        let h = hash_bytes(&bytes);
+                        (Arc::new(bytes), h)
+                    });
+                    last_b64_hash = b64_h;
+                    last_b64_art = decoded.clone();
+                    decoded
+                }
             } else {
+                if art_cache.len() > 4 {
+                    art_cache.clear();
+                }
                 fetch_art_url(&active.art_url, &mut art_cache)
             };
 
@@ -642,6 +679,7 @@ fn run_media_loop(
                     tab_index: None,
                     tab_title: active.tab_title.clone(),
                     video_id: None,
+                    is_spotify_web: false,
                 })
             } else {
                 None
@@ -664,6 +702,12 @@ fn run_media_loop(
                 thumbnail_bytes,
                 thumbnail_id,
                 browser_tab_hint: tab_hint,
+                spotify_liked: None,
+                shuffle_active: false,
+                repeat_mode: 0,
+                can_shuffle: false,
+                can_repeat: false,
+                can_like: false,
                 session_index: last_idx,
                 session_count: last_sessions.len(),
             }

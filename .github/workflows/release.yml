@@ -39,11 +39,19 @@ jobs:
           $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "latest" }
           Copy-Item "target\release\dynamic-rust.exe" "DynamicRust-$tag-windows-x64.exe"
 
+      - name: Package optional Browser Extension zip
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "latest" }
+          Compress-Archive -Path "browser-extension\*" -DestinationPath "Rustamic-Browser-Extension-$tag.zip" -Force
+
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: DynamicRust-*-windows-x64.exe
+          path: |
+            DynamicRust-*-windows-x64.exe
+            Rustamic-Browser-Extension-*.zip
 
   build-linux:
     runs-on: ubuntu-latest

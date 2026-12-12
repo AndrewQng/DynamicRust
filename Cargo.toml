@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-rust"
-version = "1.5.0"
+version = "1.7.3"
 description = "Rustamic (Dynamic Rust) — Native Pure-Rust Liquid Glass Dynamic Island for Windows 10/11, macOS & Linux"
 authors = [
     "AndrewNg (AndrewQng) <https://github.com/AndrewQng>",
@@ -23,6 +23,7 @@ windows = { version = "0.58", features = [
     "Foundation_Collections",
     "Foundation_Numerics",
     "Graphics_Effects",
+    "Media",
     "Media_Control",
     "Storage_Streams",
     "System",
@@ -51,6 +52,7 @@ windows = { version = "0.58", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -79,7 +81,7 @@ windows = { version = "0.58", features = [
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 tiny-skia = "0.11"
-cosmic-text = { version = "0.12", default-features = false, features = ["std", "swash", "fontconfig"] }
+swash = "0.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 x11rb = { version = "0.13", default-features = false, features = ["render", "shape", "randr"] }
 wayland-client = "0.31"
@@ -91,7 +93,7 @@ zbus = { version = "4", default-features = false, features = ["async-io"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 tiny-skia = "0.11"
-cosmic-text = { version = "0.12", default-features = false, features = ["std", "swash"] }
+swash = "0.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 objc2 = "0.6"
 block2 = "0.6"
@@ -159,3 +161,12 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+[profile.release.package.tiny-skia]
+opt-level = 3
+
+[profile.release.package.swash]
+opt-level = 3
+
+[profile.release.package.zeno]
+opt-level = 3

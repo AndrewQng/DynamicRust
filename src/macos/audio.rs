@@ -429,8 +429,28 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
         let Some(name) = device_name(id) else {
             continue;
         };
+        let mut transport: u32 = 0;
+        let mut t_sz = std::mem::size_of::<u32>() as u32;
+        let t_addr = AudioObjectPropertyAddress {
+            selector: u32::from_be_bytes(*b"tran"),
+            scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+            element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+        };
+        let is_bt_transport = unsafe {
+            AudioObjectGetPropertyData(
+                id,
+                &t_addr,
+                0,
+                std::ptr::null(),
+                &mut t_sz,
+                (&mut transport as *mut u32).cast(),
+            )
+        } == 0
+            && (transport == u32::from_be_bytes(*b"blue")
+                || transport == u32::from_be_bytes(*b"blea"));
         let low = name.to_lowercase();
-        let is_bluetooth = low.contains("airpods")
+        let is_bluetooth = is_bt_transport
+            || low.contains("airpods")
             || low.contains("bluetooth")
             || low.contains("buds")
             || low.contains("beats")
@@ -518,6 +538,25 @@ pub fn start_volume_monitor(
                 std::thread::sleep(Duration::from_millis(600));
                 tick = tick.wrapping_add(1);
                 sync(false, tick.is_multiple_of(5));
+            }
+        });
+}
+
+/// Plays a 3-chime completion alert asynchronously via `afplay` on macOS without blocking UI.
+pub fn play_focus_complete_chime() {
+    let _ = std::thread::Builder::new()
+        .name("focus-chime".to_string())
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            for i in 0..3 {
+                let _ = std::process::Command::new("afplay")
+                    .arg("/System/Library/Sounds/Glass.aiff")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                if i < 2 {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
             }
         });
 }

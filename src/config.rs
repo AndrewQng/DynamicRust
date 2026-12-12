@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +63,9 @@ pub struct AppConfig {
     pub ctrl_click_through: bool,     // hold Ctrl while hovering to pass clicks through Island
     pub show_system_huds: bool,       // CapsLock/NumLock, laptop brightness, USB/Bluetooth device HUDs
     pub lock_position: bool,          // lock Island position in place (prevent accidental drag-move)
+    pub keep_expanded: bool,          // keep Dynamic Island pinned in expanded view until toggled off
+    pub auto_hide_edge: bool,         // auto-tuck pill into top screen edge when idle, reveal on hover
+    pub magnetic_snap: bool,          // magnetically snap pill to top-center/corners/edges while dragging
     pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
     pub show_volume_hud: bool,
     pub ambient_glow: bool,
@@ -92,6 +96,8 @@ pub struct AppConfig {
     pub notif_duration_ms: u32,     // 2000..15000ms auto-dismiss delay for notifications
     pub start_with_windows: bool,   // launch automatically on Windows login
     pub language: String,           // "en" | "vi" | "zh"
+    pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
+    pub focus_default_mins: u32,   // 1..=180 custom Pomodoro focus duration (minutes)
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -125,7 +131,7 @@ impl Default for AppConfig {
             show_battery: true,
             show_sys_stats: false,
             show_media_in_idle: true,
-            web_browsing_mode: false,
+            web_browsing_mode: true,
             show_lyrics: true,
             lyrics_show_icon: false,
             lyrics_idle_lines: 1,
@@ -143,6 +149,9 @@ impl Default for AppConfig {
             ctrl_click_through: true,
             show_system_huds: true,
             lock_position: false,
+            keep_expanded: false,
+            auto_hide_edge: false,
+            magnetic_snap: true,
             pinned_files: Vec::new(),
             show_volume_hud: true,
             ambient_glow: true,
@@ -172,6 +181,8 @@ impl Default for AppConfig {
             notif_duration_ms: 5000,
             start_with_windows: false,
             language: "en".to_string(),
+            spotify_client_id: String::new(),
+            focus_default_mins: 25,
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),
@@ -205,7 +216,12 @@ impl Default for AppConfig {
     }
 }
 
-fn config_file_path() -> PathBuf {
+pub fn config_file_path() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(build_config_file_path)
+}
+
+fn build_config_file_path() -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         let base = std::env::var("APPDATA")
@@ -243,9 +259,9 @@ fn config_file_path() -> PathBuf {
 pub fn load_config() -> AppConfig {
     let path = config_file_path();
     // Guard against oversized/corrupted config files (max 256 KB)
-    if let Ok(meta) = fs::metadata(&path) {
+    if let Ok(meta) = fs::metadata(path) {
         if meta.len() <= 262_144 {
-            if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(content) = fs::read_to_string(path) {
                 if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&content) {
                     parsed.migrate();
                     return parsed;
@@ -264,7 +280,16 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+    }
+    Ok(())
 }
 
 impl AppConfig {

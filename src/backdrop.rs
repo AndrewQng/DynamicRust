@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::sync::Mutex;
 use windows::core::{implement, Interface, GUID, HSTRING, PCWSTR};
 use windows::Foundation::Numerics::{Vector2, Vector3};
@@ -173,10 +174,30 @@ impl IGraphicsEffectD2D1Interop_Impl for SaturationEffect_Impl {
     }
 }
 
+thread_local! {
+    static DQ_CONTROLLER: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
+}
+
+fn ensure_thread_dispatcher_queue() -> Result<(), String> {
+    DQ_CONTROLLER.with(|cell| {
+        if cell.borrow().is_some() {
+            return Ok(());
+        }
+        let dq_opts = DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_NONE,
+        };
+        let controller = unsafe { CreateDispatcherQueueController(dq_opts) }
+            .map_err(|e| format!("CreateDispatcherQueueController failed: {e}"))?;
+        *cell.borrow_mut() = Some(controller);
+        Ok(())
+    })
+}
+
 /// Real-time DWM GPU Gaussian-blurred + saturation-boosted desktop backdrop strictly clipped
 /// to the morphing rounded capsule geometry, composited directly underneath our Direct2D swapchain.
 pub struct CompositionBackdrop {
-    _dq_controller: DispatcherQueueController,
     compositor: Compositor,
     _target: DesktopWindowTarget,
     _root: ContainerVisual,
@@ -188,6 +209,15 @@ pub struct CompositionBackdrop {
     clip_geom: CompositionRoundedRectangleGeometry,
     content_visual: SpriteVisual,
     last_rect: (f32, f32, f32, f32, f32, f32),
+}
+
+impl Drop for CompositionBackdrop {
+    fn drop(&mut self) {
+        // Explicitly close the DesktopWindowTarget so recreating it after device_lost never hits
+        // DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED while WinRT refcounts unwind.
+        let _ = self._target.Close();
+        let _ = self.compositor.Close();
+    }
 }
 
 fn build_blur_brush(
@@ -230,15 +260,8 @@ impl CompositionBackdrop {
         phys_w: u32,
         phys_h: u32,
     ) -> Result<Self, String> {
+        ensure_thread_dispatcher_queue()?;
         unsafe {
-            let dq_opts = DispatcherQueueOptions {
-                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-                threadType: DQTYPE_THREAD_CURRENT,
-                apartmentType: DQTAT_COM_NONE,
-            };
-            let dq_controller = CreateDispatcherQueueController(dq_opts)
-                .map_err(|e| format!("CreateDispatcherQueueController failed: {e}"))?;
-
             let compositor =
                 Compositor::new().map_err(|e| format!("Compositor::new failed: {e}"))?;
 
@@ -314,7 +337,6 @@ impl CompositionBackdrop {
                 .map_err(|e| e.to_string())?;
 
             Ok(Self {
-                _dq_controller: dq_controller,
                 compositor,
                 _target: target,
                 _root: root,
@@ -393,6 +415,7 @@ impl CompositionBackdrop {
             Z: 0.0,
         });
         let _ = self.backdrop_visual.SetSize(Vector2 { X: pw, Y: ph });
+        let _ = self.backdrop_visual.SetIsVisible(op > 0.005);
         let _ = self.backdrop_visual.SetOpacity(op);
         let _ = self.clip_geom.SetSize(Vector2 { X: pw, Y: ph });
         let _ = self.clip_geom.SetCornerRadius(Vector2 { X: pr, Y: pr });
