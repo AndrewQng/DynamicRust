@@ -2881,23 +2881,9 @@ impl UiState {
         }
         if tucked_lip {
             // Ultra-minimal translucent top-edge lip (unobtrusive over browser tabs, reveals on hover)
-            r.fill_rounded_rect(
-                cx,
-                cy,
-                cw,
-                ch,
-                cr,
-                Rgba::new(0.88, 0.92, 0.98, 0.34),
-            );
-            r.draw_rounded_rect(
-                cx,
-                cy,
-                cw,
-                ch,
-                cr,
-                0.75,
-                Rgba::new(1.0, 1.0, 1.0, 0.42),
-            );
+            let (fill, rim) = edge_lip_colors(self.config.sign().map(|(_, z)| z));
+            r.fill_rounded_rect(cx, cy, cw, ch, cr, fill);
+            r.draw_rounded_rect(cx, cy, cw, ch, cr, 0.75, rim);
         } else {
             r.draw_liquid_capsule(
                 cx,
@@ -9166,6 +9152,21 @@ impl UiState {
                 action: WidgetAction::FocusField(field),
             });
         }
+    }
+}
+
+/// Fill and rim of the auto-hide edge lip. With a sign, the body takes the sign's saturated glass
+/// color (it has to read on a few DIP, over light or dark) and the rim takes its glow.
+fn edge_lip_colors(sign: Option<&crate::zodiac::ZodiacTheme>) -> (Rgba, Rgba) {
+    match sign {
+        Some(z) => (
+            Rgba::new(z.top.0, z.top.1, z.top.2, 0.82),
+            Rgba::new(z.glow.0, z.glow.1, z.glow.2, 0.80),
+        ),
+        None => (
+            Rgba::new(0.88, 0.92, 0.98, 0.34),
+            Rgba::new(1.0, 1.0, 1.0, 0.42),
+        ),
     }
 }
 
