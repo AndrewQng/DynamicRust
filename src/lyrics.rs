@@ -1599,14 +1599,14 @@ impl LyricsDiskCache {
 // (eliminates redundant TCP/TLS handshakes while keeping ZERO third-party HTTP/TLS crates!).
 
 #[cfg(target_os = "windows")]
-struct WinHttpClient {
+pub(crate) struct WinHttpClient {
     session: *mut c_void,
     conns: HashMap<&'static str, *mut c_void>,
 }
 
 #[cfg(target_os = "windows")]
 impl WinHttpClient {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let session = unsafe {
             let s = WinHttpOpen(
                 w!("Rustamic/1.1.0 (https://github.com/AndrewQng/DynamicRust)"),
@@ -1655,7 +1655,7 @@ impl WinHttpClient {
     /// Performs a pooled native Win32 WinHTTP HTTPS GET with bounded retry on `429` (`Retry-After`)
     /// and `502..=504` transient upstream overloads.
     /// Returns `Ok((status_code, body))` on a clean HTTP response, or `Err(())` on network/timeout failure.
-    fn get(
+    pub(crate) fn get(
         &mut self,
         host: &'static str,
         path_and_query: &str,
@@ -1664,7 +1664,7 @@ impl WinHttpClient {
         self.request_method(host, false, path_and_query, extra_headers, &[], 512 * 1024)
     }
 
-    fn post(
+    pub(crate) fn post(
         &mut self,
         host: &'static str,
         path_and_query: &str,
@@ -1847,15 +1847,15 @@ impl Drop for WinHttpClient {
 }
 
 #[cfg(not(target_os = "windows"))]
-struct WinHttpClient;
+pub(crate) struct WinHttpClient;
 
 #[cfg(not(target_os = "windows"))]
 impl WinHttpClient {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self
     }
 
-    fn get(
+    pub(crate) fn get(
         &mut self,
         host: &'static str,
         path_and_query: &str,
@@ -1864,7 +1864,7 @@ impl WinHttpClient {
         self.request_method(host, false, path_and_query, extra_headers, &[])
     }
 
-    fn post(
+    pub(crate) fn post(
         &mut self,
         host: &'static str,
         path_and_query: &str,

@@ -76,6 +76,10 @@ const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
+const WM_APP_SEARCH: u32 = WM_APP + 15;
+const WM_IME_SETCONTEXT: u32 = 0x0281;
+const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
+const WM_IME_COMPOSITION: u32 = 0x010F;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -370,6 +374,7 @@ struct AppContext {
     perf: PerfState,
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
+    search_ctrl: crate::search::MusicSearchController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
@@ -1407,6 +1412,46 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 }
                 crate::audio::play_focus_complete_chime();
             }
+            UiEffect::SearchMusic { query, target } => {
+                if query.trim().is_empty() {
+                    ctx.search_ctrl.clear();
+                    ctx.ui.search_loading = false;
+                    ctx.ui.search_results.clear();
+                } else {
+                    ctx.search_ctrl.search(&query, target);
+                }
+            }
+            UiEffect::LaunchTrack { track, target } => {
+                let act = crate::search::build_launch_action(&track, target);
+                crate::search::launch_action_os(&act);
+            }
+            UiEffect::SavePlaylist => {
+                crate::search::save_playlist(&ctx.ui.playlist);
+            }
+            UiEffect::PlayBridgeQueueItem {
+                index,
+                video_id,
+                source,
+            } => {
+                let sent = crate::browser_bridge::send_play_queue_item(index, video_id.as_deref());
+                if !sent {
+                    if let Some(vid) = video_id
+                        .as_deref()
+                        .filter(|v| crate::browser_bridge::is_valid_yt_video_id(v))
+                    {
+                        let is_ytm = source == "ytmusic";
+                        let url = if is_ytm {
+                            format!("https://music.youtube.com/watch?v={vid}")
+                        } else {
+                            format!("https://www.youtube.com/watch?v={vid}")
+                        };
+                        crate::search::launch_action_os(&crate::search::LaunchAction::BrowserUrl {
+                            url,
+                            is_ytm,
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -1672,6 +1717,27 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_IME_SETCONTEXT => {
+            // Suppress OS floating IME composition UI for Vietnamese UniKey/EVKey/TSF
+            let masked = LPARAM(lparam.0 & !0xC000_000Fisize);
+            DefWindowProcW(hwnd, msg, wparam, masked)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            let focused = with_ctx(|ctx| ctx.ui.focused_field.is_some()).unwrap_or(false);
+            if focused {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_IME_COMPOSITION => {
+            let focused = with_ctx(|ctx| ctx.ui.focused_field.is_some()).unwrap_or(false);
+            if focused {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 with_ctx(|ctx| {
@@ -1695,6 +1761,11 @@ unsafe extern "system" fn wnd_proc(
                         ctx.ui.art_id = 0;
                     }
                     ctx.ui.on_media_update(info);
+                    if let Some(bs) = crate::browser_bridge::live_state() {
+                        ctx.ui.on_bridge_queue_update(bs.source, bs.queue);
+                    } else {
+                        ctx.ui.on_bridge_queue_update(String::new(), Vec::new());
+                    }
                     sync_lyrics_request(ctx);
                 }
             });
@@ -1706,6 +1777,20 @@ unsafe extern "system" fn wnd_proc(
                     let data = lyr.clone();
                     drop(lyr);
                     ctx.ui.on_lyrics_update(data);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_SEARCH => {
+            with_ctx(|ctx| {
+                let snap = ctx.search_ctrl.latest.lock().ok().map(|g| g.clone());
+                if let Some(snap) = snap {
+                    if crate::search::should_apply_search_result(
+                        ctx.search_ctrl.generation.load(Ordering::Acquire),
+                        snap.generation,
+                    ) {
+                        ctx.ui.on_search_update(snap);
+                    }
                 }
             });
             LRESULT(0)
@@ -2262,6 +2347,7 @@ pub fn run() {
     let media_ctrl =
         media::start_media_service(hwnd_raw, WM_APP_MEDIA, initial_cfg.web_browsing_mode);
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
+    let search_ctrl = crate::search::start_search_service(hwnd_raw, WM_APP_SEARCH);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,
         WM_APP_NOTIFICATION,
@@ -2285,6 +2371,7 @@ pub fn run() {
     );
 
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
+    ui_state.playlist = crate::search::load_playlist();
     ui_state.set_anchor(init_expand_up, init_align);
     let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
@@ -2313,6 +2400,7 @@ pub fn run() {
                 media_ctrl
             },
             lyrics_ctrl,
+            search_ctrl,
             notif_ctrl,
             sys_ctrl,
             volume_latest,
