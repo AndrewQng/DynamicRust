@@ -109,6 +109,7 @@ pub struct Strings {
     pub trans_karaoke: &'static str,
     pub trans_none: &'static str,
     pub lyrics_speed_title: &'static str,
+    pub lyrics_exp_font_title: &'static str,
     pub lyrics_offset_title: &'static str,
     pub lyrics_bt_offset_title: &'static str,
     pub lyrics_bt_auto_title: &'static str,
@@ -278,6 +279,7 @@ const EN: Strings = Strings {
     trans_karaoke: "Karaoke",
     trans_none: "Off",
     lyrics_speed_title: "Lyric Transition Speed",
+    lyrics_exp_font_title: "Expanded Lyrics Font Size",
     lyrics_offset_title: "Lyric Sync Offset",
     lyrics_bt_offset_title: "Lyric Sync (Bluetooth)",
     lyrics_bt_auto_title: "Auto Bluetooth Lyric Offset",
@@ -444,6 +446,7 @@ const VI: Strings = Strings {
     trans_karaoke: "Karaoke",
     trans_none: "Tắt",
     lyrics_speed_title: "Tốc độ chuyển lời",
+    lyrics_exp_font_title: "Cỡ chữ Lyrics khi mở rộng",
     lyrics_offset_title: "Tinh chỉnh trễ lời",
     lyrics_bt_offset_title: "Trễ lời (Bluetooth)",
     lyrics_bt_auto_title: "Tự bù trễ tai nghe Bluetooth",
@@ -610,6 +613,7 @@ const ZH: Strings = Strings {
     trans_karaoke: "卡拉OK",
     trans_none: "关闭",
     lyrics_speed_title: "歌词切换速度",
+    lyrics_exp_font_title: "展开歌词字体大小",
     lyrics_offset_title: "歌词同步微调",
     lyrics_bt_offset_title: "蓝牙歌词微调",
     lyrics_bt_auto_title: "蓝牙耳机自动歌词偏移",
@@ -718,6 +722,14 @@ pub fn anim_speed_sub(lang: Lang, speed: f32) -> String {
         Lang::En => format!("Spring snappiness ({speed:.2}x)"),
         Lang::Vi => format!("Độ nảy lò xo ({speed:.2}x)"),
         Lang::Zh => format!("弹性动画速度 ({speed:.2}x)"),
+    }
+}
+
+pub fn lyrics_exp_font_sub(lang: Lang, pct: f32) -> String {
+    match lang {
+        Lang::En => format!("Independent hover/expanded lyrics scale ({pct:.0}%)"),
+        Lang::Vi => format!("Tỷ lệ cỡ chữ riêng cho lyrics khi rê chuột mở rộng ({pct:.0}%)"),
+        Lang::Zh => format!("悬停/展开视图的独立歌词字号缩放 ({pct:.0}%)"),
     }
 }
 

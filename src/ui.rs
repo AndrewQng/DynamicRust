@@ -58,6 +58,7 @@ pub enum FieldId {
     TargetFps,
     AnimSpeed,
     LyricsTransSpeed,
+    LyricsExpandedFontScale,
     LyricsOffset,
     LyricsBtOffset,
     FontScale,
@@ -78,6 +79,7 @@ pub enum SliderId {
     Volume,
     AnimSpeed,
     LyricsTransSpeed,
+    LyricsExpandedFontScale,
     LyricsOffset,
     LyricsBtOffset,
     FontScale,
@@ -1023,6 +1025,15 @@ impl UiState {
         }
     }
 
+    fn expanded_lyrics_stage_h(&self, scale: f32) -> f32 {
+        let mul = self.config.lyrics_expanded_font_scale.clamp(0.80, 1.80);
+        (124.0 * scale * (1.0 + (mul - 1.0).max(0.0) * 0.55)).round()
+    }
+
+    fn expanded_lyrics_extra_h(&self, scale: f32) -> f32 {
+        self.expanded_lyrics_stage_h(scale) + 8.0 * scale
+    }
+
     pub fn target_size(&self) -> (f32, f32, f32) {
         let scale = self.config.scale.clamp(0.85, 1.25);
         let (w, h, r) = if self.show_studio() {
@@ -1043,7 +1054,7 @@ impl UiState {
                 }
                 ExpandedPanel::Media => {
                     let lyrics_extra = if self.has_expanded_lyrics() {
-                        132.0 * scale
+                        self.expanded_lyrics_extra_h(scale)
                     } else {
                         0.0
                     };
@@ -2279,6 +2290,7 @@ impl UiState {
                 sid,
                 SliderId::AnimSpeed
                     | SliderId::LyricsTransSpeed
+                    | SliderId::LyricsExpandedFontScale
                     | SliderId::LyricsOffset
                     | SliderId::LyricsBtOffset
                     | SliderId::FontScale
@@ -2500,6 +2512,9 @@ impl UiState {
             SliderId::LyricsTransSpeed => {
                 self.config.lyrics_transition_speed = ((val * 20.0).round() / 20.0).clamp(0.3, 2.5);
             }
+            SliderId::LyricsExpandedFontScale => {
+                self.config.lyrics_expanded_font_scale = (val / 100.0).clamp(0.80, 1.80);
+            }
             SliderId::LyricsOffset => {
                 self.config.lyrics_offset_secs = ((val * 10.0).round() / 10.0).clamp(-5.0, 5.0);
                 self.sync_active_lyric(Instant::now(), 0.0);
@@ -2553,6 +2568,9 @@ impl UiState {
             }
             FieldId::AnimSpeed => format!("{:.2}", self.config.animation_speed),
             FieldId::LyricsTransSpeed => format!("{:.2}", self.config.lyrics_transition_speed),
+            FieldId::LyricsExpandedFontScale => {
+                format!("{}", (self.config.lyrics_expanded_font_scale * 100.0).round() as u32)
+            }
             FieldId::LyricsOffset => format!("{:.1}", self.config.lyrics_offset_secs),
             FieldId::LyricsBtOffset => format!("{:.1}", self.config.lyrics_bt_offset_secs),
             FieldId::FontScale => format!("{}", (self.config.font_scale * 100.0).round() as u32),
@@ -2601,6 +2619,13 @@ impl UiState {
             FieldId::LyricsTransSpeed => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.lyrics_transition_speed = v.clamp(0.3, 2.5);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::LyricsExpandedFontScale => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.lyrics_expanded_font_scale = (v / 100.0).clamp(0.80, 1.80);
                 } else {
                     changed = false;
                 }
@@ -5608,12 +5633,16 @@ impl UiState {
 
         // Tight, balanced vertical rhythm + optional centered 3-line Liquid Glass Live Lyrics stage!
         let show_lyr = self.has_expanded_lyrics();
-        let lyrics_extra_h = if show_lyr { 132.0 * s } else { 0.0 };
+        let lyrics_extra_h = if show_lyr {
+            self.expanded_lyrics_extra_h(s)
+        } else {
+            0.0
+        };
         if show_lyr {
             let stage_x = cx + pad_x;
             let stage_y = cy + 82.0 * s;
             let stage_w = (cw - pad_x - pad_r).max(80.0);
-            let stage_h = 124.0 * s;
+            let stage_h = self.expanded_lyrics_stage_h(s);
             let panel_tint = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
             r.draw_liquid_glass_panel(
                 stage_x,
@@ -5627,8 +5656,9 @@ impl UiState {
 
             let tx = stage_x + 12.0 * s;
             let tw = (stage_w - 24.0 * s).max(40.0);
-            let cur_sz = 13.0 * fscale;
-            let sub_sz = 11.0 * fscale;
+            let lyr_mul = self.config.lyrics_expanded_font_scale.clamp(0.80, 1.80);
+            let cur_sz = 13.0 * fscale * lyr_mul;
+            let sub_sz = 11.0 * fscale * lyr_mul;
             let lyr_align = self.lyric_text_align();
 
             let exp_sig = {
@@ -5684,12 +5714,16 @@ impl UiState {
             let cur_wraps = self.exp_lyr_cur.lines.len() > 1;
             let next_wraps = self.exp_lyr_next.lines.len() > 1;
 
-            let row_h = 16.5 * s;
+            let row_h = (16.5 * s * lyr_mul).max(16.5 * s);
             let sub_lh = (sub_sz * 1.26).max(13.5 * s);
             let cur_lh = (cur_sz * 1.26).max(15.0 * s);
             let prev2_h = if prev2_wraps { sub_lh * 2.0 } else { row_h };
             let prev_h = if prev_wraps { sub_lh * 2.0 } else { row_h };
-            let active_h = if cur_wraps { cur_lh * 2.0 } else { 19.5 * s };
+            let active_h = if cur_wraps {
+                cur_lh * 2.0
+            } else {
+                (19.5 * s * lyr_mul).max(19.5 * s)
+            };
             let next_h = if next_wraps { sub_lh * 2.0 } else { row_h };
             let max_gap = ((stage_h - 14.0 * s - (prev_h + active_h + next_h)) * 0.5).max(8.5 * s);
             let exp_gap = (if prev_wraps || cur_wraps || next_wraps {
@@ -7671,6 +7705,31 @@ impl UiState {
                                 WidgetAction::SetLyricsAlign("right"),
                             ),
                         ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    let exp_fs_pct =
+                        (self.config.lyrics_expanded_font_scale.clamp(0.80, 1.80) * 100.0).round();
+                    let exp_fs_sub = i18n::lyrics_exp_font_sub(lang, exp_fs_pct);
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_exp_font_title,
+                        &exp_fs_sub,
+                        SliderId::LyricsExpandedFontScale,
+                        exp_fs_pct,
+                        80.0,
+                        180.0,
+                        FieldId::LyricsExpandedFontScale,
+                        "%",
                         accent,
                         family,
                         fscale,
@@ -10553,7 +10612,7 @@ mod tests {
                 instant_collapse: true,
                 ..Default::default()
             },
-            hw,
+            hw.clone(),
         );
         ui_keep.expanded = true;
         ui_keep.settings_open = true;
@@ -10561,5 +10620,45 @@ mod tests {
         ui_keep.on_hover_leave();
         assert!(ui_keep.expanded);
         assert!(ui_keep.settings_open);
+    }
+
+    #[test]
+    fn expanded_lyrics_font_scale_grows_stage_independently_of_ui_font_scale() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(
+            AppConfig {
+                show_lyrics: true,
+                lyrics_expanded_font_scale: 1.0,
+                ..Default::default()
+            },
+            hw,
+        );
+        ui.expanded = true;
+        ui.media.has_session = true;
+        ui.media.is_playing = true;
+        ui.media.title = "Song".into();
+        ui.media.artist = "Artist".into();
+        ui.lyrics.track_key = "Song|Artist".into();
+        ui.lyrics.status = LyricStatus::Ready;
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 1.0,
+            text: "Hello world".into(),
+        });
+
+        let (_, h_default, _) = ui.target_size();
+        ui.config.lyrics_expanded_font_scale = 1.6;
+        let (_, h_large, _) = ui.target_size();
+        assert!(h_large > h_default + 30.0);
+
+        ui.settings_open = true;
+        let (sw, sh, _) = ui.target_size();
+        assert_eq!((sw, sh), (536.0, 412.0));
     }
 }
