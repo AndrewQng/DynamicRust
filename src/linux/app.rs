@@ -1967,6 +1967,8 @@ mod x11_backend {
 
         let mut last_frame = Instant::now();
         let mut last_cap = core.ui.capsule_rect;
+        let mut last_hit_cap = core.ui.hover_hit_rect();
+        let mut last_strip_poll = Instant::now();
         let mut was_visible = true;
         let mut was_input_enabled = true;
         let mut drag_armed = false;
@@ -2095,8 +2097,36 @@ mod x11_backend {
                 }
             }
 
+            if core.ui.is_auto_hide_tab_strip_mode()
+                && !core.ui.expand_up
+                && !drag_active
+                && last_strip_poll.elapsed().as_millis() >= 50
+            {
+                last_strip_poll = Instant::now();
+                if let Ok(cookie) = conn.query_pointer(root) {
+                    if let Ok(rep) = cookie.reply() {
+                        let rx = rep.root_x as i32;
+                        let ry = rep.root_y as i32;
+                        let on_mon = rx >= 0
+                            && rx < screen.width_in_pixels as i32
+                            && ry >= 0
+                            && ry < screen.height_in_pixels as i32;
+                        let lx = (rx - win_x) as f32;
+                        let ly = (ry - win_y) as f32;
+                        let cap_rect = core.ui.capsule_rect;
+                        let in_capsule = lx >= cap_rect.x - 2.0
+                            && lx <= cap_rect.x + cap_rect.w + 2.0
+                            && ly >= cap_rect.y - 2.0
+                            && ly <= cap_rect.y + cap_rect.h + 2.0;
+                        core.ui.update_top_strip_cursor(on_mon, ry as f32, in_capsule);
+                    }
+                }
+            }
+
             let (rendered, mut timeout_ms) = core.step(&mut renderer, &mut last_frame);
-            if core.ui.ctrl_passthrough {
+            if core.ui.ctrl_passthrough
+                || (core.ui.is_auto_hide_tab_strip_mode() && !core.ui.expand_up)
+            {
                 timeout_ms = if timeout_ms < 0 { 50 } else { timeout_ms.min(50) };
             }
             if core.idle_trim_triggered {
@@ -2106,13 +2136,18 @@ mod x11_backend {
             }
 
             let cap = core.ui.capsule_rect;
+            let hit_cap = core.ui.hover_hit_rect();
             let input_enabled = !core.ui.ctrl_passthrough;
             let cap_changed = was_visible != core.visible
                 || was_input_enabled != input_enabled
                 || (cap.x - last_cap.x).abs() > 0.5
                 || (cap.y - last_cap.y).abs() > 0.5
                 || (cap.w - last_cap.w).abs() > 0.5
-                || (cap.h - last_cap.h).abs() > 0.5;
+                || (cap.h - last_cap.h).abs() > 0.5
+                || (hit_cap.x - last_hit_cap.x).abs() > 0.5
+                || (hit_cap.y - last_hit_cap.y).abs() > 0.5
+                || (hit_cap.w - last_hit_cap.w).abs() > 0.5
+                || (hit_cap.h - last_hit_cap.h).abs() > 0.5;
 
             if rendered || cap_changed {
                 if !core.visible {
@@ -2153,10 +2188,11 @@ mod x11_backend {
                     update_xshape_input(
                         &conn,
                         win,
-                        core.ui.hover_hit_rect(),
+                        hit_cap,
                         core.visible && input_enabled,
                     );
                     last_cap = cap;
+                    last_hit_cap = hit_cap;
                     was_visible = core.visible;
                     was_input_enabled = input_enabled;
                 }
