@@ -659,6 +659,91 @@ fn try_select_browser_tab(hwnd: HWND, brand_hint: &str) -> bool {
     false
 }
 
+fn is_browser_exe_name(exe_name: &str) -> bool {
+    matches!(
+        exe_name,
+        "chrome.exe"
+            | "msedge.exe"
+            | "browser.exe"
+            | "coccoc.exe"
+            | "brave.exe"
+            | "firefox.exe"
+            | "opera.exe"
+            | "vivaldi.exe"
+            | "zen.exe"
+            | "arc.exe"
+    )
+}
+
+fn compact_alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn exe_matches_known_alias(primary_lower: &str, exe_stem: &str) -> bool {
+    let pairs: &[(&str, &[&str])] = &[
+        ("discord", &["discord"]),
+        ("telegram", &["telegram"]),
+        ("zalo", &["zalo"]),
+        ("whatsapp", &["whatsapp"]),
+        ("slack", &["slack"]),
+        ("messenger", &["messenger"]),
+        ("spotify", &["spotify"]),
+        ("teams", &["ms-teams", "msteams", "teams"]),
+        ("outlook", &["olk", "outlook"]),
+        ("visual studio code", &["code"]),
+        ("vs code", &["code"]),
+        ("steam", &["steam"]),
+        ("line", &["line"]),
+        ("wechat", &["wechat"]),
+    ];
+    pairs.iter().any(|(kw, exes)| {
+        primary_lower.contains(kw) && exes.contains(&exe_stem)
+    })
+}
+
+fn score_notification_window(exe_name: &str, window_title: &str, hint: &str) -> i32 {
+    let mut parts = hint.split('|').map(str::trim).filter(|s| !s.is_empty());
+    let primary = parts.next().unwrap_or("");
+    let aumid = parts.next().unwrap_or("");
+    if primary.is_empty() && aumid.is_empty() {
+        return 0;
+    }
+    let primary_lower = primary.to_lowercase();
+    let compact_primary = compact_alnum_lower(primary);
+    let aumid_lower = aumid.to_ascii_lowercase();
+    let exe_stem = exe_name.trim_end_matches(".exe");
+
+    let mut score = 0i32;
+    let mut exe_matched = false;
+    if !exe_stem.is_empty() && exe_name != "applicationframehost.exe" {
+        let direct_compact = !compact_primary.is_empty()
+            && (exe_stem == compact_primary
+                || (exe_stem.len() >= 4 && compact_primary.contains(exe_stem)));
+        let aumid_match = exe_stem.len() >= 3 && aumid_lower.contains(exe_stem);
+        if exe_matches_known_alias(&primary_lower, exe_stem) || direct_compact || aumid_match {
+            score += 160;
+            exe_matched = true;
+        }
+    }
+    if exe_name == "applicationframehost.exe"
+        && primary.len() >= 2
+        && contains_ascii_ci(window_title, primary)
+    {
+        score += 150;
+        exe_matched = true;
+    }
+    if primary.len() >= 2 && contains_ascii_ci(window_title, primary) {
+        score += 100;
+    }
+    if !exe_matched && is_browser_exe_name(exe_name) && score > 0 {
+        score -= 15;
+    }
+    score
+}
+
 /// Brings the notification's source browser/app window to the foreground (and switches to the exact tab!).
 pub fn activate_notification_target(target_hwnd: isize, app_match_hint: &str) {
     let hint = app_match_hint.to_string();
@@ -667,11 +752,16 @@ pub fn activate_notification_target(target_hwnd: isize, app_match_hint: &str) {
         .stack_size(256 * 1024)
         .spawn(move || unsafe {
             let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let primary_hint = hint.split('|').next().unwrap_or(&hint).trim().to_string();
             if target_hwnd != 0 {
                 let hwnd = HWND(target_hwnd as *mut _);
                 if IsWindow(hwnd).as_bool() {
+                    let was_minimized = IsIconic(hwnd).as_bool();
                     bring_window_to_front(hwnd);
-                    let _ = try_select_browser_tab(hwnd, &hint);
+                    if was_minimized {
+                        std::thread::sleep(Duration::from_millis(60));
+                    }
+                    let _ = try_select_browser_tab(hwnd, &primary_hint);
                     if com_ok {
                         CoUninitialize();
                     }
@@ -680,12 +770,18 @@ pub fn activate_notification_target(target_hwnd: isize, app_match_hint: &str) {
             }
             if !hint.is_empty() {
                 struct FindCtx {
-                    needle: String,
-                    found: Option<HWND>,
+                    own_pid: u32,
+                    hint: String,
+                    best: Option<(HWND, i32)>,
                 }
                 unsafe extern "system" fn find_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
                     let ctx = &mut *(lparam.0 as *mut FindCtx);
-                    if ctx.found.is_some() || !IsWindowVisible(hwnd).as_bool() {
+                    if !IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                        return BOOL(1);
+                    }
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == 0 || pid == ctx.own_pid {
                         return BOOL(1);
                     }
                     let len = GetWindowTextLengthW(hwnd);
@@ -696,29 +792,48 @@ pub fn activate_notification_target(target_hwnd: isize, app_match_hint: &str) {
                     let copied = GetWindowTextW(hwnd, &mut buf);
                     if copied > 0 {
                         let t = String::from_utf16_lossy(&buf[..copied as usize]);
-                        if contains_ascii_ci(&t, &ctx.needle) {
-                            ctx.found = Some(hwnd);
-                            return BOOL(0);
+                        let exe = window_exe_name(hwnd).unwrap_or_default();
+                        let sc = score_notification_window(&exe, &t, &ctx.hint);
+                        if sc >= 60 && ctx.best.as_ref().map(|b| sc > b.1).unwrap_or(true) {
+                            ctx.best = Some((hwnd, sc));
                         }
                     }
                     BOOL(1)
                 }
                 let mut ctx = FindCtx {
-                    needle: hint.clone(),
-                    found: None,
+                    own_pid: GetCurrentProcessId(),
+                    hint: hint.clone(),
+                    best: None,
                 };
                 let _ = EnumWindows(Some(find_cb), LPARAM(&mut ctx as *mut _ as isize));
-                if let Some(hwnd) = ctx.found {
-                    bring_window_to_front(hwnd);
-                } else {
-                    let mut wins = Vec::with_capacity(4);
-                    let mut tmp_cache = HashMap::new();
-                    collect_browser_windows(&mut wins, &mut tmp_cache);
-                    for hwnd in wins {
-                        if try_select_browser_tab(hwnd, &hint) {
-                            bring_window_to_front(hwnd);
-                            break;
+                if let Some((hwnd, sc)) = ctx.best {
+                    if sc >= 120 {
+                        bring_window_to_front(hwnd);
+                        if com_ok {
+                            CoUninitialize();
                         }
+                        return;
+                    }
+                }
+                let mut wins = Vec::with_capacity(4);
+                let mut tmp_cache = HashMap::new();
+                collect_browser_windows(&mut wins, &mut tmp_cache);
+                let mut switched_tab = false;
+                for hwnd in wins {
+                    if try_select_browser_tab(hwnd, &primary_hint) {
+                        let was_minimized = IsIconic(hwnd).as_bool();
+                        bring_window_to_front(hwnd);
+                        if was_minimized {
+                            std::thread::sleep(Duration::from_millis(60));
+                            let _ = try_select_browser_tab(hwnd, &primary_hint);
+                        }
+                        switched_tab = true;
+                        break;
+                    }
+                }
+                if !switched_tab {
+                    if let Some((hwnd, _)) = ctx.best {
+                        bring_window_to_front(hwnd);
                     }
                 }
             }
@@ -1620,6 +1735,12 @@ fn poll_winrt_toasts(
             continue;
         }
 
+        let raw_aumid = n
+            .AppInfo()
+            .ok()
+            .and_then(|a| a.AppUserModelId().ok())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         let raw_app = n
             .AppInfo()
             .ok()
@@ -1681,7 +1802,14 @@ fn poll_winrt_toasts(
             let display_app = brand_override
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| raw_app.clone());
-            let hint = brand_override.unwrap_or(raw_app.as_str()).to_string();
+            let mut hint = brand_override.unwrap_or(raw_app.as_str()).to_string();
+            if brand_override.is_none()
+                && !raw_aumid.is_empty()
+                && !contains_ascii_ci(&raw_aumid, &hint)
+            {
+                hint.push('|');
+                hint.push_str(&raw_aumid);
+            }
 
             *next_banner_id = next_banner_id.wrapping_add(1).max(1);
             fresh_banner = Some(NotifBanner {

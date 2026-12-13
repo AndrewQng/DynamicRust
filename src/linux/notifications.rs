@@ -132,7 +132,12 @@ fn notif_id(app: &str, title: &str, body: &str, seq: u64) -> u64 {
 }
 
 pub fn activate_notification_target(_target_hwnd: isize, app_match_hint: &str) {
-    focus_linux_app(app_match_hint);
+    let primary = app_match_hint
+        .split('|')
+        .next()
+        .unwrap_or(app_match_hint)
+        .trim();
+    focus_linux_app(primary);
 }
 
 pub fn activate_media_target(

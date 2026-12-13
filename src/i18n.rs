@@ -76,6 +76,10 @@ pub struct Strings {
     pub title_marquee_sub: &'static str,
     pub show_app_badge_title: &'static str,
     pub show_app_badge_sub: &'static str,
+    pub notif_center_title: &'static str,
+    pub notif_center_empty: &'static str,
+    pub notif_center_clear: &'static str,
+    pub notif_center_jump_hint: &'static str,
     pub accent_title: &'static str,
     pub accent_sub: &'static str,
 
@@ -250,6 +254,10 @@ const EN: Strings = Strings {
     title_marquee_sub: "Smoothly scroll long song titles and artists",
     show_app_badge_title: "Show Media App Badge",
     show_app_badge_sub: "Display player source label above controls",
+    notif_center_title: "Notifications",
+    notif_center_empty: "No recent notifications",
+    notif_center_clear: "Clear",
+    notif_center_jump_hint: "Click to switch to app",
     accent_title: "Accent Color",
     accent_sub: "Visualizer, slider & highlights",
 
@@ -421,6 +429,10 @@ const VI: Strings = Strings {
     title_marquee_sub: "Cuộn ngang mượt khi tên bài hát hoặc ca sĩ dài",
     show_app_badge_title: "Hiện nhãn ứng dụng nhạc",
     show_app_badge_sub: "Hiển thị tên nguồn phát phía trên nút điều khiển",
+    notif_center_title: "Thông báo",
+    notif_center_empty: "Chưa có thông báo mới",
+    notif_center_clear: "Xóa hết",
+    notif_center_jump_hint: "Nhấn để mở ứng dụng",
     accent_title: "Màu chủ đạo",
     accent_sub: "Sóng nhạc, thanh trượt & điểm nhấn",
 
@@ -592,6 +604,10 @@ const ZH: Strings = Strings {
     title_marquee_sub: "歌曲名或歌手名过长时平滑横向滚动",
     show_app_badge_title: "显示播放器标签",
     show_app_badge_sub: "在控制栏上方显示当前播放源名称",
+    notif_center_title: "通知中心",
+    notif_center_empty: "暂无最近通知",
+    notif_center_clear: "清除",
+    notif_center_jump_hint: "点击跳转到应用",
     accent_title: "主题强调色",
     accent_sub: "频谱、滑块与高亮颜色",
 
