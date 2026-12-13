@@ -39,13 +39,14 @@ use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
-    VK_SHIFT,
+    GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL,
+    VK_LBUTTON, VK_NUMLOCK, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GetClassNameW, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    GetClassNameW, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GetWindow, GetWindowLongW,
+    GetWindowRect, GUI_INMOVESIZE, GUITHREADINFO,
     IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
     PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
@@ -962,6 +963,7 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         ctx.ui.dirty = true;
     }
 
+    let just_entered = ctx.click_through && inside && !pass_through;
     let should_ignore = !inside || pass_through;
     if ctx.click_through != should_ignore {
         set_click_through(ctx.hwnd, should_ignore);
@@ -974,6 +976,23 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
             ctx.ui.on_hover_enter();
         } else {
             ctx.ui.on_hover_leave();
+        }
+    }
+    if just_entered
+        && !ctx.drag.armed
+        && !ctx.drag.active
+        && ctx.ui.active_slider.is_none()
+        && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0
+        && unsafe { GetCapture() } != ctx.hwnd
+    {
+        let mut gti = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let moving_window = unsafe { GetGUIThreadInfo(0, &mut gti).is_ok() }
+            && (gti.flags.0 & GUI_INMOVESIZE.0) != 0;
+        if !moving_window {
+            ctx.ui.on_external_drag_hover();
         }
     }
     moved
@@ -2490,11 +2509,20 @@ pub fn run() {
         });
 
         if let Some(path) = drag_out_path {
+            with_ctx(|ctx| {
+                if !ctx.taskbar_owner.is_invalid() {
+                    set_window_owner(ctx.hwnd, HWND::default());
+                    ctx.taskbar_owner = HWND::default();
+                }
+            });
             unsafe {
                 let _ = ReleaseCapture();
             }
             let _ = system::start_file_drag_out(&path);
-            with_ctx(sync_taskbar_owner);
+            with_ctx(|ctx| {
+                sync_taskbar_owner(ctx);
+                evaluate_hover_from_cursor(ctx, true);
+            });
         }
 
         unsafe {
