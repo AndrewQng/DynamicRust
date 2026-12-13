@@ -586,6 +586,11 @@ impl MacApp {
                     if let Ok(info) = self.media_ctrl.latest.lock() {
                         self.ui.on_media_update(info.clone());
                     }
+                    if let Some(bs) = crate::browser_bridge::live_state() {
+                        self.ui.on_bridge_queue_update(bs.source, bs.queue);
+                    } else {
+                        self.ui.on_bridge_queue_update(String::new(), Vec::new());
+                    }
                     self.sync_lyrics_request();
                 }
                 AppEvent::LyricsUpdated => {
@@ -847,6 +852,30 @@ impl MacApp {
                 }
                 UiEffect::SavePlaylist => {
                     crate::search::save_playlist(&self.ui.playlist);
+                }
+                UiEffect::PlayBridgeQueueItem {
+                    index,
+                    video_id,
+                    source,
+                } => {
+                    let sent =
+                        crate::browser_bridge::send_play_queue_item(index, video_id.as_deref());
+                    if !sent {
+                        if let Some(vid) = video_id
+                            .as_deref()
+                            .filter(|v| crate::browser_bridge::is_valid_yt_video_id(v))
+                        {
+                            let is_ytm = source == "ytmusic";
+                            let url = if is_ytm {
+                                format!("https://music.youtube.com/watch?v={vid}")
+                            } else {
+                                format!("https://www.youtube.com/watch?v={vid}")
+                            };
+                            crate::search::launch_action_os(
+                                &crate::search::LaunchAction::BrowserUrl { url, is_ytm },
+                            );
+                        }
+                    }
                 }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)

@@ -24,6 +24,22 @@ impl Drop for ConnGuard {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BridgeQueueItem {
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub duration: String,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserMediaState {
     #[serde(default)]
     pub source: String,
@@ -39,6 +55,10 @@ pub struct BrowserMediaState {
     pub can_repeat: bool,
     #[serde(default)]
     pub can_like: bool,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub queue: Vec<BridgeQueueItem>,
 }
 
 struct BridgeState {
@@ -150,6 +170,25 @@ pub fn send_pause_bg() -> bool {
     send_command("pause_bg")
 }
 
+pub fn is_valid_yt_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn format_play_queue_cmd(index: usize, video_id: Option<&str>) -> String {
+    match video_id.map(str::trim).filter(|v| is_valid_yt_video_id(v)) {
+        Some(vid) => format!("play_queue:{index}|{vid}"),
+        None => format!("play_queue:{index}"),
+    }
+}
+
+pub fn send_play_queue_item(index: usize, video_id: Option<&str>) -> bool {
+    let cmd = format_play_queue_cmd(index, video_id);
+    send_command(&cmd)
+}
+
 fn is_origin_allowed(origin_header: Option<&str>) -> bool {
     let Some(raw) = origin_header else {
         return true;
@@ -247,7 +286,7 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
             } else if k.eq_ignore_ascii_case("Host") {
                 host = Some(v.trim());
             } else if k.eq_ignore_ascii_case("Content-Length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0).min(16_384);
+                content_len = v.trim().parse::<usize>().unwrap_or(0).min(32_768);
             }
         }
     }
@@ -314,7 +353,8 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
             }
             body_bytes.extend_from_slice(&extra[..m]);
         }
-        if let Ok(parsed) = serde_json::from_slice::<BrowserMediaState>(&body_bytes) {
+        if let Ok(mut parsed) = serde_json::from_slice::<BrowserMediaState>(&body_bytes) {
+            parsed.queue.truncate(25);
             let h = hub();
             if let Ok(mut g) = h.mu.lock() {
                 let changed = g.media.as_ref() != Some(&parsed);
@@ -400,5 +440,33 @@ mod tests {
         assert!(is_host_allowed(None));
         assert!(!is_host_allowed(Some("evil.attacker.com:27184")));
         assert!(!is_host_allowed(Some("localhost:27184")));
+    }
+
+    #[test]
+    fn queue_state_deserializes_and_play_queue_cmd_validates_video_id() {
+        let json = r#"{
+            "source":"ytmusic",
+            "video_id":"dQw4w9WgXcQ",
+            "queue":[
+                {"index":3,"title":"Track A","artist":"Artist 1","duration":"3:45","video_id":"dQw4w9WgXcQ","active":true},
+                {"index":4,"title":"Track B","artist":"Artist 2","duration":"4:10","video_id":"9bZkp7q19f0","active":false}
+            ]
+        }"#;
+        let parsed: BrowserMediaState = serde_json::from_str(json).expect("valid state json");
+        assert_eq!(parsed.source, "ytmusic");
+        assert_eq!(parsed.queue.len(), 2);
+        assert!(parsed.queue[0].active);
+        assert_eq!(parsed.queue[1].index, 4);
+        assert_eq!(parsed.queue[1].title, "Track B");
+
+        assert_eq!(
+            format_play_queue_cmd(4, Some("9bZkp7q19f0")),
+            "play_queue:4|9bZkp7q19f0"
+        );
+        assert_eq!(
+            format_play_queue_cmd(4, Some("bad;id")),
+            "play_queue:4"
+        );
+        assert_eq!(format_play_queue_cmd(2, None), "play_queue:2");
     }
 }

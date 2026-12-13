@@ -123,6 +123,25 @@ async function dispatchCommandToTab(cmd) {
     }
     return;
   }
+  if (cmd.startsWith('play_queue:')) {
+    const ytTabs = await chrome.tabs.query({
+      url: ['*://music.youtube.com/*', '*://www.youtube.com/*'],
+    });
+    ytTabs.sort((a, b) => {
+      const score = (t) =>
+        (t.audible ? 200 : 0) +
+        ((t.url || '').includes('music.youtube.com') ? 40 : 0) +
+        (t.active ? 20 : 0);
+      return score(b) - score(a);
+    });
+    const tab = ytTabs[0];
+    if (tab && typeof tab.id === 'number') {
+      try {
+        await chrome.tabs.sendMessage(tab.id, { type: 'rustamic-cmd', cmd });
+      } catch {}
+    }
+    return;
+  }
   const tab = await pickTargetMediaTab();
   if (!tab || typeof tab.id !== 'number') return;
   try {

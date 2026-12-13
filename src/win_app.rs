@@ -1396,6 +1396,30 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             UiEffect::SavePlaylist => {
                 crate::search::save_playlist(&ctx.ui.playlist);
             }
+            UiEffect::PlayBridgeQueueItem {
+                index,
+                video_id,
+                source,
+            } => {
+                let sent = crate::browser_bridge::send_play_queue_item(index, video_id.as_deref());
+                if !sent {
+                    if let Some(vid) = video_id
+                        .as_deref()
+                        .filter(|v| crate::browser_bridge::is_valid_yt_video_id(v))
+                    {
+                        let is_ytm = source == "ytmusic";
+                        let url = if is_ytm {
+                            format!("https://music.youtube.com/watch?v={vid}")
+                        } else {
+                            format!("https://www.youtube.com/watch?v={vid}")
+                        };
+                        crate::search::launch_action_os(&crate::search::LaunchAction::BrowserUrl {
+                            url,
+                            is_ytm,
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -1698,6 +1722,11 @@ unsafe extern "system" fn wnd_proc(
                         ctx.ui.art_id = 0;
                     }
                     ctx.ui.on_media_update(info);
+                    if let Some(bs) = crate::browser_bridge::live_state() {
+                        ctx.ui.on_bridge_queue_update(bs.source, bs.queue);
+                    } else {
+                        ctx.ui.on_bridge_queue_update(String::new(), Vec::new());
+                    }
                     sync_lyrics_request(ctx);
                 }
             });

@@ -67,6 +67,7 @@ pub enum ExpandedPanel {
 pub enum SearchTab {
     Recent,
     Playlist,
+    UpNext,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -174,6 +175,7 @@ pub enum WidgetAction {
     QueueSearchResult(usize),
     PlayRecentTrack(usize),
     PlayPlaylistTrack(usize),
+    PlayBridgeQueueItem(usize),
     RemovePlaylistTrack(usize),
     MovePlaylistTrack(usize, i8),
     TogglePlaylistShuffle,
@@ -252,6 +254,11 @@ pub enum UiEffect {
         target: crate::search::SearchTarget,
     },
     SavePlaylist,
+    PlayBridgeQueueItem {
+        index: usize,
+        video_id: Option<String>,
+        source: String,
+    },
 }
 
 #[derive(Default)]
@@ -401,6 +408,10 @@ pub struct UiState {
     pub search_query: String,
     pub search_loading: bool,
     pub search_results: Vec<crate::search::SearchTrack>,
+    pub bridge_queue: Vec<crate::browser_bridge::BridgeQueueItem>,
+    pub bridge_queue_source: String,
+    pub queue_scroll_y: f32,
+    pub queue_max_scroll: f32,
     pub recent_tracks: Vec<crate::search::SearchTrack>,
     pub playlist: crate::search::PlaylistState,
     pub spotify_liked_local: Option<bool>,
@@ -572,6 +583,10 @@ impl UiState {
             search_query: String::new(),
             search_loading: false,
             search_results: Vec::new(),
+            bridge_queue: Vec::new(),
+            bridge_queue_source: String::new(),
+            queue_scroll_y: 0.0,
+            queue_max_scroll: 0.0,
             recent_tracks: Vec::new(),
             playlist: crate::search::PlaylistState::default(),
             spotify_liked_local: None,
@@ -965,6 +980,23 @@ impl UiState {
         self.notif_history.iter().filter(|e| !e.read).count()
     }
 
+    pub fn on_bridge_queue_update(
+        &mut self,
+        source: String,
+        queue: Vec<crate::browser_bridge::BridgeQueueItem>,
+    ) {
+        if self.bridge_queue == queue && self.bridge_queue_source == source {
+            return;
+        }
+        self.bridge_queue_source = source;
+        self.bridge_queue = queue;
+        if self.bridge_queue.is_empty() {
+            self.queue_scroll_y = 0.0;
+            self.queue_max_scroll = 0.0;
+        }
+        self.dirty = true;
+    }
+
     pub fn on_notification(&mut self, banner: NotifBanner) {
         if !self.config.show_notifications {
             return;
@@ -1209,6 +1241,8 @@ impl UiState {
                     } else if self.search_open {
                         let rows = if !self.search_query.trim().is_empty() {
                             self.search_results.len().clamp(1, 5)
+                        } else if self.search_tab == SearchTab::UpNext {
+                            self.bridge_queue.len().clamp(1, 6)
                         } else if self.search_tab == SearchTab::Playlist {
                             self.playlist.items.len().clamp(1, 5)
                         } else {
@@ -2191,10 +2225,18 @@ impl UiState {
                     if self.search_open {
                         self.audio_picker_open = false;
                         self.notif_center_open = false;
+                        self.queue_scroll_y = 0.0;
+                        if !self.bridge_queue.is_empty()
+                            && self.search_query.trim().is_empty()
+                            && self.search_tab == SearchTab::Recent
+                        {
+                            self.search_tab = SearchTab::UpNext;
+                        }
                     }
                 }
-                WidgetAction::SelectSearchTab(tab) => {
+WidgetAction::SelectSearchTab(tab) => {
                     self.search_tab = tab;
+                    self.queue_scroll_y = 0.0;
                 }
                 WidgetAction::SetSearchTarget(target) => {
                     self.search_target = target;
@@ -2246,6 +2288,15 @@ impl UiState {
                             target: self.search_target,
                         });
                         effects.push(UiEffect::SavePlaylist);
+                    }
+                }
+                WidgetAction::PlayBridgeQueueItem(idx) => {
+                    if let Some(item) = self.bridge_queue.get(idx) {
+                        effects.push(UiEffect::PlayBridgeQueueItem {
+                            index: item.index,
+                            video_id: item.video_id.clone(),
+                            source: self.bridge_queue_source.clone(),
+                        });
                     }
                 }
                 WidgetAction::RemovePlaylistTrack(idx) => {
@@ -2713,6 +2764,14 @@ impl UiState {
         {
             self.notif_scroll_y =
                 (self.notif_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.notif_max_scroll);
+            self.dirty = true;
+        } else if self.show_now_playing()
+            && self.search_open
+            && self.search_tab == SearchTab::UpNext
+            && self.queue_max_scroll > 0.0
+        {
+            self.queue_scroll_y =
+                (self.queue_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.queue_max_scroll);
             self.dirty = true;
         } else if self.show_now_playing() && !self.audio_picker_open && !self.notif_center_open {
             let over_focus_controls = self.expanded_panel == ExpandedPanel::Focus
@@ -7319,16 +7378,26 @@ impl UiState {
             let has_query = !self.search_query.trim().is_empty();
             if !has_query {
                 let pl_lbl = format!("{} ({})", tr.search_tab_playlist, self.playlist.items.len());
+                let up_lbl = if self.bridge_queue.is_empty() {
+                    tr.search_tab_up_next.to_string()
+                } else {
+                    format!("{} ({})", tr.search_tab_up_next, self.bridge_queue.len())
+                };
                 let rec_w = (r
                     .measure_text_width(tr.search_tab_recent, family, 9.2 * fscale, 600)
                     .ceil()
-                    + 16.0)
-                    .clamp(54.0, 96.0);
+                    + 14.0)
+                    .clamp(50.0, 92.0);
                 let pl_w = (r
                     .measure_text_width(&pl_lbl, family, 9.2 * fscale, 600)
                     .ceil()
-                    + 16.0)
-                    .clamp(68.0, 128.0);
+                    + 14.0)
+                    .clamp(64.0, 118.0);
+                let up_w = (r
+                    .measure_text_width(&up_lbl, family, 9.2 * fscale, 600)
+                    .ceil()
+                    + 14.0)
+                    .clamp(56.0, 118.0);
                 let rec_rect = RectF {
                     x: bx,
                     y: row2_y,
@@ -7336,14 +7405,21 @@ impl UiState {
                     h: 20.0,
                 };
                 let pl_rect = RectF {
-                    x: rec_rect.x + rec_rect.w + 5.0,
+                    x: rec_rect.x + rec_rect.w + 4.0,
                     y: row2_y,
                     w: pl_w,
+                    h: 20.0,
+                };
+                let up_rect = RectF {
+                    x: pl_rect.x + pl_rect.w + 4.0,
+                    y: row2_y,
+                    w: up_w,
                     h: 20.0,
                 };
                 for (rect, label, active, tab) in [
                     (rec_rect, tr.search_tab_recent, self.search_tab == SearchTab::Recent, SearchTab::Recent),
                     (pl_rect, pl_lbl.as_str(), self.search_tab == SearchTab::Playlist, SearchTab::Playlist),
+                    (up_rect, up_lbl.as_str(), self.search_tab == SearchTab::UpNext, SearchTab::UpNext),
                 ] {
                     let hov = rect.contains(self.mouse_x, self.mouse_y);
                     r.draw_glass_pill_btn(rect.x, rect.y, rect.w, rect.h, 8.0, hov, active, accent);
@@ -7593,6 +7669,117 @@ impl UiState {
                         list_y += 26.0;
                     }
                 }
+            } else if self.search_tab == SearchTab::UpNext {
+                let list_h = (max_y - list_y).max(20.0);
+                let row_h = 24.0;
+                let row_gap = 2.0;
+                let total_h =
+                    (self.bridge_queue.len().max(1) as f32) * (row_h + row_gap) - row_gap;
+                self.queue_max_scroll = (total_h - list_h).max(0.0);
+                self.queue_scroll_y = self.queue_scroll_y.clamp(0.0, self.queue_max_scroll);
+
+                r.push_rect_clip(bx - 2.0, list_y, bw + 4.0, list_h);
+                if self.bridge_queue.is_empty() {
+                    r.draw_text(
+                        tr.search_empty_up_next,
+                        bx,
+                        list_y + 2.0,
+                        bw,
+                        20.0,
+                        family,
+                        9.4 * fscale,
+                        500,
+                        Rgba::new(1.0, 1.0, 1.0, 0.52),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                } else {
+                    let mut ry = list_y - self.queue_scroll_y;
+                    for i in 0..self.bridge_queue.len() {
+                        if ry + row_h >= list_y && ry <= list_y + list_h {
+                            let item = &self.bridge_queue[i];
+                            let row_rect = RectF {
+                                x: bx,
+                                y: ry,
+                                w: bw,
+                                h: row_h,
+                            };
+                            let hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                            r.draw_glass_pill_btn(
+                                row_rect.x,
+                                row_rect.y,
+                                row_rect.w,
+                                row_rect.h,
+                                7.0,
+                                hov,
+                                item.active,
+                                accent,
+                            );
+                            let idx_txt = if item.active {
+                                "\u{25B6}".to_string()
+                            } else {
+                                format!("{}", item.index + 1)
+                            };
+                            r.draw_text(
+                                &idx_txt,
+                                row_rect.x + 6.0,
+                                row_rect.y,
+                                18.0,
+                                row_rect.h,
+                                family,
+                                8.8 * fscale,
+                                700,
+                                if item.active {
+                                    accent
+                                } else {
+                                    Rgba::new(1.0, 1.0, 1.0, 0.50)
+                                },
+                                TextAlign::Center,
+                                crisp,
+                            );
+                            let dur_w = if item.duration.is_empty() { 0.0 } else { 38.0 };
+                            let lbl = if item.artist.is_empty() {
+                                item.title.clone()
+                            } else {
+                                format!("{} — {}", item.title, item.artist)
+                            };
+                            r.draw_text(
+                                &lbl,
+                                row_rect.x + 26.0,
+                                row_rect.y,
+                                (row_rect.w - 32.0 - dur_w).max(40.0),
+                                row_rect.h,
+                                family,
+                                9.5 * fscale,
+                                if item.active { 700 } else { 500 },
+                                Rgba::new(1.0, 1.0, 1.0, if item.active { 0.98 } else { 0.88 }),
+                                TextAlign::Left,
+                                crisp,
+                            );
+                            if !item.duration.is_empty() {
+                                r.draw_text(
+                                    &item.duration,
+                                    row_rect.x + row_rect.w - dur_w - 6.0,
+                                    row_rect.y,
+                                    dur_w,
+                                    row_rect.h,
+                                    family,
+                                    8.8 * fscale,
+                                    500,
+                                    Rgba::new(1.0, 1.0, 1.0, 0.56),
+                                    TextAlign::Right,
+                                    crisp,
+                                );
+                            }
+                            self.widgets.push(HitItem {
+                                rect: row_rect,
+                                action: WidgetAction::PlayBridgeQueueItem(i),
+                            });
+                        }
+                        ry += row_h + row_gap;
+                    }
+                }
+                r.pop_rect_clip();
             } else if self.playlist.items.is_empty() {
                 r.draw_text(
                     tr.search_empty_playlist,
@@ -12204,4 +12391,65 @@ mod tests {
         let _ = ui.on_mouse_down(45.0, 130.0);
         assert!(ui.notif_history.is_empty());
     }
+
+    #[test]
+    fn bridge_up_next_queue_displays_and_emits_play_effect() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+
+        ui.on_bridge_queue_update(
+            "ytmusic".into(),
+            vec![
+                crate::browser_bridge::BridgeQueueItem {
+                    index: 0,
+                    title: "Current Song".into(),
+                    artist: "Artist A".into(),
+                    duration: "3:20".into(),
+                    video_id: Some("dQw4w9WgXcQ".into()),
+                    active: true,
+                },
+                crate::browser_bridge::BridgeQueueItem {
+                    index: 1,
+                    title: "Next Song".into(),
+                    artist: "Artist B".into(),
+                    duration: "4:05".into(),
+                    video_id: Some("9bZkp7q19f0".into()),
+                    active: false,
+                },
+            ],
+        );
+
+        // Opening search drawer auto-selects UpNext when live queue is available
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 0.0, w: 28.0, h: 28.0 },
+            action: WidgetAction::ToggleSearchPanel,
+        });
+        let _ = ui.on_mouse_down(14.0, 14.0);
+        assert!(ui.search_open);
+        assert_eq!(ui.search_tab, SearchTab::UpNext);
+
+        // Clicking queue item #1 emits PlayBridgeQueueItem with its exact DOM index & video_id
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 50.0, w: 200.0, h: 24.0 },
+            action: WidgetAction::PlayBridgeQueueItem(1),
+        });
+        let (fx, _) = ui.on_mouse_down(40.0, 62.0);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::PlayBridgeQueueItem {
+                index: 1,
+                video_id: Some(v),
+                source,
+            } if v == "9bZkp7q19f0" && source == "ytmusic"
+        )));
+    }
+
 }
