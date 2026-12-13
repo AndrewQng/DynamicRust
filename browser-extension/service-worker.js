@@ -89,6 +89,40 @@ async function pickTargetMediaTab() {
 }
 
 async function dispatchCommandToTab(cmd) {
+  if (cmd.startsWith('navigate:')) {
+    const url = cmd.slice('navigate:'.length);
+    if (!url.startsWith('https://music.youtube.com/') && !url.startsWith('https://www.youtube.com/')) {
+      return;
+    }
+    const ytTabs = await chrome.tabs.query({
+      url: ['*://music.youtube.com/*', '*://www.youtube.com/*'],
+    });
+    const preferYtm = url.startsWith('https://music.youtube.com/');
+    ytTabs.sort((a, b) => {
+      const score = (t) =>
+        (preferYtm && (t.url || '').includes('music.youtube.com') ? 200 : 0) +
+        (t.audible ? 100 : 0) +
+        (t.active ? 20 : 0);
+      return score(b) - score(a);
+    });
+    const tab = ytTabs[0];
+    if (tab && typeof tab.id === 'number') {
+      try {
+        await chrome.tabs.sendMessage(tab.id, { type: 'rustamic-cmd', cmd: 'prepare_nav' });
+      } catch {
+        // Content script may not be attached yet
+      }
+      await new Promise((r) => setTimeout(r, 40));
+      try {
+        await chrome.tabs.update(tab.id, { url });
+      } catch {}
+    } else {
+      try {
+        await chrome.tabs.create({ url, active: false });
+      } catch {}
+    }
+    return;
+  }
   const tab = await pickTargetMediaTab();
   if (!tab || typeof tab.id !== 'number') return;
   try {
@@ -121,8 +155,14 @@ async function runPollLoop() {
 
   while (errs < 2) {
     try {
-      const { lastSeq = 0 } = await chrome.storage.session.get({ lastSeq: 0 });
-      const res = await fetch(`${BRIDGE_BASE}/poll?after=${lastSeq}`, {
+      const { lastSeq = 0, sessionId = '' } = await chrome.storage.session.get({
+        lastSeq: 0,
+        sessionId: '',
+      });
+      const qs = sessionId
+        ? `after=${lastSeq}&session=${encodeURIComponent(sessionId)}`
+        : `after=${lastSeq}`;
+      const res = await fetch(`${BRIDGE_BASE}/poll?${qs}`, {
         method: 'GET',
         cache: 'no-store',
         signal: AbortSignal.timeout(22000),
@@ -131,9 +171,10 @@ async function runPollLoop() {
       errs = 0;
       await setConnected(true);
       const data = await res.json();
-      if (typeof data?.seq === 'number') {
-        await chrome.storage.session.set({ lastSeq: data.seq });
-      }
+      const nextSid = typeof data?.sessionId === 'string' ? data.sessionId : sessionId;
+      const sidChanged = Boolean(nextSid && sessionId && nextSid !== sessionId);
+      const nextSeq = typeof data?.seq === 'number' ? data.seq : sidChanged ? 0 : lastSeq;
+      await chrome.storage.session.set({ lastSeq: nextSeq, sessionId: nextSid });
       if (typeof data?.cmd === 'string' && data.cmd) {
         await dispatchCommandToTab(data.cmd);
       }

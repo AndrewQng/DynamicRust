@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 enum AppEvent {
     MediaUpdated,
     LyricsUpdated,
+    SearchUpdated,
     VolumeUpdated(bool),
     AudioDevicesUpdated,
     StatsUpdated,
@@ -155,6 +156,7 @@ struct CoreRuntime {
     perf: PerfState,
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
+    search_ctrl: crate::search::MusicSearchController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     audio_cmd: AudioCommander,
@@ -207,6 +209,9 @@ impl CoreRuntime {
         let lyrics_ctrl = lyrics::start_lyrics_service(make_wake(ev_tx.clone(), || {
             AppEvent::LyricsUpdated
         }));
+        let search_ctrl = crate::search::start_search_service(make_wake(ev_tx.clone(), || {
+            AppEvent::SearchUpdated
+        }));
         let notif_ctrl = notifications::start_notification_service(
             make_wake(ev_tx.clone(), || AppEvent::NotifUpdated),
             cfg.show_notifications,
@@ -251,6 +256,7 @@ impl CoreRuntime {
         }));
 
         let mut ui = UiState::new(cfg.clone(), hw);
+        ui.playlist = crate::search::load_playlist();
         let (expand_up, align) = anchor_for_config(&cfg);
         ui.set_anchor(expand_up, align);
 
@@ -259,6 +265,7 @@ impl CoreRuntime {
             perf,
             media_ctrl,
             lyrics_ctrl,
+            search_ctrl,
             notif_ctrl,
             sys_ctrl,
             audio_cmd,
@@ -303,6 +310,17 @@ impl CoreRuntime {
                         let data = lyr.clone();
                         drop(lyr);
                         self.ui.on_lyrics_update(data);
+                    }
+                }
+                AppEvent::SearchUpdated => {
+                    let snap = self.search_ctrl.latest.lock().ok().map(|g| g.clone());
+                    if let Some(snap) = snap {
+                        if crate::search::should_apply_search_result(
+                            self.search_ctrl.generation.load(Ordering::Acquire),
+                            snap.generation,
+                        ) {
+                            self.ui.on_search_update(snap);
+                        }
                     }
                 }
                 AppEvent::VolumeUpdated(silent) => {
@@ -555,6 +573,22 @@ impl CoreRuntime {
                         self.media_ctrl.send(MediaCommand::Pause);
                     }
                     crate::audio::play_focus_complete_chime();
+                }
+                UiEffect::SearchMusic { query, target } => {
+                    if query.trim().is_empty() {
+                        self.search_ctrl.clear();
+                        self.ui.search_loading = false;
+                        self.ui.search_results.clear();
+                    } else {
+                        self.search_ctrl.search(&query, target);
+                    }
+                }
+                UiEffect::LaunchTrack { track, target } => {
+                    let act = crate::search::build_launch_action(&track, target);
+                    crate::search::launch_action_os(&act);
+                }
+                UiEffect::SavePlaylist => {
+                    crate::search::save_playlist(&self.ui.playlist);
                 }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)

@@ -68,6 +68,17 @@ struct BridgeHub {
 
 static HUB: OnceLock<Arc<BridgeHub>> = OnceLock::new();
 static STARTED: OnceLock<()> = OnceLock::new();
+static SESSION_ID: OnceLock<String> = OnceLock::new();
+
+pub fn session_id() -> &'static str {
+    SESSION_ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}-{:x}", std::process::id(), nanos)
+    })
+}
 
 fn hub() -> &'static Arc<BridgeHub> {
     HUB.get_or_init(|| {
@@ -123,6 +134,22 @@ pub fn send_command(cmd: &str) -> bool {
     connected
 }
 
+pub fn send_navigate(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://music.youtube.com/")
+        || trimmed.starts_with("https://www.youtube.com/"))
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    send_command(&format!("navigate:{trimmed}"))
+}
+
+pub fn send_pause_bg() -> bool {
+    send_command("pause_bg")
+}
+
 fn is_origin_allowed(origin_header: Option<&str>) -> bool {
     let Some(raw) = origin_header else {
         return true;
@@ -144,18 +171,32 @@ fn is_host_allowed(host_header: Option<&str>) -> bool {
     h == "127.0.0.1:27184" || h == "127.0.0.1"
 }
 
-fn parse_poll_after(path: &str) -> u64 {
+fn parse_poll_params(path: &str) -> (u64, Option<String>) {
     let Some(q) = path.split('?').nth(1) else {
-        return 0;
+        return (0, None);
     };
+    let mut after = 0u64;
+    let mut session = None;
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == "after" {
-                return v.trim().parse::<u64>().unwrap_or(0);
+                after = v.trim().parse::<u64>().unwrap_or(0);
+            } else if k == "session" {
+                let s = v.trim();
+                if !s.is_empty() {
+                    session = Some(s.to_string());
+                }
             }
         }
     }
-    0
+    (after, session)
+}
+
+fn effective_poll_after(after: u64, client_session: Option<&str>, current_session: &str) -> u64 {
+    match client_session {
+        Some(s) if s != current_session => 0,
+        _ => after,
+    }
 }
 
 fn write_http_response(
@@ -222,12 +263,16 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
     }
 
     if method.eq_ignore_ascii_case("GET") && path.starts_with("/status") {
-        write_http_response(&mut stream, "200 OK", r#"{"ok":true,"app":"rustamic"}"#, origin);
+        let sid = session_id();
+        let body = format!(r#"{{"ok":true,"app":"rustamic","sessionId":"{sid}"}}"#);
+        write_http_response(&mut stream, "200 OK", &body, origin);
         return;
     }
 
     if method.eq_ignore_ascii_case("GET") && path.starts_with("/poll") {
-        let after = parse_poll_after(path);
+        let (raw_after, client_sid) = parse_poll_params(path);
+        let sid = session_id();
+        let after = effective_poll_after(raw_after, client_sid.as_deref(), sid);
         let h = hub();
         let mut g = match h.mu.lock() {
             Ok(g) => g,
@@ -244,12 +289,15 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
         g.last_poll_at = Some(Instant::now());
         let next_cmd = g.cmds.iter().find(|(s, _)| *s > after).cloned();
         let (resp_seq, cmd_json) = if let Some((s, c)) = next_cmd {
-            (s, format!("\"{c}\""))
+            (
+                s,
+                serde_json::to_string(&c).unwrap_or_else(|_| "null".to_string()),
+            )
         } else {
             (g.seq, "null".to_string())
         };
         drop(g);
-        let json = format!(r#"{{"seq":{resp_seq},"cmd":{cmd_json}}}"#);
+        let json = format!(r#"{{"sessionId":"{sid}","seq":{resp_seq},"cmd":{cmd_json}}}"#);
         write_http_response(&mut stream, "200 OK", &json, origin);
         return;
     }
@@ -322,9 +370,14 @@ mod tests {
 
     #[test]
     fn parse_poll_after_extracts_seq() {
-        assert_eq!(parse_poll_after("/poll?after=42"), 42);
-        assert_eq!(parse_poll_after("/poll?foo=1&after=19&bar=2"), 19);
-        assert_eq!(parse_poll_after("/poll"), 0);
+        assert_eq!(parse_poll_params("/poll?after=42"), (42, None));
+        assert_eq!(
+            parse_poll_params("/poll?foo=1&after=19&session=abc-123&bar=2"),
+            (19, Some("abc-123".to_string()))
+        );
+        assert_eq!(parse_poll_params("/poll"), (0, None));
+        assert_eq!(effective_poll_after(42, Some("old-sid"), "new-sid"), 0);
+        assert_eq!(effective_poll_after(42, Some("same-sid"), "same-sid"), 42);
     }
 
     #[test]
