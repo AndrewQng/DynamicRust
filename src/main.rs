@@ -12,6 +12,7 @@
 mod audio;
 #[cfg(target_os = "windows")]
 mod backdrop;
+mod bg_player;
 mod browser_bridge;
 mod config;
 mod i18n;

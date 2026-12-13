@@ -100,6 +100,7 @@ pub struct AppConfig {
     pub focus_default_mins: u32,   // 1..=180 custom Pomodoro focus duration (minutes)
     pub weather_city: String,      // optional city name for Weather widget (empty = Auto by IP)
     pub weather_fahrenheit: bool,  // display temperatures in °F instead of °C
+    pub recent_stream_urls: Vec<String>, // recent background YouTube/SoundCloud URLs (max 6)
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -189,6 +190,7 @@ impl Default for AppConfig {
             focus_default_mins: 25,
             weather_city: String::new(),
             weather_fahrenheit: false,
+            recent_stream_urls: Vec::new(),
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),

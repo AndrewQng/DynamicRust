@@ -21,6 +21,7 @@ enum AppEvent {
     LyricsUpdated,
     SearchUpdated,
     WeatherUpdated,
+    BgPlayerUpdated,
     VolumeUpdated(bool),
     AudioDevicesUpdated,
     StatsUpdated,
@@ -159,6 +160,7 @@ struct CoreRuntime {
     lyrics_ctrl: LyricsController,
     search_ctrl: crate::search::MusicSearchController,
     weather_ctrl: crate::widgets::WeatherController,
+    bg_player: crate::bg_player::BgPlayerController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     audio_cmd: AudioCommander,
@@ -217,6 +219,9 @@ impl CoreRuntime {
         let weather_ctrl = crate::widgets::start_weather_service(make_wake(ev_tx.clone(), || {
             AppEvent::WeatherUpdated
         }));
+        let bg_player = crate::bg_player::start_bg_player_service(make_wake(ev_tx.clone(), || {
+            AppEvent::BgPlayerUpdated
+        }));
         let notif_ctrl = notifications::start_notification_service(
             make_wake(ev_tx.clone(), || AppEvent::NotifUpdated),
             cfg.show_notifications,
@@ -272,6 +277,7 @@ impl CoreRuntime {
             lyrics_ctrl,
             search_ctrl,
             weather_ctrl,
+            bg_player,
             notif_ctrl,
             sys_ctrl,
             audio_cmd,
@@ -339,6 +345,23 @@ impl CoreRuntime {
                         let data = wx.clone();
                         drop(wx);
                         self.ui.on_weather_update(data);
+                    }
+                }
+                AppEvent::BgPlayerUpdated => {
+                    let st = self.bg_player.latest.lock().ok().map(|g| g.clone());
+                    if let Some(st) = st {
+                        let was_active = self.ui.bg_active;
+                        self.ui.on_bg_player_update(&st);
+                        if st.active {
+                            self.sync_lyrics_request();
+                        } else if was_active && !st.loading {
+                            if let Ok(m) = self.media_ctrl.latest.lock() {
+                                let info = m.clone();
+                                drop(m);
+                                self.ui.on_media_update(info);
+                            }
+                            self.sync_lyrics_request();
+                        }
                     }
                 }
                 AppEvent::VolumeUpdated(silent) => {
@@ -659,6 +682,44 @@ impl CoreRuntime {
                 UiEffect::RefreshWeather { force } => {
                     self.weather_ctrl
                         .request_refresh(&self.ui.config.weather_city, force);
+                }
+                UiEffect::BgPlayUrl(url) => {
+                    self.bg_player.play_url(url);
+                }
+                UiEffect::BgPasteAndPlay => {
+                    let clip = std::process::Command::new("wl-paste")
+                        .arg("-n")
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .or_else(|| {
+                            std::process::Command::new("xclip")
+                                .args(["-o", "-selection", "clipboard"])
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                        })
+                        .and_then(|o| String::from_utf8(o.stdout).ok());
+                    if let Some(text) = clip {
+                        let mut next_fx = Vec::new();
+                        self.ui.submit_bg_url(&text, &mut next_fx);
+                        self.apply_effects(next_fx, renderer);
+                    }
+                }
+                UiEffect::BgStop => {
+                    self.bg_player.stop();
+                    if let Ok(m) = self.media_ctrl.latest.lock() {
+                        let info = m.clone();
+                        drop(m);
+                        self.ui.on_media_update(info);
+                    }
+                    self.sync_lyrics_request();
+                }
+                UiEffect::BgTogglePlay => {
+                    self.bg_player.toggle_play();
+                }
+                UiEffect::BgSeek(secs) => {
+                    self.bg_player.seek(secs);
                 }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)

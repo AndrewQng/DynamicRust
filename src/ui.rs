@@ -91,6 +91,7 @@ pub enum FieldId {
     SpotifyClientId,
     MusicSearch,
     WeatherCity,
+    StreamUrl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -178,6 +179,11 @@ pub enum WidgetAction {
     RefreshWeather,
     ToggleWeatherFahrenheit,
     ShelfPressFile(usize),
+    ToggleBgPlayer,
+    BgPlayInput,
+    BgPasteAndPlay,
+    BgPlayRecent(usize),
+    BgStop,
     ToggleSearchPanel,
     SelectSearchTab(SearchTab),
     SetSearchTarget(crate::search::SearchTarget),
@@ -269,6 +275,11 @@ pub enum UiEffect {
         source: String,
     },
     RefreshWeather { force: bool },
+    BgPlayUrl(String),
+    BgPasteAndPlay,
+    BgStop,
+    BgTogglePlay,
+    BgSeek(f64),
 }
 
 #[derive(Default)]
@@ -414,6 +425,11 @@ pub struct UiState {
     track_switch_hold_until: Option<Instant>,
     pub top_strip_hovered: bool,
     pub search_open: bool,
+    pub bg_player_open: bool,
+    pub bg_active: bool,
+    pub bg_loading: bool,
+    pub bg_error: Option<String>,
+    pub bg_url_draft: String,
     pub search_tab: SearchTab,
     pub search_target: crate::search::SearchTarget,
     pub search_query: String,
@@ -596,6 +612,11 @@ impl UiState {
             track_switch_hold_until: None,
             top_strip_hovered: false,
             search_open: false,
+            bg_player_open: false,
+            bg_active: false,
+            bg_loading: false,
+            bg_error: None,
+            bg_url_draft: String::new(),
             search_tab: SearchTab::Recent,
             search_target: crate::search::SearchTarget::Auto,
             search_query: String::new(),
@@ -1183,6 +1204,43 @@ impl UiState {
         self.weather = weather;
         self.dirty = true;
     }
+
+    pub fn on_bg_player_update(&mut self, st: &crate::bg_player::BgPlayerState) {
+        self.bg_active = st.active;
+        self.bg_loading = st.loading;
+        self.bg_error = st.error_msg.clone();
+        if !st.url.is_empty() {
+            self.bg_url_draft = st.url.clone();
+        }
+        if st.active {
+            self.on_media_update(st.to_media_info());
+        }
+        self.dirty = true;
+    }
+
+    pub fn submit_bg_url(&mut self, raw: &str, effects: &mut Vec<UiEffect>) {
+        match crate::bg_player::validate_stream_url(raw) {
+            Ok(valid) => {
+                self.bg_url_draft = valid.url.clone();
+                self.bg_error = None;
+                self.bg_loading = true;
+                self.config
+                    .recent_stream_urls
+                    .retain(|u| !u.eq_ignore_ascii_case(&valid.url));
+                self.config.recent_stream_urls.insert(0, valid.url.clone());
+                if self.config.recent_stream_urls.len() > 6 {
+                    self.config.recent_stream_urls.truncate(6);
+                }
+                effects.push(UiEffect::SaveConfig);
+                effects.push(UiEffect::BgPlayUrl(valid.url));
+            }
+            Err(_) => {
+                let tr = i18n::tr(Lang::from_code(&self.config.language));
+                self.bg_error = Some(tr.bg_stream_invalid.to_string());
+            }
+        }
+        self.dirty = true;
+    }
     fn lyric_fallback_text(&self) -> String {
         let title = self.media.title.trim();
         format!("\u{266A}  {title}")
@@ -1315,6 +1373,14 @@ impl UiState {
                     } else if self.notif_center_open {
                         let rows = self.notif_history.len().clamp(1, 5) as f32;
                         34.0 + rows * 40.0 + 8.0
+                    } else if self.bg_player_open {
+                        let recents = self.config.recent_stream_urls.len().min(3) as f32;
+                        let err_h = if self.bg_loading || self.bg_error.is_some() {
+                            18.0
+                        } else {
+                            0.0
+                        };
+                        72.0 + err_h + recents * 26.0
                     } else if self.search_open {
                         let rows = if !self.search_query.trim().is_empty() {
                             self.search_results.len().clamp(1, 5)
@@ -1766,6 +1832,7 @@ impl UiState {
                     self.audio_picker_open = false;
                     self.notif_center_open = false;
                     self.search_open = false;
+                    self.bg_player_open = false;
                     self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
                     self.dirty = true;
                 }
@@ -1981,6 +2048,7 @@ impl UiState {
                 self.settings_open = false;
                 self.audio_picker_open = false;
                 self.notif_center_open = false;
+                self.bg_player_open = false;
                 self.collapse_at = None;
                 self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
             }
@@ -2235,7 +2303,11 @@ impl UiState {
                     effects.push(UiEffect::MediaCmd(MediaCommand::Previous));
                 }
                 WidgetAction::MediaToggle => {
-                    effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay));
+                    if self.bg_active {
+                        effects.push(UiEffect::BgTogglePlay);
+                    } else {
+                        effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay));
+                    }
                 }
                 WidgetAction::MediaNext => {
                     self.track_switch_hold_until =
@@ -2293,6 +2365,7 @@ impl UiState {
                     if self.audio_picker_open {
                         self.notif_center_open = false;
                         self.search_open = false;
+                        self.bg_player_open = false;
                     }
                     self.picker_scroll_y = 0.0;
                     if self.audio_picker_open {
@@ -2305,6 +2378,7 @@ impl UiState {
                         self.expanded_panel = ExpandedPanel::Media;
                         self.audio_picker_open = false;
                         self.search_open = false;
+                        self.bg_player_open = false;
                         self.notif_scroll_y = 0.0;
                         for entry in &mut self.notif_history {
                             entry.read = true;
@@ -2316,6 +2390,7 @@ impl UiState {
                     if self.search_open {
                         self.audio_picker_open = false;
                         self.notif_center_open = false;
+                        self.bg_player_open = false;
                         self.queue_scroll_y = 0.0;
                         if !self.bridge_queue.is_empty()
                             && self.search_query.trim().is_empty()
@@ -2637,10 +2712,41 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.config.lock_position = !self.config.lock_position;
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::ToggleBgPlayer => {
+                    self.bg_player_open = !self.bg_player_open;
+                    if self.bg_player_open {
+                        self.audio_picker_open = false;
+                        self.notif_center_open = false;
+                        self.search_open = false;
+                    }
+                }
+                WidgetAction::BgPlayInput => {
+                    let raw = if self.focused_field == Some(FieldId::StreamUrl) {
+                        self.edit_buffer.clone()
+                    } else {
+                        self.bg_url_draft.clone()
+                    };
+                    self.submit_bg_url(&raw, &mut effects);
+                }
+                WidgetAction::BgPasteAndPlay => {
+                    effects.push(UiEffect::BgPasteAndPlay);
+                }
+                WidgetAction::BgPlayRecent(idx) => {
+                    if let Some(url) = self.config.recent_stream_urls.get(idx).cloned() {
+                        self.submit_bg_url(&url, &mut effects);
+                    }
+                }
+                WidgetAction::BgStop => {
+                    self.bg_active = false;
+                    self.bg_loading = false;
+                    self.bg_error = None;
+                    effects.push(UiEffect::BgStop);
+                }
                 WidgetAction::SelectExpandedPanel(panel) => {
                     self.audio_picker_open = false;
                     self.notif_center_open = false;
                     self.search_open = false;
+                    self.bg_player_open = false;
                     self.expanded_panel = panel;
                     if panel == ExpandedPanel::Widgets {
                         effects.push(UiEffect::RefreshWeather { force: false });
@@ -3020,6 +3126,11 @@ WidgetAction::SelectSearchTab(tab) => {
                 (ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '.' | '\''))
                     && self.edit_buffer.chars().count() < 40
             }
+            FieldId::StreamUrl => {
+                ch.is_ascii_graphic()
+                    && !matches!(ch, '"' | '\'' | '`')
+                    && self.edit_buffer.len() < 512
+            }
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -3109,7 +3220,11 @@ WidgetAction::SelectSearchTab(tab) => {
                     if is_release {
                         self.seek_hold_until =
                             Some(Instant::now() + std::time::Duration::from_millis(1200));
-                        effects.push(UiEffect::MediaCmd(MediaCommand::Seek(target)));
+                        if self.bg_active {
+                            effects.push(UiEffect::BgSeek(target));
+                        } else {
+                            effects.push(UiEffect::MediaCmd(MediaCommand::Seek(target)));
+                        }
                     }
                 }
             }
@@ -3215,6 +3330,7 @@ WidgetAction::SelectSearchTab(tab) => {
             FieldId::SpotifyClientId => self.config.spotify_client_id.clone(),
             FieldId::MusicSearch => self.search_query.clone(),
             FieldId::WeatherCity => self.config.weather_city.clone(),
+            FieldId::StreamUrl => self.bg_url_draft.clone(),
         }
     }
 
@@ -3369,6 +3485,13 @@ WidgetAction::SelectSearchTab(tab) => {
             FieldId::WeatherCity => {
                 self.config.weather_city = raw;
                 effects.push(UiEffect::RefreshWeather { force: true });
+            }
+            FieldId::StreamUrl => {
+                self.bg_url_draft = raw.clone();
+                changed = false;
+                if !raw.is_empty() {
+                    self.submit_bg_url(&raw, effects);
+                }
             }
         }
         if changed {
@@ -5421,6 +5544,38 @@ WidgetAction::SelectSearchTab(tab) => {
             self.widgets.push(HitItem {
                 rect: search_rect,
                 action: WidgetAction::ToggleSearchPanel,
+            });
+
+            let url_rect = RectF {
+                x: search_rect.x - btn_step,
+                y: art_y - 2.0,
+                w: 27.0,
+                h: 27.0,
+            };
+            let url_active = self.bg_player_open || self.bg_active || self.bg_loading;
+            let url_hov = url_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                url_rect.x + 13.5,
+                url_rect.y + 13.5,
+                13.5,
+                url_hov,
+                url_active,
+                false,
+                accent,
+            );
+            draw_link_icon(
+                r,
+                url_rect.x + 13.5,
+                url_rect.y + 13.5,
+                if url_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: url_rect,
+                action: WidgetAction::ToggleBgPlayer,
             });
         }
 
@@ -8625,6 +8780,273 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
                 r.pop_rect_clip();
             }
+        } else if self.bg_player_open && picker_avail > 48.0 {
+            let bw = (cw - pad_x - pad_r).max(160.0);
+            let bx = cx + pad_x;
+            r.fill_rounded_rect(bx, picker_top, bw, 1.0, 0.5, Rgba::new(1.0, 1.0, 1.0, 0.16));
+            r.draw_text(
+                &tr.bg_stream_title.to_uppercase(),
+                bx,
+                picker_top + 5.0,
+                (bw - 56.0).max(80.0),
+                15.0,
+                family,
+                9.6 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.70),
+                TextAlign::Left,
+                crisp,
+            );
+            if self.bg_active || self.bg_loading {
+                let stop_rect = RectF {
+                    x: bx + bw - 48.0,
+                    y: picker_top + 4.0,
+                    w: 48.0,
+                    h: 17.0,
+                };
+                let stop_hov = stop_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    stop_rect.x,
+                    stop_rect.y,
+                    stop_rect.w,
+                    stop_rect.h,
+                    7.0,
+                    stop_hov,
+                    true,
+                    Rgba::u8(239, 68, 68, 0.92),
+                );
+                r.draw_text(
+                    tr.bg_stream_stop,
+                    stop_rect.x,
+                    stop_rect.y,
+                    stop_rect.w,
+                    stop_rect.h,
+                    family,
+                    8.8 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: stop_rect,
+                    action: WidgetAction::BgStop,
+                });
+            }
+
+            let row_y = picker_top + 26.0;
+            let play_w = 46.0;
+            let paste_w = 50.0;
+            let input_w = (bw - play_w - paste_w - 10.0).max(80.0);
+            let input_rect = RectF {
+                x: bx,
+                y: row_y,
+                w: input_w,
+                h: 24.0,
+            };
+            let focused = self.focused_field == Some(FieldId::StreamUrl);
+            let active_text = if focused {
+                self.edit_buffer.as_str()
+            } else {
+                self.bg_url_draft.as_str()
+            };
+            r.fill_rounded_rect(
+                input_rect.x,
+                input_rect.y,
+                input_rect.w,
+                input_rect.h,
+                8.0,
+                Rgba::new(1.0, 1.0, 1.0, if focused { 0.14 } else { 0.08 }),
+            );
+            r.draw_rounded_rect(
+                input_rect.x,
+                input_rect.y,
+                input_rect.w,
+                input_rect.h,
+                8.0,
+                1.0,
+                if focused {
+                    accent.with_alpha(0.85)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.18)
+                },
+            );
+            let disp = if active_text.is_empty() && !focused {
+                tr.bg_stream_placeholder
+            } else {
+                active_text
+            };
+            r.draw_text(
+                disp,
+                input_rect.x + 8.0,
+                input_rect.y,
+                (input_rect.w - 14.0).max(40.0),
+                input_rect.h,
+                family,
+                9.8 * fscale,
+                500,
+                if active_text.is_empty() && !focused {
+                    Rgba::new(1.0, 1.0, 1.0, 0.42)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+                TextAlign::Left,
+                crisp,
+            );
+            if focused {
+                draw_text_caret(
+                    r,
+                    input_rect.x + 8.0,
+                    input_rect.y,
+                    input_rect.h,
+                    &self.edit_buffer,
+                    family,
+                    9.8 * fscale,
+                    500,
+                    input_rect.x + input_rect.w - 6.0,
+                    accent,
+                );
+            }
+            self.widgets.push(HitItem {
+                rect: input_rect,
+                action: WidgetAction::FocusField(FieldId::StreamUrl),
+            });
+
+            let paste_rect = RectF {
+                x: input_rect.x + input_rect.w + 5.0,
+                y: row_y,
+                w: paste_w,
+                h: 24.0,
+            };
+            let paste_hov = paste_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                paste_rect.x,
+                paste_rect.y,
+                paste_rect.w,
+                paste_rect.h,
+                8.0,
+                paste_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                tr.bg_stream_paste,
+                paste_rect.x,
+                paste_rect.y,
+                paste_rect.w,
+                paste_rect.h,
+                family,
+                9.4 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.92),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: paste_rect,
+                action: WidgetAction::BgPasteAndPlay,
+            });
+
+            let play_rect = RectF {
+                x: paste_rect.x + paste_rect.w + 5.0,
+                y: row_y,
+                w: play_w,
+                h: 24.0,
+            };
+            let play_hov = play_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                play_rect.x,
+                play_rect.y,
+                play_rect.w,
+                play_rect.h,
+                8.0,
+                play_hov,
+                true,
+                accent,
+            );
+            r.draw_text(
+                tr.bg_stream_play,
+                play_rect.x,
+                play_rect.y,
+                play_rect.w,
+                play_rect.h,
+                family,
+                9.4 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.98),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: play_rect,
+                action: WidgetAction::BgPlayInput,
+            });
+
+            let mut cur_y = row_y + 28.0;
+            if self.bg_loading {
+                r.draw_text(
+                    tr.bg_stream_loading,
+                    bx,
+                    cur_y,
+                    bw,
+                    16.0,
+                    family,
+                    9.2 * fscale,
+                    500,
+                    accent.with_alpha(0.92),
+                    TextAlign::Left,
+                    crisp,
+                );
+                cur_y += 18.0;
+            } else if let Some(ref err) = self.bg_error {
+                r.draw_text(
+                    err,
+                    bx,
+                    cur_y,
+                    bw,
+                    16.0,
+                    family,
+                    9.0 * fscale,
+                    500,
+                    Rgba::u8(248, 113, 113, 0.95),
+                    TextAlign::Left,
+                    crisp,
+                );
+                cur_y += 18.0;
+            }
+
+            let max_y = cy + ch - 8.0;
+            for i in 0..self.config.recent_stream_urls.len().min(3) {
+                if cur_y + 22.0 > max_y {
+                    break;
+                }
+                let r_rect = RectF {
+                    x: bx,
+                    y: cur_y,
+                    w: bw,
+                    h: 22.0,
+                };
+                let rhov = r_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(r_rect.x, r_rect.y, r_rect.w, r_rect.h, 7.0, rhov, false, accent);
+                r.draw_text(
+                    &self.config.recent_stream_urls[i],
+                    r_rect.x + 8.0,
+                    r_rect.y,
+                    (r_rect.w - 16.0).max(40.0),
+                    r_rect.h,
+                    family,
+                    9.0 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.78),
+                    TextAlign::Left,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: r_rect,
+                    action: WidgetAction::BgPlayRecent(i),
+                });
+                cur_y += 26.0;
+            }
         }
         draw_page_dots(r, &mut self.widgets, ExpandedPanel::Media);
     }
@@ -11530,6 +11952,12 @@ fn draw_text_caret(
 fn draw_search_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_circle(cx - 1.5, cy - 1.5, 4.4, 1.5, color);
     r.draw_line(cx + 1.8, cy + 1.8, cx + 5.8, cy + 5.8, 1.7, color);
+}
+
+fn draw_link_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_rounded_rect(cx - 6.5, cy - 2.6, 7.0, 5.2, 2.6, 1.5, color);
+    r.draw_rounded_rect(cx - 0.5, cy - 2.6, 7.0, 5.2, 2.6, 1.5, color);
+    r.draw_line(cx - 2.2, cy, cx + 2.2, cy, 1.5, color);
 }
 
 fn draw_weather_icon(
