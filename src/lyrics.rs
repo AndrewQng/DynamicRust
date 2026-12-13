@@ -308,11 +308,20 @@ fn segment_is_artist_credit(seg: &str, artist_norm: &str) -> bool {
 /// for high hit-rate matching on LRCLIB and NetEase.
 pub fn clean_track_query(raw_title: &str, raw_artist: &str) -> (String, String) {
     let mut title = strip_invisible_chars(raw_title).trim().to_string();
+    // Strip leading browser notification count like "(1) " or "(23) "
+    if title.starts_with('(') {
+        if let Some(end) = title.find(')') {
+            let inner = &title[1..end];
+            if !inner.is_empty() && inner.len() <= 4 && inner.bytes().all(|b| b.is_ascii_digit()) {
+                title = title[end + 1..].trim().to_string();
+            }
+        }
+    }
     let mut artist = strip_invisible_chars(raw_artist).trim().to_string();
 
     // Clean artist early so pipe-segment disambiguation knows the primary artist name!
-    // Strip Apple Music "Artist — Album" / "Artist – Album" suffix
-    for dash in [" \u{2014} ", " \u{2013} "] {
+    // Strip Apple Music "Artist — Album" / "Artist – Album" and YouTube Music "Artist • Album • 2024" suffixes
+    for dash in [" \u{2014} ", " \u{2013} ", " \u{2022} ", " \u{00B7} "] {
         if let Some((first, _)) = artist.split_once(dash) {
             let f = first.trim();
             if !f.is_empty() {
@@ -330,12 +339,13 @@ pub fn clean_track_query(raw_title: &str, raw_artist: &str) -> (String, String) 
             }
         }
     }
-    artist = artist
-        .trim_end_matches(" - Topic")
-        .trim_end_matches("VEVO")
-        .trim_end_matches(" Official")
-        .trim()
-        .to_string();
+    for suffix in [" - topic", " official channel", " official", " vevo", "vevo"] {
+        let low = artist.to_ascii_lowercase();
+        if low.ends_with(suffix) && artist.len() > suffix.len() + 1 {
+            artist.truncate(artist.len() - suffix.len());
+            artist = artist.trim().to_string();
+        }
+    }
     if let Some(pos) = artist.find([',', ';']) {
         let first = artist[..pos].trim();
         if !first.is_empty() {
@@ -355,7 +365,8 @@ pub fn clean_track_query(raw_title: &str, raw_artist: &str) -> (String, String) 
     // Handle YouTube "Artist - Title" format when artist is missing or generic channel
     let artist_generic = artist.is_empty()
         || artist.eq_ignore_ascii_case("YouTube Browser Tab")
-        || artist.eq_ignore_ascii_case("YouTube");
+        || artist.eq_ignore_ascii_case("YouTube")
+        || artist.eq_ignore_ascii_case("YouTube Music");
     if artist_generic {
         if let Some((left, right)) = title.split_once(" - ") {
             let l = left.trim();
@@ -1376,7 +1387,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 10;
+const DISK_CACHE_VERSION: u32 = 11;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -2951,6 +2962,61 @@ fn fetch_synced_lyrics(
 
     let mut outcome =
         fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs, cancelled);
+    if outcome.lines.is_empty() && !cancelled() && video_id.is_none() {
+        let hint_low = source_hint.to_ascii_lowercase();
+        let non_yt = [
+            "spotify",
+            "soundcloud",
+            "apple music",
+            "music.apple",
+            "deezer",
+            "tidal",
+            "zingmp3",
+            "nhaccuatui",
+            "music.163",
+            "netease",
+            "bilibili",
+        ]
+        .iter()
+        .any(|s| hint_low.contains(s));
+        let looks_yt = !non_yt
+            && (hint_low.contains("youtube")
+                || title_looks_like_mv(raw_title)
+                || [
+                    "chrome", "edge", "brave", "firefox", "opera", "vivaldi", "cốc cốc", "coccoc",
+                    "zen", "arc",
+                ]
+                .iter()
+                .any(|b| hint_low.contains(b)));
+        if looks_yt {
+            if let Some(vid) =
+                resolve_youtube_video_id(http, raw_title, &clean_title, &clean_artist, duration_secs)
+            {
+                let (mut u_lines, exact_vid, _u_clean) =
+                    fetch_unison_by_video_id(http, &vid, &clean_title, &clean_artist, duration_secs);
+                if !u_lines.is_empty() {
+                    if !exact_vid && !cancelled() {
+                        maybe_align_mv_lyrics(
+                            http,
+                            &mut u_lines,
+                            None,
+                            raw_title,
+                            &clean_title,
+                            &clean_artist,
+                            duration_secs,
+                            source_hint,
+                            Some(&vid),
+                        );
+                    }
+                    return FetchOutcome {
+                        lines: u_lines,
+                        duration_secs: (duration_secs >= 15.0).then_some(duration_secs),
+                        clean: true,
+                    };
+                }
+            }
+        }
+    }
     if !outcome.lines.is_empty() && !cancelled() {
         maybe_align_mv_lyrics(
             http,

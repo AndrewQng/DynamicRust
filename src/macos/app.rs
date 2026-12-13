@@ -37,6 +37,7 @@ enum AppEvent {
     MediaUpdated,
     LyricsUpdated,
     SearchUpdated,
+    WeatherUpdated,
     VolumeUpdated(bool),
     AudioDevicesUpdated,
     StatsUpdated,
@@ -86,6 +87,7 @@ struct MacApp {
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
     search_ctrl: crate::search::MusicSearchController,
+    weather_ctrl: crate::widgets::WeatherController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
@@ -559,12 +561,36 @@ impl MacApp {
                 .map(|h| h.tab_title.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.ui.media.app_name);
+            let bridge_vid = if self
+                .ui
+                .media
+                .browser_tab_hint
+                .as_ref()
+                .and_then(|h| h.video_id.as_deref())
+                .is_none()
+            {
+                let app_low = self.ui.media.app_name.to_ascii_lowercase();
+                let is_web_or_yt = app_low.contains("youtube")
+                    || ["chrome", "safari", "edge", "brave", "firefox", "opera", "vivaldi", "arc", "zen"]
+                        .iter()
+                        .any(|b| app_low.contains(b));
+                if is_web_or_yt {
+                    crate::browser_bridge::live_state()
+                        .filter(|st| st.source == "youtube" || st.source == "ytmusic")
+                        .and_then(|st| st.video_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let video_id = self
                 .ui
                 .media
                 .browser_tab_hint
                 .as_ref()
-                .and_then(|h| h.video_id.as_deref());
+                .and_then(|h| h.video_id.as_deref())
+                .or(bridge_vid.as_deref());
             self.lyrics_ctrl.request(
                 &self.ui.media.title,
                 &self.ui.media.artist,
@@ -607,6 +633,11 @@ impl MacApp {
                         ) {
                             self.ui.on_search_update(snap);
                         }
+                    }
+                }
+                AppEvent::WeatherUpdated => {
+                    if let Ok(wx) = self.weather_ctrl.latest.lock() {
+                        self.ui.on_weather_update(wx.clone());
                     }
                 }
                 AppEvent::VolumeUpdated(silent) => {
@@ -876,6 +907,10 @@ impl MacApp {
                             );
                         }
                     }
+                }
+                UiEffect::RefreshWeather { force } => {
+                    self.weather_ctrl
+                        .request_refresh(&self.ui.config.weather_city, force);
                 }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)
@@ -1200,6 +1235,9 @@ pub fn run() {
     let search_ctrl = crate::search::start_search_service(make_wake(ev_tx.clone(), || {
         AppEvent::SearchUpdated
     }));
+    let weather_ctrl = crate::widgets::start_weather_service(make_wake(ev_tx.clone(), || {
+        AppEvent::WeatherUpdated
+    }));
     let notif_ctrl = notifications::start_notification_service(
         make_wake(ev_tx.clone(), || AppEvent::NotifUpdated),
         cfg.show_notifications,
@@ -1243,6 +1281,7 @@ pub fn run() {
         media_ctrl,
         lyrics_ctrl,
         search_ctrl,
+        weather_ctrl,
         notif_ctrl,
         sys_ctrl,
         volume_latest,

@@ -58,6 +58,7 @@ pub struct NotifEntry {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExpandedPanel {
     Media,
+    Widgets,
     Focus,
     Shelf,
     Perf,
@@ -89,6 +90,7 @@ pub enum FieldId {
     IslandScale,
     SpotifyClientId,
     MusicSearch,
+    WeatherCity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -169,6 +171,12 @@ pub enum WidgetAction {
     FocusReset,
     FocusSetMinutes(u32),
     FocusAdjustMinutes(i32),
+    CalendarPrevMonth,
+    CalendarNextMonth,
+    CalendarToday,
+    CalendarSelectDay(u32),
+    RefreshWeather,
+    ToggleWeatherFahrenheit,
     ShelfPressFile(usize),
     ToggleSearchPanel,
     SelectSearchTab(SearchTab),
@@ -260,6 +268,7 @@ pub enum UiEffect {
         video_id: Option<String>,
         source: String,
     },
+    RefreshWeather { force: bool },
 }
 
 #[derive(Default)]
@@ -417,6 +426,10 @@ pub struct UiState {
     pub queue_max_scroll: f32,
     pub recent_tracks: Vec<crate::search::SearchTrack>,
     pub playlist: crate::search::PlaylistState,
+    pub weather: crate::widgets::WeatherInfo,
+    pub cal_year: i32,
+    pub cal_month: u32,
+    pub cal_selected: Option<(i32, u32, u32)>,
     pub spotify_liked_local: Option<bool>,
     was_spotify_track: bool,
     shuffle_local: Option<bool>,
@@ -472,6 +485,7 @@ impl UiState {
     pub fn new(config: AppConfig, hardware: HardwareProfile) -> Self {
         let init_expanded = config.keep_expanded;
         let focus_secs = config.focus_default_mins.clamp(1, 180) * 60;
+        let today = crate::widgets::today_local();
         let mut s = Self {
             config,
             hardware,
@@ -594,6 +608,10 @@ impl UiState {
             queue_max_scroll: 0.0,
             recent_tracks: Vec::new(),
             playlist: crate::search::PlaylistState::default(),
+            weather: crate::widgets::WeatherInfo::default(),
+            cal_year: today.year,
+            cal_month: today.month,
+            cal_selected: None,
             spotify_liked_local: None,
             was_spotify_track: false,
             shuffle_local: None,
@@ -1161,6 +1179,10 @@ impl UiState {
         }
     }
 
+    pub fn on_weather_update(&mut self, weather: crate::widgets::WeatherInfo) {
+        self.weather = weather;
+        self.dirty = true;
+    }
     fn lyric_fallback_text(&self) -> String {
         let title = self.media.title.trim();
         format!("\u{266A}  {title}")
@@ -1269,6 +1291,7 @@ impl UiState {
         } else if self.show_now_playing() {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
+                ExpandedPanel::Widgets => 214.0 * scale,
                 ExpandedPanel::Focus => 186.0 * scale,
                 ExpandedPanel::Perf => 152.0 * scale,
                 ExpandedPanel::Shelf => {
@@ -2619,6 +2642,35 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.notif_center_open = false;
                     self.search_open = false;
                     self.expanded_panel = panel;
+                    if panel == ExpandedPanel::Widgets {
+                        effects.push(UiEffect::RefreshWeather { force: false });
+                    }
+                }
+                WidgetAction::CalendarPrevMonth => {
+                    let (ny, nm) = crate::widgets::shift_month(self.cal_year, self.cal_month, -1);
+                    self.cal_year = ny;
+                    self.cal_month = nm;
+                }
+                WidgetAction::CalendarNextMonth => {
+                    let (ny, nm) = crate::widgets::shift_month(self.cal_year, self.cal_month, 1);
+                    self.cal_year = ny;
+                    self.cal_month = nm;
+                }
+                WidgetAction::CalendarToday => {
+                    let today = crate::widgets::today_local();
+                    self.cal_year = today.year;
+                    self.cal_month = today.month;
+                    self.cal_selected = None;
+                }
+                WidgetAction::CalendarSelectDay(day) => {
+                    self.cal_selected = Some((self.cal_year, self.cal_month, day));
+                }
+                WidgetAction::RefreshWeather => {
+                    effects.push(UiEffect::RefreshWeather { force: true });
+                }
+                WidgetAction::ToggleWeatherFahrenheit => {
+                    self.config.weather_fahrenheit = !self.config.weather_fahrenheit;
+                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::FocusToggleRun => {
                     self.focus_running = !self.focus_running;
@@ -2889,17 +2941,22 @@ WidgetAction::SelectSearchTab(tab) => {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
             } else if delta != 0 {
-                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf <-> Perf!
+                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Widgets <-> Focus <-> Shelf <-> Perf!
                 self.expanded_panel = match (self.expanded_panel, delta < 0) {
-                    (ExpandedPanel::Media, true) => ExpandedPanel::Focus,
+                    (ExpandedPanel::Media, true) => ExpandedPanel::Widgets,
+                    (ExpandedPanel::Widgets, true) => ExpandedPanel::Focus,
                     (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
                     (ExpandedPanel::Shelf, true) => ExpandedPanel::Perf,
                     (ExpandedPanel::Perf, true) => ExpandedPanel::Media,
                     (ExpandedPanel::Media, false) => ExpandedPanel::Perf,
                     (ExpandedPanel::Perf, false) => ExpandedPanel::Shelf,
                     (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
-                    (ExpandedPanel::Focus, false) => ExpandedPanel::Media,
+                    (ExpandedPanel::Focus, false) => ExpandedPanel::Widgets,
+                    (ExpandedPanel::Widgets, false) => ExpandedPanel::Media,
                 };
+                if self.expanded_panel == ExpandedPanel::Widgets {
+                    effects.push(UiEffect::RefreshWeather { force: false });
+                }
                 self.dirty = true;
             }
         } else {
@@ -2959,6 +3016,10 @@ WidgetAction::SelectSearchTab(tab) => {
         let allowed = match field {
             FieldId::SpotifyClientId => ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64,
             FieldId::MusicSearch => !ch.is_control() && self.edit_buffer.chars().count() < 120,
+            FieldId::WeatherCity => {
+                (ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '.' | '\''))
+                    && self.edit_buffer.chars().count() < 40
+            }
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -3153,6 +3214,7 @@ WidgetAction::SelectSearchTab(tab) => {
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
             FieldId::SpotifyClientId => self.config.spotify_client_id.clone(),
             FieldId::MusicSearch => self.search_query.clone(),
+            FieldId::WeatherCity => self.config.weather_city.clone(),
         }
     }
 
@@ -3303,6 +3365,10 @@ WidgetAction::SelectSearchTab(tab) => {
                         });
                     }
                 }
+            }
+            FieldId::WeatherCity => {
+                self.config.weather_city = raw;
+                effects.push(UiEffect::RefreshWeather { force: true });
             }
         }
         if changed {
@@ -5471,6 +5537,7 @@ WidgetAction::SelectSearchTab(tab) => {
             let dot_x = cx + cw - 9.5 * s;
             let panels = [
                 ExpandedPanel::Media,
+                ExpandedPanel::Widgets,
                 ExpandedPanel::Focus,
                 ExpandedPanel::Shelf,
                 ExpandedPanel::Perf,
@@ -5500,6 +5567,518 @@ WidgetAction::SelectSearchTab(tab) => {
 
         // Alternate expanded pages (scrolled vertically via mouse wheel): Focus, Shelf, System Monitor!
         // Drawn cleanly WITHOUT album art underneath and with neutral Liquid Glass surfaces!
+        if self.expanded_panel == ExpandedPanel::Widgets {
+            let lang = Lang::from_code(&self.config.language);
+            let today = crate::widgets::today_local();
+            let hdr_txt = tr.widgets_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(92.0, 210.0);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+            let is_viewing_today = self.cal_year == today.year
+                && self.cal_month == today.month
+                && self.cal_selected.is_none();
+            if !is_viewing_today {
+                let today_w = (r
+                    .measure_text_width(tr.calendar_today, family, 9.5 * fscale, 600)
+                    .ceil()
+                    + 16.0)
+                    .clamp(48.0, 86.0);
+                let today_rect = RectF {
+                    x: art_x + hdr_w + 6.0,
+                    y: art_y + 2.0,
+                    w: today_w,
+                    h: 20.0,
+                };
+                let hov = today_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    today_rect.x,
+                    today_rect.y,
+                    today_rect.w,
+                    today_rect.h,
+                    10.0,
+                    hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    tr.calendar_today,
+                    today_rect.x,
+                    today_rect.y,
+                    today_rect.w,
+                    today_rect.h,
+                    family,
+                    9.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.90),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: today_rect,
+                    action: WidgetAction::CalendarToday,
+                });
+            }
+
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 44.0 * s;
+            let panel_w = (cw - pad_x - pad_r).max(160.0);
+            let panel_h = (ch - 56.0 * s).max(132.0);
+            let col_gap = 8.0 * s;
+            let cal_w = ((panel_w - col_gap) * 0.56).floor();
+            let wx_x = panel_x + cal_w + col_gap;
+            let wx_w = (panel_w - cal_w - col_gap).max(96.0);
+
+            // Left card: Solar + Vietnamese/East Asian Lunar Calendar
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                cal_w,
+                panel_h,
+                15.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+            let cal_pad = 8.0;
+            let nav_y = panel_y + 6.0;
+            let prev_rect = RectF {
+                x: panel_x + cal_pad,
+                y: nav_y,
+                w: 18.0,
+                h: 18.0,
+            };
+            let next_rect = RectF {
+                x: panel_x + cal_w - cal_pad - 18.0,
+                y: nav_y,
+                w: 18.0,
+                h: 18.0,
+            };
+            for (rect, sym, act) in [
+                (prev_rect, "\u{2039}", WidgetAction::CalendarPrevMonth),
+                (next_rect, "\u{203A}", WidgetAction::CalendarNextMonth),
+            ] {
+                let hov = rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(rect.x, rect.y, rect.w, rect.h, 9.0, hov, false, accent);
+                r.draw_text(
+                    sym,
+                    rect.x,
+                    rect.y - 1.0,
+                    rect.w,
+                    rect.h,
+                    family,
+                    12.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.90),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem { rect, action: act });
+            }
+            let month_lbl = match lang {
+                Lang::Vi => format!("Tháng {} {}", self.cal_month, self.cal_year),
+                Lang::Zh => format!("{}年{}月", self.cal_year, self.cal_month),
+                Lang::En => {
+                    const MONTHS: [&str; 12] = [
+                        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                        "Nov", "Dec",
+                    ];
+                    let m = MONTHS[(self.cal_month.saturating_sub(1) as usize).min(11)];
+                    format!("{m} {}", self.cal_year)
+                }
+            };
+            r.draw_text(
+                &month_lbl,
+                prev_rect.x + 20.0,
+                nav_y,
+                (next_rect.x - prev_rect.x - 22.0).max(40.0),
+                18.0,
+                family,
+                10.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.96),
+                TextAlign::Center,
+                crisp,
+            );
+
+            let wdays: [&str; 7] = match lang {
+                Lang::Vi => ["T2", "T3", "T4", "T5", "T6", "T7", "CN"],
+                Lang::Zh => ["一", "二", "三", "四", "五", "六", "日"],
+                Lang::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+            };
+            let grid_x = panel_x + cal_pad;
+            let grid_w = (cal_w - cal_pad * 2.0).max(84.0);
+            let cell_w = grid_w / 7.0;
+            let wd_y = nav_y + 20.0;
+            for (i, wd) in wdays.iter().enumerate() {
+                r.draw_text(
+                    wd,
+                    grid_x + i as f32 * cell_w,
+                    wd_y,
+                    cell_w,
+                    12.0,
+                    family,
+                    8.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, if i == 6 { 0.68 } else { 0.48 }),
+                    TextAlign::Center,
+                    crisp,
+                );
+            }
+
+            let first_wd = crate::widgets::first_weekday_of_month(self.cal_year, self.cal_month);
+            let total_days = crate::widgets::days_in_month(self.cal_year, self.cal_month);
+            let rows_needed = (first_wd + total_days).div_ceil(7).max(5);
+            let grid_top = wd_y + 13.0;
+            let lunar_bar_h = 22.0;
+            let grid_h = (panel_y + panel_h - lunar_bar_h - 4.0 - grid_top).max(60.0);
+            let cell_h = (grid_h / rows_needed as f32).min(17.5);
+            let sel_day = self
+                .cal_selected
+                .filter(|&(sy, sm, _)| sy == self.cal_year && sm == self.cal_month)
+                .map(|(_, _, sd)| sd);
+
+            for d in 1..=total_days {
+                let slot = first_wd + d - 1;
+                let col = slot % 7;
+                let row = slot / 7;
+                let cell_rect = RectF {
+                    x: grid_x + col as f32 * cell_w,
+                    y: grid_top + row as f32 * cell_h,
+                    w: cell_w,
+                    h: cell_h,
+                };
+                let is_today =
+                    self.cal_year == today.year && self.cal_month == today.month && d == today.day;
+                let is_sel = sel_day == Some(d);
+                let hov = cell_rect.contains(self.mouse_x, self.mouse_y);
+                if is_today {
+                    r.fill_rounded_rect(
+                        cell_rect.x + 2.0,
+                        cell_rect.y + 0.5,
+                        (cell_rect.w - 4.0).max(8.0),
+                        (cell_rect.h - 1.0).max(10.0),
+                        6.0,
+                        Rgba::new(accent.r, accent.g, accent.b, 0.85),
+                    );
+                } else if is_sel || hov {
+                    r.fill_rounded_rect(
+                        cell_rect.x + 2.0,
+                        cell_rect.y + 0.5,
+                        (cell_rect.w - 4.0).max(8.0),
+                        (cell_rect.h - 1.0).max(10.0),
+                        6.0,
+                        Rgba::new(1.0, 1.0, 1.0, if is_sel { 0.22 } else { 0.12 }),
+                    );
+                }
+                let day_txt = d.to_string();
+                r.draw_text(
+                    &day_txt,
+                    cell_rect.x,
+                    cell_rect.y,
+                    cell_rect.w,
+                    cell_rect.h,
+                    family,
+                    9.2 * fscale,
+                    if is_today || is_sel { 700 } else { 500 },
+                    if is_today {
+                        Rgba::new(0.06, 0.08, 0.12, 0.98)
+                    } else if col == 6 {
+                        Rgba::u8(252, 165, 165, 0.92)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.88)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: cell_rect,
+                    action: WidgetAction::CalendarSelectDay(d),
+                });
+            }
+
+            let (ly_y, ly_m, ly_d) = self
+                .cal_selected
+                .unwrap_or((today.year, today.month, today.day));
+            let lunar = crate::widgets::solar_to_lunar(ly_y, ly_m, ly_d);
+            let can_chi = crate::widgets::can_chi_year(lunar.year, lang);
+            let leap_tag = if lunar.is_leap {
+                format!(" ({})", tr.lunar_leap)
+            } else {
+                String::new()
+            };
+            let lunar_txt = match lang {
+                Lang::Zh => format!(
+                    "{} {}{}月{}日 · {}",
+                    tr.lunar_label,
+                    if lunar.is_leap { tr.lunar_leap } else { "" },
+                    lunar.month,
+                    lunar.day,
+                    can_chi
+                ),
+                _ => format!(
+                    "{}: {}/{}{} · {}",
+                    tr.lunar_label, lunar.day, lunar.month, leap_tag, can_chi
+                ),
+            };
+            let lunar_y = panel_y + panel_h - lunar_bar_h;
+            r.fill_rounded_rect(
+                panel_x + cal_pad,
+                lunar_y,
+                (cal_w - cal_pad * 2.0).max(40.0),
+                1.0,
+                0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.12),
+            );
+            r.draw_text(
+                &lunar_txt,
+                panel_x + cal_pad,
+                lunar_y + 2.0,
+                (cal_w - cal_pad * 2.0).max(40.0),
+                lunar_bar_h - 3.0,
+                family,
+                9.2 * fscale,
+                600,
+                Rgba::new(accent.r, accent.g, accent.b, 0.95),
+                TextAlign::Center,
+                crisp,
+            );
+
+            // Right card: Live Weather
+            r.draw_liquid_glass_panel(
+                wx_x,
+                panel_y,
+                wx_w,
+                panel_h,
+                15.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+            let wx_pad = 10.0;
+            let unit_rect = RectF {
+                x: wx_x + wx_w - wx_pad - 24.0,
+                y: panel_y + 7.0,
+                w: 24.0,
+                h: 17.0,
+            };
+            let ref_rect = RectF {
+                x: unit_rect.x - 22.0,
+                y: panel_y + 7.0,
+                w: 18.0,
+                h: 17.0,
+            };
+            let unit_hov = unit_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                unit_rect.x,
+                unit_rect.y,
+                unit_rect.w,
+                unit_rect.h,
+                8.5,
+                unit_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                if self.config.weather_fahrenheit {
+                    "\u{00B0}F"
+                } else {
+                    "\u{00B0}C"
+                },
+                unit_rect.x,
+                unit_rect.y,
+                unit_rect.w,
+                unit_rect.h,
+                family,
+                8.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.90),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: unit_rect,
+                action: WidgetAction::ToggleWeatherFahrenheit,
+            });
+            let ref_hov = ref_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                ref_rect.x,
+                ref_rect.y,
+                ref_rect.w,
+                ref_rect.h,
+                8.5,
+                ref_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                "\u{21BB}",
+                ref_rect.x,
+                ref_rect.y - 0.5,
+                ref_rect.w,
+                ref_rect.h,
+                family,
+                10.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.86),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: ref_rect,
+                action: WidgetAction::RefreshWeather,
+            });
+
+            if self.weather.loaded {
+                let fmt_t = |c: f32| -> i32 {
+                    if self.config.weather_fahrenheit {
+                        (c * 1.8 + 32.0).round() as i32
+                    } else {
+                        c.round() as i32
+                    }
+                };
+                let city_w = (ref_rect.x - (wx_x + wx_pad) - 4.0).max(40.0);
+                r.draw_text(
+                    &self.weather.city,
+                    wx_x + wx_pad,
+                    panel_y + 7.0,
+                    city_w,
+                    17.0,
+                    family,
+                    9.8 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.82),
+                    TextAlign::Left,
+                    crisp,
+                );
+
+                let icon_cx = wx_x + wx_pad + 18.0;
+                let icon_cy = panel_y + 52.0;
+                draw_weather_icon(
+                    r,
+                    icon_cx,
+                    icon_cy,
+                    crate::widgets::weather_icon_for_wmo(self.weather.wmo_code),
+                    self.weather.is_day,
+                    accent,
+                );
+
+                let temp_txt = format!("{}\u{00B0}", fmt_t(self.weather.temp_c));
+                r.draw_text(
+                    &temp_txt,
+                    wx_x + wx_pad + 40.0,
+                    panel_y + 34.0,
+                    (wx_w - wx_pad * 2.0 - 40.0).max(40.0),
+                    34.0,
+                    family,
+                    26.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+
+                let cond = crate::widgets::weather_label_for_wmo(self.weather.wmo_code, lang);
+                r.draw_text(
+                    cond,
+                    wx_x + wx_pad,
+                    panel_y + 76.0,
+                    (wx_w - wx_pad * 2.0).max(60.0),
+                    16.0,
+                    family,
+                    10.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.90),
+                    TextAlign::Left,
+                    crisp,
+                );
+
+                let hl = format!(
+                    "H: {}\u{00B0}  L: {}\u{00B0}",
+                    fmt_t(self.weather.temp_max_c),
+                    fmt_t(self.weather.temp_min_c)
+                );
+                r.draw_text(
+                    &hl,
+                    wx_x + wx_pad,
+                    panel_y + 96.0,
+                    (wx_w - wx_pad * 2.0).max(60.0),
+                    15.0,
+                    family,
+                    9.5 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.68),
+                    TextAlign::Left,
+                    crisp,
+                );
+
+                let detail = format!(
+                    "{} {}\u{00B0} · {}% · {:.0} km/h",
+                    tr.weather_feels,
+                    fmt_t(self.weather.feels_like_c),
+                    self.weather.humidity,
+                    self.weather.wind_kmh
+                );
+                r.draw_text(
+                    &detail,
+                    wx_x + wx_pad,
+                    panel_y + 114.0,
+                    (wx_w - wx_pad * 2.0).max(60.0),
+                    15.0,
+                    family,
+                    8.8 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.56),
+                    TextAlign::Left,
+                    crisp,
+                );
+            } else {
+                let status_txt = if self.weather.failed {
+                    tr.weather_retry
+                } else {
+                    tr.weather_loading
+                };
+                let retry_rect = RectF {
+                    x: wx_x + wx_pad,
+                    y: panel_y + 42.0,
+                    w: (wx_w - wx_pad * 2.0).max(60.0),
+                    h: (panel_h - 56.0).max(40.0),
+                };
+                r.draw_text(
+                    status_txt,
+                    retry_rect.x,
+                    retry_rect.y,
+                    retry_rect.w,
+                    retry_rect.h,
+                    family,
+                    10.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.66),
+                    TextAlign::Center,
+                    crisp,
+                );
+                if self.weather.failed {
+                    self.widgets.push(HitItem {
+                        rect: retry_rect,
+                        action: WidgetAction::RefreshWeather,
+                    });
+                }
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Widgets);
+            return;
+        }
+
         if self.expanded_panel == ExpandedPanel::Focus {
             let hdr_txt = tr.focus_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
@@ -6925,9 +7504,9 @@ WidgetAction::SelectSearchTab(tab) => {
             next_btn_x += 32.0;
         }
 
-        // Inline Volume (Liquid Glass mute button)
+        // Inline Volume (Liquid Glass mute button + slider + live percentage readout)
         let vol_btn = RectF {
-            x: cx + cw - pad_r - 122.0,
+            x: cx + cw - pad_r - 128.0,
             y: ctrl_y - 13.5,
             w: 27.0,
             h: 27.0,
@@ -6970,9 +7549,9 @@ WidgetAction::SelectSearchTab(tab) => {
         });
 
         let vol_track = RectF {
-            x: vol_btn.x + 32.0,
+            x: vol_btn.x + 31.0,
             y: ctrl_y - 10.0,
-            w: 90.0,
+            w: 62.0,
             h: 20.0,
         };
         let vol_pct = if self.volume.muted {
@@ -6989,6 +7568,66 @@ WidgetAction::SelectSearchTab(tab) => {
                 max: 100.0,
             },
         });
+
+        let dragging_vol = self.active_slider.map(|s| s.0) == Some(SliderId::Volume);
+        let vol_num = if self.volume.muted { 0 } else { self.volume.level };
+        let vol_lbl = format!("{vol_num}%");
+        r.draw_text(
+            &vol_lbl,
+            vol_track.x + vol_track.w + 4.0,
+            ctrl_y - 9.0,
+            31.0,
+            18.0,
+            family,
+            10.2 * fscale,
+            if dragging_vol { 700 } else { 600 },
+            if dragging_vol {
+                accent
+            } else if self.volume.muted {
+                Rgba::new(1.0, 1.0, 1.0, 0.44)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.78)
+            },
+            TextAlign::Right,
+            crisp,
+        );
+        if dragging_vol {
+            let thumb_x = vol_track.x + vol_track.w * vol_pct.clamp(0.0, 1.0);
+            let badge_w = 36.0;
+            let badge_h = 17.0;
+            let badge_x = (thumb_x - badge_w * 0.5).clamp(cx + 8.0, cx + cw - pad_r - badge_w);
+            let badge_y = (vol_track.y - badge_h - 2.0).max(cy + 4.0);
+            r.fill_rounded_rect(
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                8.5,
+                Rgba::new(0.08, 0.10, 0.14, 0.90),
+            );
+            r.draw_rounded_rect(
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                8.5,
+                1.0,
+                Rgba::new(accent.r, accent.g, accent.b, 0.85),
+            );
+            r.draw_text(
+                &vol_lbl,
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                family,
+                9.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.98),
+                TextAlign::Center,
+                crisp,
+            );
+        }
 
         // Inline expandable Audio Output Device Switcher (Speakers / Headphones / Bluetooth)
         let picker_top = cy + media_base_h + 2.0;
@@ -9693,6 +10332,133 @@ WidgetAction::SelectSearchTab(tab) => {
                     crisp,
                 );
 
+                let wx_f = self.config.weather_fahrenheit;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.weather_unit_title,
+                    tr.weather_unit_sub,
+                    wx_f,
+                    WidgetAction::ToggleWeatherFahrenheit,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                {
+                    let row_h = 56.0;
+                    if y + row_h > view_y && y < view_y + view_h {
+                        r.fill_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            row_h,
+                            12.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.055),
+                        );
+                        r.draw_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            row_h,
+                            12.0,
+                            0.8,
+                            Rgba::new(1.0, 1.0, 1.0, 0.12),
+                        );
+                        let field_w = 136.0;
+                        let text_w = (row_w - field_w - 28.0).max(80.0);
+                        r.draw_text(
+                            tr.weather_city_title,
+                            inner_x + 12.0,
+                            y + 9.0,
+                            text_w,
+                            18.0,
+                            family,
+                            12.0 * fscale,
+                            base_w.max(600),
+                            Rgba::new(1.0, 1.0, 1.0, 0.95),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        r.draw_text(
+                            tr.weather_city_sub,
+                            inner_x + 12.0,
+                            y + 28.0,
+                            text_w,
+                            18.0,
+                            family,
+                            10.0 * fscale,
+                            400,
+                            Rgba::new(1.0, 1.0, 1.0, 0.56),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let box_rect = RectF {
+                            x: inner_x + row_w - field_w - 10.0,
+                            y: y + 14.0,
+                            w: field_w,
+                            h: 28.0,
+                        };
+                        let focused = self.focused_field == Some(FieldId::WeatherCity);
+                        r.fill_rounded_rect(
+                            box_rect.x,
+                            box_rect.y,
+                            box_rect.w,
+                            box_rect.h,
+                            8.0,
+                            Rgba::new(0.0, 0.0, 0.0, if focused { 0.42 } else { 0.26 }),
+                        );
+                        r.draw_rounded_rect(
+                            box_rect.x,
+                            box_rect.y,
+                            box_rect.w,
+                            box_rect.h,
+                            8.0,
+                            if focused { 1.3 } else { 0.8 },
+                            if focused {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.18)
+                            },
+                        );
+                        let disp = if focused {
+                            format!("{}|", self.edit_buffer)
+                        } else if self.config.weather_city.trim().is_empty() {
+                            tr.weather_city_auto.to_string()
+                        } else {
+                            self.config.weather_city.clone()
+                        };
+                        r.draw_text(
+                            &disp,
+                            box_rect.x + 8.0,
+                            box_rect.y,
+                            box_rect.w - 16.0,
+                            box_rect.h,
+                            family,
+                            10.5 * fscale,
+                            500,
+                            if !focused && self.config.weather_city.trim().is_empty() {
+                                Rgba::new(1.0, 1.0, 1.0, 0.44)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.94)
+                            },
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: box_rect,
+                            action: WidgetAction::FocusField(FieldId::WeatherCity),
+                        });
+                    }
+                    y += row_h + 7.0;
+                }
+
                 let ghost_on = self.config.ghost_mode;
                 y = self.draw_toggle_row(
                     r,
@@ -10764,6 +11530,83 @@ fn draw_text_caret(
 fn draw_search_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_circle(cx - 1.5, cy - 1.5, 4.4, 1.5, color);
     r.draw_line(cx + 1.8, cy + 1.8, cx + 5.8, cy + 5.8, 1.7, color);
+}
+
+fn draw_weather_icon(
+    r: &NativeRenderer,
+    cx: f32,
+    cy: f32,
+    icon: crate::widgets::WeatherIcon,
+    is_day: bool,
+    accent: Rgba,
+) {
+    use crate::widgets::WeatherIcon;
+    let sun = Rgba::u8(251, 191, 36, 0.96);
+    let moon = Rgba::u8(203, 213, 225, 0.92);
+    let cloud = Rgba::new(0.95, 0.97, 1.0, 0.90);
+    let drop_c = Rgba::new(accent.r, accent.g, accent.b, 0.95);
+    match icon {
+        WeatherIcon::Clear => {
+            if is_day {
+                r.fill_circle(cx, cy, 6.5, sun);
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                    r.draw_line(
+                        cx + a.cos() * 8.5,
+                        cy + a.sin() * 8.5,
+                        cx + a.cos() * 11.5,
+                        cy + a.sin() * 11.5,
+                        1.5,
+                        sun,
+                    );
+                }
+            } else {
+                r.fill_circle(cx, cy, 7.2, moon);
+                r.fill_circle(cx + 3.2, cy - 2.2, 5.6, Rgba::new(0.08, 0.10, 0.15, 0.95));
+            }
+        }
+        WeatherIcon::PartlyCloudy => {
+            r.fill_circle(cx - 4.0, cy - 4.0, 5.2, if is_day { sun } else { moon });
+            r.fill_circle(cx + 1.5, cy + 1.0, 5.2, cloud);
+            r.fill_circle(cx - 4.0, cy + 2.5, 4.0, cloud);
+            r.fill_rounded_rect(cx - 8.0, cy + 1.0, 15.0, 5.5, 2.75, cloud);
+        }
+        WeatherIcon::Cloudy | WeatherIcon::Fog => {
+            r.fill_circle(cx - 2.0, cy - 1.5, 5.5, cloud);
+            r.fill_circle(cx + 4.0, cy + 0.5, 4.5, cloud);
+            r.fill_rounded_rect(cx - 8.5, cy - 0.5, 17.5, 6.2, 3.1, cloud);
+            if matches!(icon, WeatherIcon::Fog) {
+                r.draw_line(cx - 7.5, cy + 8.5, cx + 7.5, cy + 8.5, 1.4, cloud.with_alpha(0.65));
+            }
+        }
+        WeatherIcon::Drizzle | WeatherIcon::Rain => {
+            r.fill_circle(cx - 2.0, cy - 3.5, 5.0, cloud);
+            r.fill_circle(cx + 3.5, cy - 1.5, 4.2, cloud);
+            r.fill_rounded_rect(cx - 8.0, cy - 2.5, 16.5, 5.5, 2.75, cloud);
+            let n = if matches!(icon, WeatherIcon::Rain) { 3 } else { 2 };
+            for i in 0..n {
+                let dx = cx - 4.5 + i as f32 * 4.5;
+                r.draw_line(dx, cy + 5.0, dx - 1.5, cy + 10.0, 1.6, drop_c);
+            }
+        }
+        WeatherIcon::Snow => {
+            r.fill_circle(cx - 2.0, cy - 3.5, 5.0, cloud);
+            r.fill_circle(cx + 3.5, cy - 1.5, 4.2, cloud);
+            r.fill_rounded_rect(cx - 8.0, cy - 2.5, 16.5, 5.5, 2.75, cloud);
+            for i in 0..3 {
+                let dx = cx - 5.0 + i as f32 * 5.0;
+                r.fill_circle(dx, cy + 7.5 + (i % 2) as f32 * 2.0, 1.5, Rgba::new(1.0, 1.0, 1.0, 0.92));
+            }
+        }
+        WeatherIcon::Storm => {
+            r.fill_circle(cx - 2.0, cy - 3.5, 5.0, cloud);
+            r.fill_circle(cx + 3.5, cy - 1.5, 4.2, cloud);
+            r.fill_rounded_rect(cx - 8.0, cy - 2.5, 16.5, 5.5, 2.75, cloud);
+            r.draw_line(cx + 1.0, cy + 3.5, cx - 2.0, cy + 7.5, 1.8, sun);
+            r.draw_line(cx - 2.0, cy + 7.5, cx + 1.5, cy + 7.5, 1.8, sun);
+            r.draw_line(cx + 1.5, cy + 7.5, cx - 1.0, cy + 11.5, 1.8, sun);
+        }
+    }
 }
 
 fn draw_volume_icon(r: &NativeRenderer, cx: f32, cy: f32, muted: bool, color: Rgba) {
@@ -11878,10 +12721,13 @@ mod tests {
             Some(UiEffect::AdjustVolume(4))
         ));
 
-        // Expanded Island -> wheel down cycles Media -> Focus -> Shelf -> Perf -> Media
+        // Expanded Island -> wheel down cycles Media -> Widgets -> Focus -> Shelf -> Perf -> Media
         ui.expanded = true;
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
         assert!(!ui.wants_live_sys_stats());
+        let fx_wx = ui.on_wheel(-120);
+        assert!(matches!(fx_wx.first(), Some(UiEffect::RefreshWeather { force: false })));
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
         assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Focus);
         assert!(ui.on_wheel(-120).is_empty());
