@@ -39,8 +39,8 @@ use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
-    VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_LBUTTON,
+    VK_NUMLOCK, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -975,6 +975,15 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         } else {
             ctx.ui.on_hover_leave();
         }
+    }
+    if inside
+        && !pass_through
+        && !ctx.drag.armed
+        && !ctx.drag.active
+        && ctx.ui.active_slider.is_none()
+        && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0
+    {
+        ctx.ui.on_external_drag_hover();
     }
     moved
 }
@@ -2490,11 +2499,20 @@ pub fn run() {
         });
 
         if let Some(path) = drag_out_path {
+            with_ctx(|ctx| {
+                if !ctx.taskbar_owner.is_invalid() {
+                    set_window_owner(ctx.hwnd, HWND::default());
+                    ctx.taskbar_owner = HWND::default();
+                }
+            });
             unsafe {
                 let _ = ReleaseCapture();
             }
             let _ = system::start_file_drag_out(&path);
-            with_ctx(sync_taskbar_owner);
+            with_ctx(|ctx| {
+                sync_taskbar_owner(ctx);
+                evaluate_hover_from_cursor(ctx, true);
+            });
         }
 
         unsafe {

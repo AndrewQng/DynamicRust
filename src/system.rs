@@ -41,7 +41,7 @@ use windows::Win32::System::Threading::{
     CreateEventW, GetSystemTimes, OpenProcess, QueryFullProcessImageNameW, SetEvent,
     WaitForMultipleObjects, INFINITE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Shell::{SHCreateDataObject, SHParseDisplayName, ShellExecuteW};
+use windows::Win32::UI::Shell::{IShellFolder, SHBindToParent, SHParseDisplayName, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextW, IsIconic, IsWindowVisible, PostMessageW, GWL_STYLE, SW_SHOWNORMAL, WS_CAPTION,
@@ -775,8 +775,15 @@ pub fn start_file_drag_out(path: &str) -> bool {
         {
             return false;
         }
-        let pidl_const = pidl as *const _;
-        let data_obj: Result<IDataObject, _> = SHCreateDataObject(None, Some(&[pidl_const]), None);
+        let mut child_pidl = std::ptr::null_mut();
+        let parent_res: Result<IShellFolder, _> = SHBindToParent(pidl, Some(&mut child_pidl));
+        let data_obj: Result<IDataObject, _> = match parent_res {
+            Ok(parent) if !child_pidl.is_null() => {
+                let child_const = child_pidl as *const _;
+                parent.GetUIObjectOf(HWND::default(), &[child_const], None)
+            }
+            _ => Err(windows::core::Error::from_win32()),
+        };
         CoTaskMemFree(Some(pidl.cast()));
         let Ok(obj) = data_obj else {
             return false;

@@ -146,7 +146,7 @@ pub enum WidgetAction {
     FocusReset,
     FocusSetMinutes(u32),
     FocusAdjustMinutes(i32),
-    ShelfOpenFile(usize),
+    ShelfPressFile(usize),
     ShelfDragFile(usize),
     ShelfRemoveFile(usize),
     ShelfClearAll,
@@ -335,6 +335,7 @@ pub struct UiState {
     pub mouse_x: f32,
     pub mouse_y: f32,
     pub active_slider: Option<(SliderId, RectF, f32, f32)>,
+    pending_shelf_row: Option<(usize, f32, f32)>,
     pub focused_field: Option<FieldId>,
     pub edit_buffer: String,
     pub scroll_y: f32,
@@ -491,6 +492,7 @@ impl UiState {
             mouse_x: -100.0,
             mouse_y: -100.0,
             active_slider: None,
+            pending_shelf_row: None,
             focused_field: None,
             edit_buffer: String::new(),
             scroll_y: 0.0,
@@ -726,6 +728,18 @@ impl UiState {
             kind,
             Instant::now() + std::time::Duration::from_millis(dur_ms),
         ));
+        self.dirty = true;
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn on_external_drag_hover(&mut self) {
+        self.hover_open_at = None;
+        self.collapse_at = None;
+        self.volume_hud_until = None;
+        self.expanded = true;
+        self.settings_open = false;
+        self.audio_picker_open = false;
+        self.expanded_panel = ExpandedPanel::Shelf;
         self.dirty = true;
     }
 
@@ -1820,6 +1834,13 @@ impl UiState {
         if let Some((sid, rect, min, max)) = self.active_slider {
             self.apply_slider_pos(sid, rect, min, max, x, &mut effects, false);
             self.dirty = true;
+        } else if let Some((idx, sx, sy)) = self.pending_shelf_row {
+            if (x - sx).hypot(y - sy) >= 5.0 {
+                self.pending_shelf_row = None;
+                if let Some(p) = self.config.pinned_files.get(idx).cloned() {
+                    effects.push(UiEffect::StartFileDragOut(p));
+                }
+            }
         } else if self.expanded {
             let next_hov = self
                 .widgets
@@ -2146,10 +2167,8 @@ impl UiState {
                     self.config.focus_default_mins = next;
                     effects.push(UiEffect::SaveConfig);
                 }
-                WidgetAction::ShelfOpenFile(idx) => {
-                    if let Some(p) = self.config.pinned_files.get(idx).cloned() {
-                        effects.push(UiEffect::OpenFilePath(p));
-                    }
+                WidgetAction::ShelfPressFile(idx) => {
+                    self.pending_shelf_row = Some((idx, x, y));
                 }
                 WidgetAction::ShelfDragFile(idx) => {
                     if let Some(p) = self.config.pinned_files.get(idx).cloned() {
@@ -2262,6 +2281,12 @@ impl UiState {
 
     pub fn on_mouse_up(&mut self, x: f32) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        if let Some((idx, _, _)) = self.pending_shelf_row.take() {
+            if let Some(p) = self.config.pinned_files.get(idx).cloned() {
+                effects.push(UiEffect::OpenFilePath(p));
+            }
+            self.dirty = true;
+        }
         if let Some((sid, rect, min, max)) = self.active_slider.take() {
             self.apply_slider_pos(sid, rect, min, max, x, &mut effects, true);
             if matches!(
@@ -4077,13 +4102,11 @@ impl UiState {
                         self.stats.is_charging,
                     );
                 }
-                let bat_col = if self.stats.is_charging {
-                    Rgba::u8(52, 211, 153, 0.96 * idle_alpha)
-                } else if self.stats.battery_percent <= 20 {
-                    Rgba::u8(248, 113, 113, 0.96 * idle_alpha)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.90 * idle_alpha)
-                };
+                let bat_col = battery_tier_color(
+                    self.stats.battery_percent,
+                    self.stats.is_charging,
+                    0.96 * idle_alpha,
+                );
                 r.draw_text(
                     bat,
                     rx + bat_icon_adv,
@@ -5152,7 +5175,7 @@ impl UiState {
                     );
                     self.widgets.push(HitItem {
                         rect: open_rect,
-                        action: WidgetAction::ShelfOpenFile(idx),
+                        action: WidgetAction::ShelfPressFile(idx),
                     });
 
                     let drag_hov = drag_rect.contains(self.mouse_x, self.mouse_y);
@@ -9106,6 +9129,18 @@ fn draw_check_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_line(cx - 1.2, cy + 3.2, cx + 4.4, cy - 3.0, 1.8, color);
 }
 
+pub fn battery_tier_color(percent: u8, charging: bool, alpha: f32) -> Rgba {
+    if charging {
+        Rgba::u8(52, 211, 153, alpha)
+    } else if percent <= 20 {
+        Rgba::u8(248, 113, 113, alpha)
+    } else if percent <= 60 {
+        Rgba::u8(250, 204, 21, alpha)
+    } else {
+        Rgba::u8(74, 222, 128, alpha)
+    }
+}
+
 fn draw_battery_icon(
     r: &NativeRenderer,
     x: f32,
@@ -9119,13 +9154,7 @@ fn draw_battery_icon(
     let bh = (10.0 * s).round();
     let bx = x.round();
     let by = (mid_y - bh * 0.5).round();
-    let col = if charging {
-        Rgba::u8(52, 211, 153, 0.96)
-    } else if percent <= 20 {
-        Rgba::u8(248, 113, 113, 0.96)
-    } else {
-        Rgba::new(1.0, 1.0, 1.0, 0.92)
-    };
+    let col = battery_tier_color(percent, charging, 0.96);
     let stroke = (1.2 * s).max(1.0);
     r.draw_rounded_rect(
         bx + 0.5,
@@ -10473,5 +10502,49 @@ mod tests {
             let _ = ui.tick(0.016);
         }
         assert!(!ui.is_spring_moving());
+    }
+
+    #[test]
+    fn file_shelf_drag_hover_drag_out_and_battery_color_tiers() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(
+            AppConfig {
+                pinned_files: vec!["C:\\tmp\\doc.pdf".to_string()],
+                ..Default::default()
+            },
+            hw,
+        );
+        ui.on_external_drag_hover();
+        assert!(ui.expanded);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
+
+        // Press row + short click up -> OpenFilePath
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 0.0, w: 100.0, h: 28.0 },
+            action: WidgetAction::ShelfPressFile(0),
+        });
+        let _ = ui.on_mouse_down(20.0, 14.0);
+        let up_fx = ui.on_mouse_up(21.0);
+        assert!(up_fx.iter().any(|e| matches!(e, UiEffect::OpenFilePath(p) if p == "C:\\tmp\\doc.pdf")));
+
+        // Press row + drag >= 5 DIP -> StartFileDragOut
+        let _ = ui.on_mouse_down(20.0, 14.0);
+        let drag_fx = ui.on_mouse_move(30.0, 14.0);
+        assert!(drag_fx.iter().any(|e| matches!(e, UiEffect::StartFileDragOut(p) if p == "C:\\tmp\\doc.pdf")));
+
+        // Battery color tiers: <=20 red, 21..=60 yellow, >60 green
+        let red = battery_tier_color(15, false, 1.0);
+        assert!(red.r > 0.9 && red.g < 0.6);
+        let yellow = battery_tier_color(45, false, 1.0);
+        assert!(yellow.r > 0.9 && yellow.g > 0.7 && yellow.b < 0.2);
+        let green = battery_tier_color(85, false, 1.0);
+        assert!(green.g > 0.8 && green.r < 0.5);
     }
 }
