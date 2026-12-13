@@ -120,6 +120,8 @@ pub enum WidgetAction {
     SetFontFamily(&'static str),
     SetGlassPreset(&'static str),
     ToggleAmbientGlow,
+    ToggleTitleMarquee,
+    ToggleShowAppBadge,
     SetAccent(&'static str),
     SetDockPosition(&'static str),
     ToggleHoverOpen,
@@ -345,6 +347,8 @@ pub struct UiState {
     pub spotify_connected: bool,
     spotify_uri_copied_until: Option<Instant>,
     edge_reveal_until: Option<Instant>,
+    lyrics_stage_hold_until: Option<Instant>,
+    track_switch_hold_until: Option<Instant>,
     pub spotify_liked_local: Option<bool>,
     was_spotify_track: bool,
     shuffle_local: Option<bool>,
@@ -502,6 +506,8 @@ impl UiState {
             spotify_connected: crate::spotify_auth::is_connected(),
             spotify_uri_copied_until: None,
             edge_reveal_until: None,
+            lyrics_stage_hold_until: None,
+            track_switch_hold_until: None,
             spotify_liked_local: None,
             was_spotify_track: false,
             shuffle_local: None,
@@ -940,6 +946,16 @@ impl UiState {
             && !self.lyrics.lines.is_empty()
     }
 
+    pub fn should_show_expanded_lyrics_stage(&self) -> bool {
+        self.has_expanded_lyrics()
+            || (self.config.show_lyrics
+                && self.media.has_session
+                && !self.media.title.trim().is_empty()
+                && self
+                    .lyrics_stage_hold_until
+                    .is_some_and(|t| Instant::now() < t))
+    }
+
     pub fn on_lyrics_update(&mut self, lyrics: TrackLyrics) {
         if self.media.duration_secs <= 0.0 {
             if let Some(dur) = lyrics.duration_secs {
@@ -947,6 +963,9 @@ impl UiState {
                     self.media.duration_secs = dur.round();
                 }
             }
+        }
+        if lyrics.status != LyricStatus::Loading {
+            self.lyrics_stage_hold_until = None;
         }
         self.lyrics = lyrics;
         self.sync_active_lyric(Instant::now(), 0.0);
@@ -1072,7 +1091,7 @@ impl UiState {
                     }
                 }
                 ExpandedPanel::Media => {
-                    let lyrics_extra = if self.has_expanded_lyrics() {
+                    let lyrics_extra = if self.should_show_expanded_lyrics_stage() {
                         self.expanded_lyrics_extra_h(scale)
                     } else {
                         0.0
@@ -1215,10 +1234,10 @@ impl UiState {
     pub fn is_spring_moving(&self) -> bool {
         let (tw, th, tr) = self.target_size();
         let tx = self.target_x(tw);
-        (self.cur_w - tw).abs() > 0.35
-            || (self.cur_h - th).abs() > 0.35
-            || (self.cur_r - tr).abs() > 0.25
-            || (self.cur_x - tx).abs() > 0.35
+        (self.cur_w - tw).abs() > 0.15
+            || (self.cur_h - th).abs() > 0.15
+            || (self.cur_r - tr).abs() > 0.12
+            || (self.cur_x - tx).abs() > 0.15
             || self.vel_w.abs() > 4.0
             || self.vel_h.abs() > 4.0
             || self.vel_r.abs() > 4.0
@@ -1266,11 +1285,12 @@ impl UiState {
                 && self.has_expanded_lyrics()
                 && self.lyric_anim < 0.999);
 
-        let title_marquee_active = (self.show_now_playing()
-            && self.expanded_panel == ExpandedPanel::Media
-            && self.media.is_playing
-            && self.title_has_overflow)
-            || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5);
+        let title_marquee_active = self.config.title_marquee
+            && ((self.show_now_playing()
+                && self.expanded_panel == ExpandedPanel::Media
+                && self.media.is_playing
+                && self.title_has_overflow)
+                || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5));
 
         self.is_spring_moving()
             || eq_active
@@ -1297,6 +1317,8 @@ impl UiState {
         consider(self.hover_open_at);
         consider(self.collapse_at);
         consider(self.edge_reveal_until);
+        consider(self.lyrics_stage_hold_until);
+        consider(self.track_switch_hold_until);
         consider(self.volume_hud_until);
         consider(self.system_hud.as_ref().map(|(_, t)| *t));
         if self.focus_running {
@@ -1586,7 +1608,9 @@ impl UiState {
         self.sync_active_lyric(now, dt);
 
         // Ping-pong marquee clock for long song titles/artists (Now Playing or fallback lyric pill)
-        if self.show_now_playing() || (self.is_lyric_pill_active() && !self.lyric_is_real) {
+        if self.config.title_marquee
+            && (self.show_now_playing() || (self.is_lyric_pill_active() && !self.lyric_is_real))
+        {
             self.title_marquee_secs = (self.title_marquee_secs + dt) % 3600.0;
         } else {
             self.title_marquee_secs = 0.0;
@@ -1643,15 +1667,18 @@ impl UiState {
         } else {
             let speed_mul = self.config.animation_speed.clamp(0.3, 2.0);
             let expanding = tw > self.cur_w + 1.0 || th > self.cur_h + 1.0;
-            let (omega, zeta) = if expanding {
+            let (omega, zeta) = if self.expanded && self.cur_h > 90.0 {
+                // Smooth critically-damped morph while already expanded (lyrics / drawer transitions)
+                (14.0 * speed_mul, 0.96)
+            } else if expanding {
                 (14.5 * speed_mul, 0.86)
             } else {
                 (16.5 * speed_mul, 0.96)
             };
-            step_spring(&mut self.cur_w, &mut self.vel_w, tw, omega, zeta, dt, 0.35);
-            step_spring(&mut self.cur_h, &mut self.vel_h, th, omega, zeta, dt, 0.35);
-            step_spring(&mut self.cur_r, &mut self.vel_r, tr, omega, zeta, dt, 0.25);
-            step_spring(&mut self.cur_x, &mut self.vel_x, tx, omega, zeta, dt, 0.35);
+            step_spring(&mut self.cur_w, &mut self.vel_w, tw, omega, zeta, dt, 0.15);
+            step_spring(&mut self.cur_h, &mut self.vel_h, th, omega, zeta, dt, 0.15);
+            step_spring(&mut self.cur_r, &mut self.vel_r, tr, omega, zeta, dt, 0.12);
+            step_spring(&mut self.cur_x, &mut self.vel_x, tx, omega, zeta, dt, 0.15);
             self.cur_w = self.cur_w.max(1.0);
             self.cur_h = self.cur_h.max(1.0);
             self.cur_r = self.cur_r.max(0.0);
@@ -1699,17 +1726,28 @@ impl UiState {
         {
             return;
         }
+        let hold_until = self.track_switch_hold_until.filter(|&u| now < u);
+        if hold_until.is_none() {
+            self.track_switch_hold_until = None;
+        }
         if self.config.instant_collapse {
-            self.expanded = false;
-            self.settings_open = false;
-            self.audio_picker_open = false;
-            self.collapse_at = None;
-            self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
+            if let Some(until) = hold_until {
+                self.collapse_at = Some(until);
+            } else {
+                self.expanded = false;
+                self.settings_open = false;
+                self.audio_picker_open = false;
+                self.collapse_at = None;
+                self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
+            }
             self.dirty = true;
         } else if self.config.auto_collapse_ms > 0 {
-            self.collapse_at = Some(
-                now + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64),
-            );
+            let normal =
+                now + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64);
+            self.collapse_at = Some(match hold_until {
+                Some(until) => normal.max(until),
+                None => normal,
+            });
             self.dirty = true;
         }
     }
@@ -1808,6 +1846,13 @@ impl UiState {
             self.smtc_anchor = None;
         }
         if track_changed {
+            if self.expanded
+                && self.config.show_lyrics
+                && (self.has_expanded_lyrics() || self.lyrics_stage_hold_until.is_some())
+            {
+                self.lyrics_stage_hold_until =
+                    Some(now + std::time::Duration::from_millis(2400));
+            }
             self.spotify_liked_local = None;
             self.was_spotify_track = false;
             self.shuffle_local = None;
@@ -1912,11 +1957,27 @@ impl UiState {
 
         if let Some((rect, action)) = clicked_widget {
             match action {
-                WidgetAction::MediaPrev => effects.push(UiEffect::MediaCmd(MediaCommand::Previous)),
-                WidgetAction::MediaToggle => {
-                    effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay))
+                WidgetAction::MediaPrev => {
+                    self.track_switch_hold_until =
+                        Some(Instant::now() + std::time::Duration::from_millis(900));
+                    if self.should_show_expanded_lyrics_stage() {
+                        self.lyrics_stage_hold_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(2400));
+                    }
+                    effects.push(UiEffect::MediaCmd(MediaCommand::Previous));
                 }
-                WidgetAction::MediaNext => effects.push(UiEffect::MediaCmd(MediaCommand::Next)),
+                WidgetAction::MediaToggle => {
+                    effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay));
+                }
+                WidgetAction::MediaNext => {
+                    self.track_switch_hold_until =
+                        Some(Instant::now() + std::time::Duration::from_millis(900));
+                    if self.should_show_expanded_lyrics_stage() {
+                        self.lyrics_stage_hold_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(2400));
+                    }
+                    effects.push(UiEffect::MediaCmd(MediaCommand::Next));
+                }
                 WidgetAction::MediaShuffle => {
                     let cur = self.shuffle_local.unwrap_or(self.media.shuffle_active);
                     self.shuffle_local = Some(!cur);
@@ -2018,6 +2079,15 @@ impl UiState {
                 }
                 WidgetAction::ToggleAmbientGlow => {
                     self.config.ambient_glow = !self.config.ambient_glow;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleTitleMarquee => {
+                    self.config.title_marquee = !self.config.title_marquee;
+                    self.title_marquee_secs = 0.0;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleShowAppBadge => {
+                    self.config.show_app_badge = !self.config.show_app_badge;
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SetAccent(hex) => {
@@ -2955,7 +3025,15 @@ impl UiState {
         } else if self.show_studio() && ch > 230.0 {
             self.render_studio(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         } else if self.show_now_playing() && ch > (90.0 * scale_now) {
-            self.render_now_playing(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
+            let media_accent = if self.config.ambient_glow && self.media.has_session {
+                self.art
+                    .as_ref()
+                    .map(|a| vibrant_art_accent(a.tint))
+                    .unwrap_or(accent)
+            } else {
+                accent
+            };
+            self.render_now_playing(r, cx, cy, cw, ch, media_accent, &family, fscale, base_w, crisp);
         } else if self.show_vol_hud() && cw > 210.0 {
             self.render_volume_hud(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
         } else if self.show_system_hud() && cw > 180.0 {
@@ -5451,69 +5529,73 @@ impl UiState {
         let meta_x = art_x + art_sz + 13.0;
         let meta_w = (cw - pad_x - pad_r - art_sz - 13.0).max(120.0);
 
-        let source_txt = if self.media.has_session {
-            if self.media.app_name.is_empty() {
-                tr.source_media.to_string()
-            } else {
-                self.media.app_name.to_uppercase()
-            }
-        } else {
-            tr.source_fallback.to_string()
-        };
-        let badge_sig = hash_measure_sig(&source_txt, family, 10.0 * fscale, 700);
-        let badge_txt_w = if self.np_badge_w_sig == badge_sig {
-            self.np_badge_w
-        } else {
-            let w = r
-                .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
-                .ceil();
-            self.np_badge_w_sig = badge_sig;
-            self.np_badge_w = w;
-            w
-        };
-        let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
+        let mut sw_x = meta_x;
         let badge_h = 19.0;
-        let badge_rect = RectF {
-            x: meta_x,
-            y: art_y,
-            w: badge_w,
-            h: badge_h,
-        };
-        let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_pill_btn(
-            meta_x,
-            art_y,
-            badge_w,
-            badge_h,
-            badge_h * 0.5,
-            badge_hov,
-            false,
-            accent,
-        );
-        r.draw_text(
-            &source_txt,
-            meta_x,
-            art_y,
-            badge_w,
-            badge_h,
-            family,
-            10.0 * fscale,
-            700,
-            accent,
-            TextAlign::Center,
-            crisp,
-        );
-        if self.media.has_session {
-            self.widgets.push(HitItem {
-                rect: badge_rect,
-                action: WidgetAction::ActivateMediaSource,
-            });
+        if self.config.show_app_badge {
+            let source_txt = if self.media.has_session {
+                if self.media.app_name.is_empty() {
+                    tr.source_media.to_string()
+                } else {
+                    self.media.app_name.to_uppercase()
+                }
+            } else {
+                tr.source_fallback.to_string()
+            };
+            let badge_sig = hash_measure_sig(&source_txt, family, 10.0 * fscale, 700);
+            let badge_txt_w = if self.np_badge_w_sig == badge_sig {
+                self.np_badge_w
+            } else {
+                let w = r
+                    .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
+                    .ceil();
+                self.np_badge_w_sig = badge_sig;
+                self.np_badge_w = w;
+                w
+            };
+            let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
+            let badge_rect = RectF {
+                x: meta_x,
+                y: art_y,
+                w: badge_w,
+                h: badge_h,
+            };
+            let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                meta_x,
+                art_y,
+                badge_w,
+                badge_h,
+                badge_h * 0.5,
+                badge_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                &source_txt,
+                meta_x,
+                art_y,
+                badge_w,
+                badge_h,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+            if self.media.has_session {
+                self.widgets.push(HitItem {
+                    rect: badge_rect,
+                    action: WidgetAction::ActivateMediaSource,
+                });
+            }
+            sw_x = meta_x + badge_w + 6.0;
         }
 
         if self.media.session_count > 1 {
             let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
             let sw_rect = RectF {
-                x: meta_x + badge_w + 6.0,
+                x: sw_x,
                 y: art_y,
                 w: 34.0,
                 h: badge_h,
@@ -5583,7 +5665,7 @@ impl UiState {
         };
         let title_overflow = (title_w - title_avail_w + 8.0).max(0.0);
         r.push_rect_clip(meta_x, art_y + 21.0, title_avail_w, 23.0);
-        if title_overflow > 0.5 {
+        if self.config.title_marquee && title_overflow > 0.5 {
             let off = ping_pong_offset(self.title_marquee_secs, title_overflow, 26.0 * s);
             r.draw_text(
                 title,
@@ -5627,7 +5709,7 @@ impl UiState {
         };
         let artist_overflow = (artist_w - meta_w + 8.0).max(0.0);
         r.push_rect_clip(meta_x, art_y + 42.0, meta_w, 19.0);
-        if artist_overflow > 0.5 {
+        if self.config.title_marquee && artist_overflow > 0.5 {
             let off = ping_pong_offset(self.title_marquee_secs, artist_overflow, 24.0 * s);
             r.draw_text(
                 artist,
@@ -5661,7 +5743,7 @@ impl UiState {
         self.title_has_overflow = title_overflow > 0.5 || artist_overflow > 0.5;
 
         // Tight, balanced vertical rhythm + optional centered 3-line Liquid Glass Live Lyrics stage!
-        let show_lyr = self.has_expanded_lyrics();
+        let show_lyr = self.should_show_expanded_lyrics_stage();
         let lyrics_extra_h = if show_lyr {
             self.expanded_lyrics_extra_h(s)
         } else {
@@ -7040,6 +7122,44 @@ impl UiState {
                     tr.ambient_sub,
                     amb,
                     WidgetAction::ToggleAmbientGlow,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let marq_on = self.config.title_marquee;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.title_marquee_title,
+                    tr.title_marquee_sub,
+                    marq_on,
+                    WidgetAction::ToggleTitleMarquee,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let badge_on = self.config.show_app_badge;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.show_app_badge_title,
+                    tr.show_app_badge_sub,
+                    badge_on,
+                    WidgetAction::ToggleShowAppBadge,
                     accent,
                     family,
                     fscale,
@@ -9215,6 +9335,30 @@ pub fn battery_tier_color(percent: u8, charging: bool, alpha: f32) -> Rgba {
     }
 }
 
+pub fn vibrant_art_accent(tint: Rgba) -> Rgba {
+    let max_c = tint.r.max(tint.g).max(tint.b).max(0.001);
+    let min_c = tint.r.min(tint.g).min(tint.b);
+    let lift = if max_c < 0.72 { 0.72 / max_c } else { 1.0 };
+    let mut r = (tint.r * lift).clamp(0.0, 1.0);
+    let mut g = (tint.g * lift).clamp(0.0, 1.0);
+    let mut b = (tint.b * lift).clamp(0.0, 1.0);
+    let sat = (max_c - min_c) / max_c;
+    if sat > 0.08 && sat < 0.45 {
+        let avg = (r + g + b) / 3.0;
+        let boost = 1.28;
+        r = (avg + (r - avg) * boost).clamp(0.0, 1.0);
+        g = (avg + (g - avg) * boost).clamp(0.0, 1.0);
+        b = (avg + (b - avg) * boost).clamp(0.0, 1.0);
+    }
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if luma < 0.48 {
+        let mix = ((0.48 - luma) / 0.48).clamp(0.0, 0.55);
+        r += (1.0 - r) * mix;
+        g += (1.0 - g) * mix;
+        b += (1.0 - b) * mix;
+    }
+    Rgba::new(r, g, b, 1.0)
+}
 fn draw_battery_icon(
     r: &NativeRenderer,
     x: f32,
@@ -10739,5 +10883,58 @@ mod tests {
         assert!(yellow.r > 0.9 && yellow.g > 0.7 && yellow.b < 0.2);
         let green = battery_tier_color(85, false, 1.0);
         assert!(green.g > 0.8 && green.r < 0.5);
+    }
+
+    #[test]
+    fn media_player_art_accent_track_switch_hold_and_toggles() {
+        let dark_red = Rgba::new(0.22, 0.05, 0.06, 1.0);
+        let lifted = vibrant_art_accent(dark_red);
+        let luma = 0.299 * lifted.r + 0.587 * lifted.g + 0.114 * lifted.b;
+        assert!(luma >= 0.45, "lifted luma should be readable, got {luma}");
+        assert!(lifted.r > lifted.g && lifted.r > lifted.b);
+
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        ui.hovered = true;
+        ui.media.has_session = true;
+        ui.media.title = "Song A".into();
+        ui.media.artist = "Artist".into();
+        ui.lyrics.track_key = "Song A|Artist".into();
+        ui.lyrics.status = LyricStatus::Ready;
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 1.0,
+            text: "Lyric A".into(),
+        });
+
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 0.0, w: 30.0, h: 30.0 },
+            action: WidgetAction::MediaNext,
+        });
+        let _ = ui.on_mouse_down(15.0, 15.0);
+        ui.on_hover_leave();
+        // Clicking Next must hold the Island expanded instead of collapsing instantly!
+        assert!(ui.expanded);
+        assert!(ui.collapse_at.is_some());
+
+        // Switching track holds expanded lyrics stage until NotFound clears it
+        let mut next_media = ui.media.clone();
+        next_media.title = "Song B".into();
+        ui.on_media_update(next_media);
+        assert!(ui.should_show_expanded_lyrics_stage());
+        ui.on_lyrics_update(TrackLyrics {
+            track_key: "Song B|Artist".into(),
+            status: LyricStatus::NotFound,
+            lines: Vec::new(),
+            duration_secs: None,
+        });
+        assert!(!ui.should_show_expanded_lyrics_stage());
     }
 }

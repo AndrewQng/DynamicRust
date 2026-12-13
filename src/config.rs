@@ -41,6 +41,8 @@ pub struct AppConfig {
     pub show_battery: bool,
     pub show_sys_stats: bool,
     pub show_media_in_idle: bool,
+    pub title_marquee: bool,        // auto-scroll overflowing song titles/artists
+    pub show_app_badge: bool,       // show source app name badge (e.g. SPOTIFY) on player
     pub web_browsing_mode: bool,    // auto-ignore short social/feed video sounds (TikTok, Reels, Threads, Shorts)
     pub show_lyrics: bool,          // show live synced lyrics in collapsed pill (hides EQ & right widgets)
     pub lyrics_show_icon: bool,     // show album art circle on left of lyric pill (false = pure centered lyrics)
@@ -126,6 +128,8 @@ impl Default for AppConfig {
             show_battery: true,
             show_sys_stats: false,
             show_media_in_idle: true,
+            title_marquee: true,
+            show_app_badge: true,
             web_browsing_mode: true,
             show_lyrics: true,
             lyrics_show_icon: false,
