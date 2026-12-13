@@ -49,6 +49,7 @@ pub struct AppConfig {
     pub lyrics_align: String,         // "left" | "center" | "right"
     pub lyrics_transition: String,    // "fade" | "slide" | "wipe" | "karaoke" | "none" (1-line compact mode)
     pub lyrics_transition_speed: f32, // 0.3..2.5 (1.0 = normal ~320ms, <1 slower, >1 snappier)
+    pub lyrics_expanded_font_scale: f32, // 0.80..1.80 independent font scale for expanded/hovered lyrics
     pub lyrics_offset_secs: f32,      // -60.0..60.0s wired/default sync offset (+delays lyrics, -advances)
     pub lyrics_bt_offset_secs: f32,   // -60.0..60.0s automatic Bluetooth output sync offset
     pub auto_bt_lyrics_offset: bool,  // switch offset automatically when default output is Bluetooth
@@ -133,6 +134,7 @@ impl Default for AppConfig {
             lyrics_align: "center".to_string(),
             lyrics_transition: "fade".to_string(),
             lyrics_transition_speed: 1.0,
+            lyrics_expanded_font_scale: 1.0,
             lyrics_offset_secs: 0.0,
             lyrics_bt_offset_secs: 0.22,
             auto_bt_lyrics_offset: true,
