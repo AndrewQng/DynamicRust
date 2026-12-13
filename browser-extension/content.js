@@ -208,6 +208,28 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg?.type !== 'rustamic-cmd') return false;
+    if (msg.cmd === 'prepare_nav') {
+      document.querySelectorAll('video, audio').forEach((el) => {
+        try { el.pause(); } catch {}
+      });
+      try { window.onbeforeunload = null; } catch {}
+      window.addEventListener(
+        'beforeunload',
+        (e) => {
+          e.stopImmediatePropagation();
+        },
+        { capture: true, once: true }
+      );
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.cmd === 'pause_bg') {
+      document.querySelectorAll('video, audio').forEach((el) => {
+        try { el.pause(); } catch {}
+      });
+      sendResponse({ ok: true });
+      return true;
+    }
     const st = readSiteState();
     if (!st) {
       sendResponse({ ok: false });
