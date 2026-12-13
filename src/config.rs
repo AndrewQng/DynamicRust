@@ -64,6 +64,7 @@ pub struct AppConfig {
     pub lock_position: bool,          // lock Island position in place (prevent accidental drag-move)
     pub keep_expanded: bool,          // keep Dynamic Island pinned in expanded view until toggled off
     pub auto_hide_edge: bool,         // auto-tuck pill into top screen edge when idle, reveal on hover
+    pub auto_hide_edge_mode: String,  // "tab-strip" | "always"
     pub magnetic_snap: bool,          // magnetically snap pill to top-center/corners/edges while dragging
     pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
     pub show_volume_hud: bool,
@@ -151,6 +152,7 @@ impl Default for AppConfig {
             lock_position: false,
             keep_expanded: false,
             auto_hide_edge: false,
+            auto_hide_edge_mode: "tab-strip".to_string(),
             magnetic_snap: true,
             pinned_files: Vec::new(),
             show_volume_hud: true,

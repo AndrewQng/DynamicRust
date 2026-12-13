@@ -365,6 +365,7 @@ struct AppContext {
     hwnd: HWND,
     dpi: f32,
     win_rect: RECT,
+    mon_rect: RECT,
     ui: UiState,
     perf: PerfState,
     media_ctrl: MediaController,
@@ -478,6 +479,12 @@ fn get_primary_monitor_info(fallback_dpi: f32) -> (RECT, RECT, f32) {
 fn get_monitor_info_for_point(pt: POINT, fallback_dpi: f32) -> (RECT, RECT, f32) {
     let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
     get_monitor_info_from_handle(hmon, fallback_dpi)
+}
+
+fn monitor_rect_for_window(rect: RECT, fallback_dpi: f32) -> RECT {
+    let cx = (rect.left + rect.right) / 2;
+    let cy = (rect.top + rect.bottom) / 2;
+    get_monitor_info_for_point(POINT { x: cx, y: cy }, fallback_dpi).0
 }
 
 fn refresh_monitor_hz(ctx: &mut AppContext) {
@@ -770,6 +777,7 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
                 position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
             ctx.dpi = actual_dpi;
             ctx.win_rect = rect;
+            ctx.mon_rect = monitor_rect_for_window(rect, actual_dpi);
             ctx.ui.set_anchor(expand_up, align);
             refresh_monitor_hz(ctx);
             sync_timers(ctx);
@@ -836,6 +844,7 @@ fn finalize_drag_drop(ctx: &mut AppContext) {
         right: new_win_x + new_phys_w,
         bottom: new_win_y + new_phys_h,
     };
+    ctx.mon_rect = mon;
     refresh_monitor_hz(ctx);
     sync_timers(ctx);
 }
@@ -941,15 +950,36 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         ensure_above_taskbar(ctx.hwnd, false);
     }
 
-    let inside = if in_halo {
-        let cap = ctx.ui.hover_hit_rect();
-        let lx = (pt.x - wr.left) as f64 / scale;
-        let ly = (pt.y - wr.top) as f64 / scale;
-        let pad = 2.0;
+    let lx = (pt.x - wr.left) as f64 / scale;
+    let ly = (pt.y - wr.top) as f64 / scale;
+    let pad = 2.0;
+    let in_capsule = if in_halo {
+        let cap = ctx.ui.capsule_rect;
         lx >= (cap.x as f64 - pad)
             && lx <= ((cap.x + cap.w) as f64 + pad)
             && ly >= (cap.y as f64 - pad)
             && ly <= ((cap.y + cap.h) as f64 + pad)
+    } else {
+        false
+    };
+    let on_same_mon = pt.x >= ctx.mon_rect.left
+        && pt.x < ctx.mon_rect.right
+        && pt.y >= ctx.mon_rect.top
+        && pt.y < ctx.mon_rect.bottom;
+    let y_from_top_dip = (pt.y - ctx.mon_rect.top) as f32 / scale as f32;
+    ctx.ui
+        .update_top_strip_cursor(on_same_mon, y_from_top_dip, in_capsule);
+
+    let inside = if in_halo {
+        let cap = ctx.ui.hover_hit_rect();
+        if cap.w <= 0.0 || cap.h <= 0.0 {
+            false
+        } else {
+            lx >= (cap.x as f64 - pad)
+                && lx <= ((cap.x + cap.w) as f64 + pad)
+                && ly >= (cap.y as f64 - pad)
+                && ly <= ((cap.y + cap.h) as f64 + pad)
+        }
     } else {
         false
     };
@@ -1156,6 +1186,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
                 ctx.dpi = actual_dpi;
                 ctx.win_rect = rect;
+                ctx.mon_rect = monitor_rect_for_window(rect, actual_dpi);
                 ctx.ui.set_anchor(expand_up, align);
                 refresh_monitor_hz(ctx);
                 sync_timers(ctx);
@@ -1285,6 +1316,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
                 ctx.dpi = actual_dpi;
                 ctx.win_rect = rect;
+                ctx.mon_rect = monitor_rect_for_window(rect, actual_dpi);
                 ctx.ui.set_anchor(expand_up, align);
                 refresh_monitor_hz(ctx);
                 sync_timers(ctx);
@@ -2017,6 +2049,7 @@ unsafe extern "system" fn wnd_proc(
                         position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
                     ctx.dpi = actual_dpi;
                     ctx.win_rect = rect;
+                    ctx.mon_rect = monitor_rect_for_window(rect, actual_dpi);
                     ctx.ui.set_anchor(expand_up, align);
                     ctx.ui.dirty = true;
                     refresh_monitor_hz(ctx);
@@ -2039,6 +2072,7 @@ unsafe extern "system" fn wnd_proc(
                         position_window(ctx.hwnd, &ctx.ui.config, new_dpi);
                     ctx.dpi = actual_dpi;
                     ctx.win_rect = rect;
+                    ctx.mon_rect = monitor_rect_for_window(rect, actual_dpi);
                     ctx.ui.set_anchor(expand_up, align);
                     ctx.ui.dirty = true;
                     refresh_monitor_hz(ctx);
@@ -2271,6 +2305,7 @@ pub fn run() {
             hwnd,
             dpi: actual_dpi,
             win_rect: init_rect,
+            mon_rect: monitor_rect_for_window(init_rect, actual_dpi),
             ui: ui_state,
             perf: perf_state,
             media_ctrl: {

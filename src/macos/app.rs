@@ -855,9 +855,29 @@ impl MacApp {
 
         let lx = (pt.x - self.win_origin.0) as f32;
         let ly = CANVAS_H - (pt.y - self.win_origin.1) as f32;
-        let cap = self.ui.hover_hit_rect();
         let pad = 3.0;
-        let inside = lx >= cap.x - pad
+        let cap_rect = self.ui.capsule_rect;
+        let in_capsule = lx >= cap_rect.x - pad
+            && lx <= cap_rect.x + cap_rect.w + pad
+            && ly >= cap_rect.y - pad
+            && ly <= cap_rect.y + cap_rect.h + pad;
+        let (on_same_mon, y_from_top_dip) = if let Some(mtm) = MainThreadMarker::new() {
+            let (sf, _) = screen_geometry(mtm);
+            let same = pt.x >= sf.origin.x
+                && pt.x <= sf.origin.x + sf.size.width
+                && pt.y >= sf.origin.y
+                && pt.y <= sf.origin.y + sf.size.height;
+            let y_top = ((sf.origin.y + sf.size.height) - pt.y) as f32;
+            (same, y_top)
+        } else {
+            (ly >= 0.0, ly)
+        };
+        self.ui
+            .update_top_strip_cursor(on_same_mon, y_from_top_dip, in_capsule);
+        let cap = self.ui.hover_hit_rect();
+        let inside = cap.w > 0.0
+            && cap.h > 0.0
+            && lx >= cap.x - pad
             && lx <= cap.x + cap.w + pad
             && ly >= cap.y - pad
             && ly <= cap.y + cap.h + pad;

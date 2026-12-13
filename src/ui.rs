@@ -148,6 +148,7 @@ pub enum WidgetAction {
     SetIslandShape(&'static str),
     ToggleCtrlClickThrough,
     ToggleAutoHideEdge,
+    SetAutoHideEdgeMode(&'static str),
     ToggleKeepExpanded,
     ToggleMagneticSnap,
     ToggleSystemHuds,
@@ -364,6 +365,7 @@ pub struct UiState {
     edge_reveal_until: Option<Instant>,
     lyrics_stage_hold_until: Option<Instant>,
     track_switch_hold_until: Option<Instant>,
+    pub top_strip_hovered: bool,
     pub spotify_liked_local: Option<bool>,
     was_spotify_track: bool,
     shuffle_local: Option<bool>,
@@ -527,6 +529,7 @@ impl UiState {
             edge_reveal_until: None,
             lyrics_stage_hold_until: None,
             track_switch_hold_until: None,
+            top_strip_hovered: false,
             spotify_liked_local: None,
             was_spotify_track: false,
             shuffle_local: None,
@@ -576,6 +579,40 @@ impl UiState {
                     .is_some_and(|h| h.is_spotify_web))
     }
 
+    pub fn is_auto_hide_tab_strip_mode(&self) -> bool {
+        self.config.auto_hide_edge && self.config.auto_hide_edge_mode != "always"
+    }
+
+    pub fn update_top_strip_cursor(
+        &mut self,
+        on_same_monitor: bool,
+        y_from_top_dip: f32,
+        in_capsule: bool,
+    ) {
+        if !self.is_auto_hide_tab_strip_mode() || self.expand_up {
+            if self.top_strip_hovered {
+                self.top_strip_hovered = false;
+                self.dirty = true;
+            }
+            return;
+        }
+        const ENTER_DIP: f32 = 48.0;
+        const EXIT_DIP: f32 = 58.0;
+        let next = if !on_same_monitor || y_from_top_dip < 0.0 {
+            false
+        } else if self.top_strip_hovered {
+            y_from_top_dip <= EXIT_DIP
+        } else if self.expanded || self.settings_open || in_capsule {
+            false
+        } else {
+            y_from_top_dip <= ENTER_DIP
+        };
+        if self.top_strip_hovered != next {
+            self.top_strip_hovered = next;
+            self.dirty = true;
+        }
+    }
+
     /// True when "Auto-Hide at Top Edge" is active and the Island should tuck into a slim edge lip
     /// directly, skipping the compact pill until expanded or woken by a HUD/notification.
     pub fn is_edge_tucked(&self) -> bool {
@@ -586,6 +623,7 @@ impl UiState {
             && !self.show_vol_hud()
             && !self.show_system_hud()
             && !self.show_notif_banner()
+            && (self.config.auto_hide_edge_mode == "always" || self.top_strip_hovered)
     }
 
     /// Interactive hover hit-box: widens along the top monitor edge while tucked AND bridges the
@@ -593,6 +631,17 @@ impl UiState {
     /// into a dead zone and oscillates open/closed!
     pub fn hover_hit_rect(&self) -> RectF {
         if self.config.auto_hide_edge && !self.expand_up {
+            if self.config.auto_hide_edge_mode != "always" {
+                if self.top_strip_hovered && !self.expanded && !self.settings_open {
+                    return RectF {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.0,
+                        h: 0.0,
+                    };
+                }
+                return self.capsule_rect;
+            }
             let s = self.config.scale.clamp(0.85, 1.25);
             let edge_min_w = (160.0 * s).min(CANVAS_W);
             let cap = self.capsule_rect;
@@ -876,6 +925,9 @@ impl UiState {
 
     pub fn set_anchor(&mut self, expand_up: bool, anchor_align: u8) {
         self.expand_up = expand_up;
+        if expand_up {
+            self.top_strip_hovered = false;
+        }
         self.anchor_align = anchor_align;
         self.cur_x = self.target_x(self.cur_w);
         self.capsule_rect = RectF {
@@ -2265,6 +2317,13 @@ impl UiState {
                 }
                 WidgetAction::ToggleAutoHideEdge => {
                     self.config.auto_hide_edge = !self.config.auto_hide_edge;
+                    self.top_strip_hovered = false;
+                    self.edge_reveal_until = None;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetAutoHideEdgeMode(mode) => {
+                    self.config.auto_hide_edge_mode = mode.to_string();
+                    self.top_strip_hovered = false;
                     self.edge_reveal_until = None;
                     effects.push(UiEffect::SaveConfig);
                 }
@@ -3711,7 +3770,7 @@ impl UiState {
         _base_w: u16,
         crisp: bool,
     ) {
-        if self.config.auto_hide_edge && !self.expand_up {
+        if self.is_edge_tucked() {
             return;
         }
         let s = self.config.scale.clamp(0.85, 1.25);
@@ -8534,6 +8593,37 @@ impl UiState {
                     crisp,
                 );
 
+                if auto_hide_edge {
+                    let hide_mode = self.config.auto_hide_edge_mode.clone();
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.auto_hide_mode_title,
+                        tr.auto_hide_mode_sub,
+                        &[
+                            (
+                                tr.auto_hide_tab_strip,
+                                hide_mode != "always",
+                                WidgetAction::SetAutoHideEdgeMode("tab-strip"),
+                            ),
+                            (
+                                tr.auto_hide_always,
+                                hide_mode == "always",
+                                WidgetAction::SetAutoHideEdgeMode("always"),
+                            ),
+                        ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
+
                 let keep_expanded = self.config.keep_expanded;
                 y = self.draw_toggle_row(
                     r,
@@ -10837,6 +10927,7 @@ mod tests {
     fn auto_hide_edge_tucks_to_slim_lip_and_widens_hover_trigger() {
         let cfg = AppConfig {
             auto_hide_edge: true,
+            auto_hide_edge_mode: "always".to_string(),
             ..Default::default()
         };
         let hw = HardwareProfile {
@@ -10887,6 +10978,7 @@ mod tests {
     fn auto_hide_edge_skips_idle_rustamic_pill() {
         let cfg = AppConfig {
             auto_hide_edge: true,
+            auto_hide_edge_mode: "always".to_string(),
             instant_collapse: true,
             show_clock: false,
             show_battery: false,
@@ -11393,5 +11485,56 @@ mod tests {
         });
         let _ = ui.on_mouse_down(45.0, 130.0);
         assert!(ui.notif_history.is_empty());
+    }
+
+    #[test]
+    fn auto_hide_tab_strip_keeps_lyrics_visible_and_tucks_only_on_top_strip() {
+        let cfg = AppConfig {
+            auto_hide_edge: true,
+            show_lyrics: true,
+            lyrics_idle_lines: 1,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.set_anchor(false, 1);
+        ui.media.has_session = true;
+        ui.media.is_playing = true;
+        ui.media.title = "Song".to_string();
+        ui.media.artist = "Artist".to_string();
+        ui.lyrics.track_key = "Song|Artist".to_string();
+        ui.lyrics.status = LyricStatus::Ready;
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 1.0,
+            text: "Visible lyric line".to_string(),
+        });
+        ui.lyric_is_real = true;
+
+        ui.update_top_strip_cursor(true, 300.0, false);
+        assert!(!ui.is_edge_tucked());
+        assert!(ui.target_size().1 > 20.0);
+        assert!(ui.hover_hit_rect().w > 0.0);
+
+        ui.update_top_strip_cursor(true, 20.0, false);
+        assert!(ui.is_edge_tucked());
+        assert!((ui.target_size().1 - 4.5).abs() < 0.01);
+        assert_eq!(ui.hover_hit_rect().w, 0.0);
+
+        ui.update_top_strip_cursor(true, 30.0, true);
+        assert!(ui.is_edge_tucked());
+
+        ui.update_top_strip_cursor(true, 120.0, false);
+        assert!(!ui.is_edge_tucked());
+        assert!(ui.target_size().1 > 20.0);
+
+        ui.update_top_strip_cursor(true, 28.0, true);
+        assert!(!ui.is_edge_tucked());
     }
 }
