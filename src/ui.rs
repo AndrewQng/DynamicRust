@@ -70,6 +70,7 @@ pub enum FieldId {
     NotifDuration,
     IslandScale,
     SpotifyClientId,
+    StreamUrl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -146,6 +147,11 @@ pub enum WidgetAction {
     FocusReset,
     FocusSetMinutes(u32),
     FocusAdjustMinutes(i32),
+    ToggleBgPlayer,
+    BgPlayInput,
+    BgPasteAndPlay,
+    BgPlayRecent(usize),
+    BgStop,
     ShelfOpenFile(usize),
     ShelfDragFile(usize),
     ShelfRemoveFile(usize),
@@ -206,6 +212,11 @@ pub enum UiEffect {
     SpotifyConnect,
     SpotifyDisconnect,
     FocusTimerCompleted,
+    BgPlayUrl(String),
+    BgPasteAndPlay,
+    BgStop,
+    BgTogglePlay,
+    BgSeek(f64),
 }
 
 #[derive(Default)]
@@ -342,6 +353,11 @@ pub struct UiState {
     pub spotify_connected: bool,
     spotify_uri_copied_until: Option<Instant>,
     edge_reveal_until: Option<Instant>,
+    pub bg_player_open: bool,
+    pub bg_active: bool,
+    pub bg_loading: bool,
+    pub bg_error: Option<String>,
+    pub bg_url_draft: String,
     pub spotify_liked_local: Option<bool>,
     was_spotify_track: bool,
     shuffle_local: Option<bool>,
@@ -498,6 +514,11 @@ impl UiState {
             spotify_connected: crate::spotify_auth::is_connected(),
             spotify_uri_copied_until: None,
             edge_reveal_until: None,
+            bg_player_open: false,
+            bg_active: false,
+            bg_loading: false,
+            bg_error: None,
+            bg_url_draft: String::new(),
             spotify_liked_local: None,
             was_spotify_track: false,
             shuffle_local: None,
@@ -932,6 +953,43 @@ impl UiState {
         self.dirty = true;
     }
 
+    pub fn on_bg_player_update(&mut self, st: &crate::bg_player::BgPlayerState) {
+        self.bg_active = st.active;
+        self.bg_loading = st.loading;
+        self.bg_error = st.error_msg.clone();
+        if !st.url.is_empty() {
+            self.bg_url_draft = st.url.clone();
+        }
+        if st.active {
+            self.on_media_update(st.to_media_info());
+        }
+        self.dirty = true;
+    }
+
+    pub fn submit_bg_url(&mut self, raw: &str, effects: &mut Vec<UiEffect>) {
+        match crate::bg_player::validate_stream_url(raw) {
+            Ok(valid) => {
+                self.bg_url_draft = valid.url.clone();
+                self.bg_error = None;
+                self.bg_loading = true;
+                self.config
+                    .recent_stream_urls
+                    .retain(|u| !u.eq_ignore_ascii_case(&valid.url));
+                self.config.recent_stream_urls.insert(0, valid.url.clone());
+                if self.config.recent_stream_urls.len() > 6 {
+                    self.config.recent_stream_urls.truncate(6);
+                }
+                effects.push(UiEffect::SaveConfig);
+                effects.push(UiEffect::BgPlayUrl(valid.url));
+            }
+            Err(_) => {
+                let tr = i18n::tr(Lang::from_code(&self.config.language));
+                self.bg_error = Some(tr.bg_stream_invalid.to_string());
+            }
+        }
+        self.dirty = true;
+    }
+
     fn lyric_fallback_text(&self) -> String {
         let title = self.media.title.trim();
         format!("\u{266A}  {title}")
@@ -1051,6 +1109,14 @@ impl UiState {
                     let picker_extra = if self.audio_picker_open {
                         let count = self.audio_devices.len().clamp(1, 5) as f32;
                         34.0 + count * 34.0 + 10.0
+                    } else if self.bg_player_open {
+                        let recents = self.config.recent_stream_urls.len().min(3) as f32;
+                        let err_h = if self.bg_loading || self.bg_error.is_some() {
+                            18.0
+                        } else {
+                            0.0
+                        };
+                        72.0 + err_h + recents * 26.0
                     } else {
                         0.0
                     };
@@ -1470,6 +1536,7 @@ impl UiState {
                 {
                     self.expanded = false;
                     self.audio_picker_open = false;
+                    self.bg_player_open = false;
                     self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
                     self.dirty = true;
                 }
@@ -1865,7 +1932,11 @@ impl UiState {
             match action {
                 WidgetAction::MediaPrev => effects.push(UiEffect::MediaCmd(MediaCommand::Previous)),
                 WidgetAction::MediaToggle => {
-                    effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay))
+                    if self.bg_active {
+                        effects.push(UiEffect::BgTogglePlay);
+                    } else {
+                        effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay));
+                    }
                 }
                 WidgetAction::MediaNext => effects.push(UiEffect::MediaCmd(MediaCommand::Next)),
                 WidgetAction::MediaShuffle => {
@@ -1900,10 +1971,41 @@ impl UiState {
                 WidgetAction::ToggleMute => effects.push(UiEffect::ToggleMute),
                 WidgetAction::ToggleAudioPicker => {
                     self.audio_picker_open = !self.audio_picker_open;
+                    if self.audio_picker_open {
+                        self.bg_player_open = false;
+                    }
                     self.picker_scroll_y = 0.0;
                     if self.audio_picker_open {
                         effects.push(UiEffect::RefreshAudioDevices);
                     }
+                }
+                WidgetAction::ToggleBgPlayer => {
+                    self.bg_player_open = !self.bg_player_open;
+                    if self.bg_player_open {
+                        self.audio_picker_open = false;
+                    }
+                }
+                WidgetAction::BgPlayInput => {
+                    let raw = if self.focused_field == Some(FieldId::StreamUrl) {
+                        self.edit_buffer.clone()
+                    } else {
+                        self.bg_url_draft.clone()
+                    };
+                    self.submit_bg_url(&raw, &mut effects);
+                }
+                WidgetAction::BgPasteAndPlay => {
+                    effects.push(UiEffect::BgPasteAndPlay);
+                }
+                WidgetAction::BgPlayRecent(idx) => {
+                    if let Some(url) = self.config.recent_stream_urls.get(idx).cloned() {
+                        self.submit_bg_url(&url, &mut effects);
+                    }
+                }
+                WidgetAction::BgStop => {
+                    self.bg_active = false;
+                    self.bg_loading = false;
+                    self.bg_error = None;
+                    effects.push(UiEffect::BgStop);
                 }
                 WidgetAction::SelectAudioDevice(id) => {
                     for d in &mut self.audio_devices {
@@ -2114,6 +2216,7 @@ impl UiState {
                 }
                 WidgetAction::SelectExpandedPanel(panel) => {
                     self.audio_picker_open = false;
+                    self.bg_player_open = false;
                     self.expanded_panel = panel;
                 }
                 WidgetAction::FocusToggleRun => {
@@ -2394,6 +2497,9 @@ impl UiState {
         }
         let allowed = match field {
             FieldId::SpotifyClientId => ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64,
+            FieldId::StreamUrl => {
+                ch.is_ascii_graphic() && !matches!(ch, '"' | '\'' | '`') && self.edit_buffer.len() < 512
+            }
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -2419,6 +2525,11 @@ impl UiState {
             let ok = match field {
                 FieldId::SpotifyClientId => {
                     ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64
+                }
+                FieldId::StreamUrl => {
+                    ch.is_ascii_graphic()
+                        && !matches!(ch, '"' | '\'' | '`')
+                        && self.edit_buffer.len() < 512
                 }
                 FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                     (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
@@ -2466,7 +2577,11 @@ impl UiState {
                     if is_release {
                         self.seek_hold_until =
                             Some(Instant::now() + std::time::Duration::from_millis(1200));
-                        effects.push(UiEffect::MediaCmd(MediaCommand::Seek(target)));
+                        if self.bg_active {
+                            effects.push(UiEffect::BgSeek(target));
+                        } else {
+                            effects.push(UiEffect::MediaCmd(MediaCommand::Seek(target)));
+                        }
                     }
                 }
             }
@@ -2564,6 +2679,7 @@ impl UiState {
                 .to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
             FieldId::SpotifyClientId => self.config.spotify_client_id.clone(),
+            FieldId::StreamUrl => self.bg_url_draft.clone(),
         }
     }
 
@@ -2679,6 +2795,13 @@ impl UiState {
             }
             FieldId::SpotifyClientId => {
                 self.config.spotify_client_id = raw;
+            }
+            FieldId::StreamUrl => {
+                self.bg_url_draft = raw.clone();
+                changed = false;
+                if !raw.is_empty() {
+                    self.submit_bg_url(&raw, effects);
+                }
             }
         }
         if changed {
@@ -4651,6 +4774,39 @@ impl UiState {
             w: 27.0,
             h: 27.0,
         };
+        if self.expanded_panel == ExpandedPanel::Media {
+            let url_rect = RectF {
+                x: pin_rect.x - 32.0,
+                y: art_y - 2.0,
+                w: 27.0,
+                h: 27.0,
+            };
+            let url_active = self.bg_player_open || self.bg_active || self.bg_loading;
+            let url_hov = url_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                url_rect.x + 13.5,
+                url_rect.y + 13.5,
+                13.5,
+                url_hov,
+                url_active,
+                false,
+                accent,
+            );
+            draw_link_icon(
+                r,
+                url_rect.x + 13.5,
+                url_rect.y + 13.5,
+                if url_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: url_rect,
+                action: WidgetAction::ToggleBgPlayer,
+            });
+        }
 
         let pin_active = self.config.keep_expanded;
         let pin_hov = pin_rect.contains(self.mouse_x, self.mouse_y);
@@ -6398,6 +6554,270 @@ impl UiState {
                 }
             }
             r.pop_rect_clip();
+        } else if self.bg_player_open && picker_avail > 48.0 {
+            let bw = (cw - pad_x - pad_r).max(120.0);
+            let bx = cx + pad_x;
+            r.fill_rounded_rect(bx, picker_top, bw, 1.0, 0.5, Rgba::new(1.0, 1.0, 1.0, 0.16));
+            r.draw_text(
+                &tr.bg_stream_title.to_uppercase(),
+                bx,
+                picker_top + 5.0,
+                (bw - 56.0).max(80.0),
+                16.0,
+                family,
+                9.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.60),
+                TextAlign::Left,
+                crisp,
+            );
+            if self.bg_active || self.bg_loading {
+                let stop_rect = RectF {
+                    x: bx + bw - 48.0,
+                    y: picker_top + 4.0,
+                    w: 48.0,
+                    h: 18.0,
+                };
+                let hov = stop_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    stop_rect.x,
+                    stop_rect.y,
+                    stop_rect.w,
+                    stop_rect.h,
+                    9.0,
+                    hov,
+                    true,
+                    Rgba::u8(248, 113, 113, 1.0),
+                );
+                r.draw_text(
+                    tr.bg_stream_stop,
+                    stop_rect.x,
+                    stop_rect.y,
+                    stop_rect.w,
+                    stop_rect.h,
+                    family,
+                    9.2 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: stop_rect,
+                    action: WidgetAction::BgStop,
+                });
+            }
+
+            let row_y = picker_top + 26.0;
+            let play_w = 46.0;
+            let paste_w = 50.0;
+            let input_w = (bw - play_w - paste_w - 10.0).max(80.0);
+            let input_rect = RectF {
+                x: bx,
+                y: row_y,
+                w: input_w,
+                h: 26.0,
+            };
+            let focused = self.focused_field == Some(FieldId::StreamUrl);
+            r.fill_rounded_rect(
+                input_rect.x,
+                input_rect.y,
+                input_rect.w,
+                input_rect.h,
+                8.0,
+                Rgba::new(0.0, 0.0, 0.0, if focused { 0.44 } else { 0.28 }),
+            );
+            r.draw_rounded_rect(
+                input_rect.x,
+                input_rect.y,
+                input_rect.w,
+                input_rect.h,
+                8.0,
+                if focused { 1.2 } else { 0.8 },
+                if focused {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.18)
+                },
+            );
+            let disp = if focused {
+                format!("{}|", self.edit_buffer)
+            } else if self.bg_url_draft.is_empty() {
+                tr.bg_stream_placeholder.to_string()
+            } else {
+                self.bg_url_draft.clone()
+            };
+            r.draw_text(
+                &disp,
+                input_rect.x + 8.0,
+                input_rect.y,
+                (input_rect.w - 14.0).max(40.0),
+                input_rect.h,
+                family,
+                10.0 * fscale,
+                500,
+                if !focused && self.bg_url_draft.is_empty() {
+                    Rgba::new(1.0, 1.0, 1.0, 0.42)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+                TextAlign::Left,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: input_rect,
+                action: WidgetAction::FocusField(FieldId::StreamUrl),
+            });
+
+            let paste_rect = RectF {
+                x: input_rect.x + input_rect.w + 5.0,
+                y: row_y,
+                w: paste_w,
+                h: 26.0,
+            };
+            let paste_hov = paste_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                paste_rect.x,
+                paste_rect.y,
+                paste_rect.w,
+                paste_rect.h,
+                8.0,
+                paste_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                tr.bg_stream_paste,
+                paste_rect.x,
+                paste_rect.y,
+                paste_rect.w,
+                paste_rect.h,
+                family,
+                9.8 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.92),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: paste_rect,
+                action: WidgetAction::BgPasteAndPlay,
+            });
+
+            let play_rect = RectF {
+                x: paste_rect.x + paste_rect.w + 5.0,
+                y: row_y,
+                w: play_w,
+                h: 26.0,
+            };
+            let play_hov = play_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                play_rect.x,
+                play_rect.y,
+                play_rect.w,
+                play_rect.h,
+                8.0,
+                play_hov,
+                true,
+                accent,
+            );
+            r.draw_text(
+                tr.bg_stream_play,
+                play_rect.x,
+                play_rect.y,
+                play_rect.w,
+                play_rect.h,
+                family,
+                9.8 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.98),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: play_rect,
+                action: WidgetAction::BgPlayInput,
+            });
+
+            let mut cur_y = row_y + 30.0;
+            if self.bg_loading {
+                r.draw_text(
+                    tr.bg_stream_loading,
+                    bx,
+                    cur_y,
+                    bw,
+                    16.0,
+                    family,
+                    9.5 * fscale,
+                    600,
+                    accent,
+                    TextAlign::Left,
+                    crisp,
+                );
+                cur_y += 18.0;
+            } else if let Some(ref err) = self.bg_error {
+                r.draw_text(
+                    err,
+                    bx,
+                    cur_y,
+                    bw,
+                    16.0,
+                    family,
+                    9.2 * fscale,
+                    600,
+                    Rgba::u8(248, 113, 113, 0.95),
+                    TextAlign::Left,
+                    crisp,
+                );
+                cur_y += 18.0;
+            }
+
+            let recent_count = self.config.recent_stream_urls.len().min(3);
+            for i in 0..recent_count {
+                let r_rect = RectF {
+                    x: bx,
+                    y: cur_y,
+                    w: bw,
+                    h: 22.0,
+                };
+                if r_rect.y + r_rect.h > cy + ch - 6.0 {
+                    break;
+                }
+                let hov = r_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    r_rect.x,
+                    r_rect.y,
+                    r_rect.w,
+                    r_rect.h,
+                    7.0,
+                    hov,
+                    false,
+                    accent,
+                );
+                let url = &self.config.recent_stream_urls[i];
+                let short = url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .trim_start_matches("www.");
+                r.draw_text(
+                    short,
+                    r_rect.x + 8.0,
+                    r_rect.y,
+                    (r_rect.w - 16.0).max(40.0),
+                    r_rect.h,
+                    family,
+                    9.2 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.80),
+                    TextAlign::Left,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: r_rect,
+                    action: WidgetAction::BgPlayRecent(i),
+                });
+                cur_y += 26.0;
+            }
         }
         draw_page_dots(r, &mut self.widgets, ExpandedPanel::Media);
     }
@@ -9045,6 +9465,12 @@ fn draw_skip_icon(r: &NativeRenderer, cx: f32, cy: f32, forward: bool, color: Rg
         r.fill_rounded_rect(cx - 5.4, cy - 5.0, 2.2, 10.0, 1.0, color);
         r.fill_triangle((cx + 5.5, cy - 5.0), (cx + 5.5, cy + 5.0), (cx - 2.5, cy), color);
     }
+}
+
+fn draw_link_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_rounded_rect(cx - 6.5, cy - 2.6, 7.0, 5.2, 2.6, 1.5, color);
+    r.draw_rounded_rect(cx - 0.5, cy - 2.6, 7.0, 5.2, 2.6, 1.5, color);
+    r.draw_line(cx - 2.2, cy, cx + 2.2, cy, 1.5, color);
 }
 
 fn draw_volume_icon(r: &NativeRenderer, cx: f32, cy: f32, muted: bool, color: Rgba) {

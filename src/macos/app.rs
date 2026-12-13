@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 enum AppEvent {
     MediaUpdated,
     LyricsUpdated,
+    BgPlayerUpdated,
     VolumeUpdated(bool),
     AudioDevicesUpdated,
     StatsUpdated,
@@ -84,6 +85,7 @@ struct MacApp {
     perf: PerfState,
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
+    bg_player: crate::bg_player::BgPlayerController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
@@ -581,6 +583,9 @@ impl MacApp {
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
                 AppEvent::MediaUpdated => {
+                    if self.ui.bg_active {
+                        continue;
+                    }
                     if let Ok(info) = self.media_ctrl.latest.lock() {
                         self.ui.on_media_update(info.clone());
                     }
@@ -589,6 +594,21 @@ impl MacApp {
                 AppEvent::LyricsUpdated => {
                     if let Ok(lyr) = self.lyrics_ctrl.latest.lock() {
                         self.ui.on_lyrics_update(lyr.clone());
+                    }
+                }
+                AppEvent::BgPlayerUpdated => {
+                    let st = self.bg_player.latest.lock().ok().map(|g| g.clone());
+                    if let Some(st) = st {
+                        let was_active = self.ui.bg_active;
+                        self.ui.on_bg_player_update(&st);
+                        if st.active {
+                            self.sync_lyrics_request();
+                        } else if was_active && !st.loading {
+                            if let Ok(m) = self.media_ctrl.latest.lock() {
+                                self.ui.on_media_update(m.clone());
+                            }
+                            self.sync_lyrics_request();
+                        }
                     }
                 }
                 AppEvent::VolumeUpdated(silent) => {
@@ -814,10 +834,39 @@ impl MacApp {
                     self.ui.dirty = true;
                 }
                 UiEffect::FocusTimerCompleted => {
-                    if self.ui.media.is_playing {
+                    if self.ui.bg_active {
+                        self.bg_player.pause();
+                    } else if self.ui.media.is_playing {
                         self.media_ctrl.send(MediaCommand::Pause);
                     }
                     crate::audio::play_focus_complete_chime();
+                }
+                UiEffect::BgPlayUrl(url) => {
+                    self.bg_player.play_url(url);
+                }
+                UiEffect::BgPasteAndPlay => {
+                    let text = std::process::Command::new("pbpaste")
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let mut next_fx = Vec::new();
+                    self.ui.submit_bg_url(&text, &mut next_fx);
+                    self.apply_effects(next_fx);
+                }
+                UiEffect::BgStop => {
+                    self.bg_player.stop();
+                    if let Ok(m) = self.media_ctrl.latest.lock() {
+                        self.ui.on_media_update(m.clone());
+                    }
+                    self.sync_lyrics_request();
+                }
+                UiEffect::BgTogglePlay => {
+                    self.bg_player.toggle_play();
+                }
+                UiEffect::BgSeek(secs) => {
+                    self.bg_player.seek(secs);
                 }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)
@@ -1119,6 +1168,9 @@ pub fn run() {
     let lyrics_ctrl = lyrics::start_lyrics_service(make_wake(ev_tx.clone(), || {
         AppEvent::LyricsUpdated
     }));
+    let bg_player = crate::bg_player::start_bg_player_service(make_wake(ev_tx.clone(), || {
+        AppEvent::BgPlayerUpdated
+    }));
     let notif_ctrl = notifications::start_notification_service(
         make_wake(ev_tx.clone(), || AppEvent::NotifUpdated),
         cfg.show_notifications,
@@ -1160,6 +1212,7 @@ pub fn run() {
         perf,
         media_ctrl,
         lyrics_ctrl,
+        bg_player,
         notif_ctrl,
         sys_ctrl,
         volume_latest,

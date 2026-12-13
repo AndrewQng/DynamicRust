@@ -94,6 +94,7 @@ pub struct AppConfig {
     pub language: String,           // "en" | "vi" | "zh"
     pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
     pub focus_default_mins: u32,   // 1..=180 custom Pomodoro focus duration (minutes)
+    pub recent_stream_urls: Vec<String>, // recent background YouTube/SoundCloud URLs (max 6)
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -177,6 +178,7 @@ impl Default for AppConfig {
             language: "en".to_string(),
             spotify_client_id: String::new(),
             focus_default_mins: 25,
+            recent_stream_urls: Vec::new(),
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),

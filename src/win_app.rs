@@ -75,6 +75,7 @@ const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
+const WM_APP_BG_PLAYER: u32 = WM_APP + 14;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -368,6 +369,7 @@ struct AppContext {
     perf: PerfState,
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
+    bg_player: crate::bg_player::BgPlayerController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
@@ -1351,10 +1353,59 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.ui.dirty = true;
             }
             UiEffect::FocusTimerCompleted => {
-                if ctx.ui.media.is_playing {
+                if ctx.ui.bg_active {
+                    ctx.bg_player.pause();
+                } else if ctx.ui.media.is_playing {
                     ctx.media_ctrl.send(MediaCommand::Pause);
                 }
                 crate::audio::play_focus_complete_chime();
+            }
+            UiEffect::BgPlayUrl(url) => {
+                ctx.bg_player.play_url(url);
+            }
+            UiEffect::BgPasteAndPlay => {
+                let mut clip_text = String::new();
+                unsafe {
+                    use windows::Win32::System::DataExchange::{
+                        CloseClipboard, GetClipboardData, OpenClipboard,
+                    };
+                    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+                    if OpenClipboard(ctx.hwnd).is_ok() {
+                        if let Ok(handle) = GetClipboardData(13) {
+                            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+                            let ptr = GlobalLock(hmem) as *const u16;
+                            if !ptr.is_null() {
+                                let mut len = 0usize;
+                                while len < 512 && *ptr.add(len) != 0 {
+                                    len += 1;
+                                }
+                                clip_text = String::from_utf16_lossy(std::slice::from_raw_parts(
+                                    ptr, len,
+                                ));
+                                let _ = GlobalUnlock(hmem);
+                            }
+                        }
+                        let _ = CloseClipboard();
+                    }
+                }
+                let mut next_fx = Vec::new();
+                ctx.ui.submit_bg_url(&clip_text, &mut next_fx);
+                apply_effects(ctx, next_fx);
+            }
+            UiEffect::BgStop => {
+                ctx.bg_player.stop();
+                if let Ok(m) = ctx.media_ctrl.latest.lock() {
+                    let info = m.clone();
+                    drop(m);
+                    ctx.ui.on_media_update(info);
+                }
+                sync_lyrics_request(ctx);
+            }
+            UiEffect::BgTogglePlay => {
+                ctx.bg_player.toggle_play();
+            }
+            UiEffect::BgSeek(secs) => {
+                ctx.bg_player.seek(secs);
             }
         }
     }
@@ -1632,6 +1683,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_MEDIA => {
             with_ctx(|ctx| {
+                if ctx.ui.bg_active {
+                    return;
+                }
                 let next_info = ctx.media_ctrl.latest.lock().ok().map(|mut m| {
                     let mut info = m.clone();
                     // Consume raw bytes immediately so `latest` holds ZERO compressed image RAM!
@@ -1655,6 +1709,27 @@ unsafe extern "system" fn wnd_proc(
                     let data = lyr.clone();
                     drop(lyr);
                     ctx.ui.on_lyrics_update(data);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_BG_PLAYER => {
+            with_ctx(|ctx| {
+                let st = ctx.bg_player.latest.lock().ok().map(|g| g.clone());
+                if let Some(st) = st {
+                    let was_active = ctx.ui.bg_active;
+                    ctx.ui.on_bg_player_update(&st);
+                    if st.active {
+                        sync_lyrics_request(ctx);
+                    } else if was_active && !st.loading {
+                        if let Ok(m) = ctx.media_ctrl.latest.lock() {
+                            let info = m.clone();
+                            drop(m);
+                            ctx.ui.on_media_update(info);
+                        }
+                        sync_lyrics_request(ctx);
+                    }
+                    sync_timers(ctx);
                 }
             });
             LRESULT(0)
@@ -2209,6 +2284,7 @@ pub fn run() {
     let media_ctrl =
         media::start_media_service(hwnd_raw, WM_APP_MEDIA, initial_cfg.web_browsing_mode);
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
+    let bg_player = crate::bg_player::start_bg_player_service(hwnd_raw, WM_APP_BG_PLAYER);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,
         WM_APP_NOTIFICATION,
@@ -2259,6 +2335,7 @@ pub fn run() {
                 media_ctrl
             },
             lyrics_ctrl,
+            bg_player,
             notif_ctrl,
             sys_ctrl,
             volume_latest,
