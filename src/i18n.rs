@@ -72,6 +72,10 @@ pub struct Strings {
     pub shadow_title: &'static str,
     pub ambient_title: &'static str,
     pub ambient_sub: &'static str,
+    pub title_marquee_title: &'static str,
+    pub title_marquee_sub: &'static str,
+    pub show_app_badge_title: &'static str,
+    pub show_app_badge_sub: &'static str,
     pub accent_title: &'static str,
     pub accent_sub: &'static str,
 
@@ -241,6 +245,10 @@ const EN: Strings = Strings {
     shadow_title: "Soft Drop Shadow",
     ambient_title: "Ambient Album Glow",
     ambient_sub: "Tint glass subtly from active media artwork",
+    title_marquee_title: "Scrolling Song Title",
+    title_marquee_sub: "Smoothly scroll long song titles and artists",
+    show_app_badge_title: "Show Media App Badge",
+    show_app_badge_sub: "Display player source label above controls",
     accent_title: "Accent Color",
     accent_sub: "Visualizer, slider & highlights",
 
@@ -407,6 +415,10 @@ const VI: Strings = Strings {
     shadow_title: "Đổ bóng mờ",
     ambient_title: "Ánh nền theo ảnh nhạc",
     ambient_sub: "Hòa màu & làm mờ ảnh bìa nhạc làm nền",
+    title_marquee_title: "Chạy chữ tên bài hát",
+    title_marquee_sub: "Cuộn ngang mượt khi tên bài hát hoặc ca sĩ dài",
+    show_app_badge_title: "Hiện nhãn ứng dụng nhạc",
+    show_app_badge_sub: "Hiển thị tên nguồn phát phía trên nút điều khiển",
     accent_title: "Màu chủ đạo",
     accent_sub: "Sóng nhạc, thanh trượt & điểm nhấn",
 
@@ -573,6 +585,10 @@ const ZH: Strings = Strings {
     shadow_title: "柔和阴影",
     ambient_title: "专辑封面氛围光",
     ambient_sub: "根据当前播放封面柔化背景光",
+    title_marquee_title: "歌名滚动显示",
+    title_marquee_sub: "歌曲名或歌手名过长时平滑横向滚动",
+    show_app_badge_title: "显示播放器标签",
+    show_app_badge_sub: "在控制栏上方显示当前播放源名称",
     accent_title: "主题强调色",
     accent_sub: "频谱、滑块与高亮颜色",
 
