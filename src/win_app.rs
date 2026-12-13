@@ -76,6 +76,7 @@ const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
+const WM_APP_WEATHER: u32 = WM_APP + 13;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -370,6 +371,7 @@ struct AppContext {
     perf: PerfState,
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
+    weather_ctrl: crate::widgets::WeatherController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
@@ -1109,12 +1111,39 @@ fn sync_lyrics_request(ctx: &mut AppContext) {
             None => std::borrow::Cow::Borrowed(&ctx.ui.media.app_name),
         };
         let source_hint = source_hint_owned.as_ref();
+        let bridge_vid = if ctx
+            .ui
+            .media
+            .browser_tab_hint
+            .as_ref()
+            .and_then(|h| h.video_id.as_deref())
+            .is_none()
+        {
+            let app_low = ctx.ui.media.app_name.to_ascii_lowercase();
+            let is_web_or_yt = app_low.contains("youtube")
+                || [
+                    "chrome", "edge", "brave", "firefox", "opera", "vivaldi", "cốc cốc", "coccoc",
+                    "zen", "arc",
+                ]
+                .iter()
+                .any(|b| app_low.contains(b));
+            if is_web_or_yt {
+                crate::browser_bridge::live_state()
+                    .filter(|st| st.source == "youtube" || st.source == "ytmusic")
+                    .and_then(|st| st.video_id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let video_id = ctx
             .ui
             .media
             .browser_tab_hint
             .as_ref()
-            .and_then(|h| h.video_id.as_deref());
+            .and_then(|h| h.video_id.as_deref())
+            .or(bridge_vid.as_deref());
         ctx.lyrics_ctrl.request(
             &ctx.ui.media.title,
             &ctx.ui.media.artist,
@@ -1406,6 +1435,10 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.media_ctrl.send(MediaCommand::Pause);
                 }
                 crate::audio::play_focus_complete_chime();
+            }
+            UiEffect::RefreshWeather { force } => {
+                ctx.weather_ctrl
+                    .request_refresh(&ctx.ui.config.weather_city, force);
             }
         }
     }
@@ -1706,6 +1739,16 @@ unsafe extern "system" fn wnd_proc(
                     let data = lyr.clone();
                     drop(lyr);
                     ctx.ui.on_lyrics_update(data);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_WEATHER => {
+            with_ctx(|ctx| {
+                if let Ok(wx) = ctx.weather_ctrl.latest.lock() {
+                    let data = wx.clone();
+                    drop(wx);
+                    ctx.ui.on_weather_update(data);
                 }
             });
             LRESULT(0)
@@ -2262,6 +2305,7 @@ pub fn run() {
     let media_ctrl =
         media::start_media_service(hwnd_raw, WM_APP_MEDIA, initial_cfg.web_browsing_mode);
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
+    let weather_ctrl = crate::widgets::start_weather_service(hwnd_raw, WM_APP_WEATHER);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,
         WM_APP_NOTIFICATION,
@@ -2313,6 +2357,7 @@ pub fn run() {
                 media_ctrl
             },
             lyrics_ctrl,
+            weather_ctrl,
             notif_ctrl,
             sys_ctrl,
             volume_latest,

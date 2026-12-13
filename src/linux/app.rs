@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 enum AppEvent {
     MediaUpdated,
     LyricsUpdated,
+    WeatherUpdated,
     VolumeUpdated(bool),
     AudioDevicesUpdated,
     StatsUpdated,
@@ -155,6 +156,7 @@ struct CoreRuntime {
     perf: PerfState,
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
+    weather_ctrl: crate::widgets::WeatherController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     audio_cmd: AudioCommander,
@@ -206,6 +208,9 @@ impl CoreRuntime {
         );
         let lyrics_ctrl = lyrics::start_lyrics_service(make_wake(ev_tx.clone(), || {
             AppEvent::LyricsUpdated
+        }));
+        let weather_ctrl = crate::widgets::start_weather_service(make_wake(ev_tx.clone(), || {
+            AppEvent::WeatherUpdated
         }));
         let notif_ctrl = notifications::start_notification_service(
             make_wake(ev_tx.clone(), || AppEvent::NotifUpdated),
@@ -259,6 +264,7 @@ impl CoreRuntime {
             perf,
             media_ctrl,
             lyrics_ctrl,
+            weather_ctrl,
             notif_ctrl,
             sys_ctrl,
             audio_cmd,
@@ -303,6 +309,13 @@ impl CoreRuntime {
                         let data = lyr.clone();
                         drop(lyr);
                         self.ui.on_lyrics_update(data);
+                    }
+                }
+                AppEvent::WeatherUpdated => {
+                    if let Ok(wx) = self.weather_ctrl.latest.lock() {
+                        let data = wx.clone();
+                        drop(wx);
+                        self.ui.on_weather_update(data);
                     }
                 }
                 AppEvent::VolumeUpdated(silent) => {
@@ -401,12 +414,36 @@ impl CoreRuntime {
                 .map(|h| h.tab_title.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.ui.media.app_name);
+            let bridge_vid = if self
+                .ui
+                .media
+                .browser_tab_hint
+                .as_ref()
+                .and_then(|h| h.video_id.as_deref())
+                .is_none()
+            {
+                let app_low = self.ui.media.app_name.to_ascii_lowercase();
+                let is_web_or_yt = app_low.contains("youtube")
+                    || ["chrome", "chromium", "edge", "brave", "firefox", "opera", "vivaldi", "zen"]
+                        .iter()
+                        .any(|b| app_low.contains(b));
+                if is_web_or_yt {
+                    crate::browser_bridge::live_state()
+                        .filter(|st| st.source == "youtube" || st.source == "ytmusic")
+                        .and_then(|st| st.video_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let video_id = self
                 .ui
                 .media
                 .browser_tab_hint
                 .as_ref()
-                .and_then(|h| h.video_id.as_deref());
+                .and_then(|h| h.video_id.as_deref())
+                .or(bridge_vid.as_deref());
             self.lyrics_ctrl.request(
                 &self.ui.media.title,
                 &self.ui.media.artist,
@@ -555,6 +592,10 @@ impl CoreRuntime {
                         self.media_ctrl.send(MediaCommand::Pause);
                     }
                     crate::audio::play_focus_complete_chime();
+                }
+                UiEffect::RefreshWeather { force } => {
+                    self.weather_ctrl
+                        .request_refresh(&self.ui.config.weather_city, force);
                 }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)

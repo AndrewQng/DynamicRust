@@ -39,6 +39,8 @@ pub struct BrowserMediaState {
     pub can_repeat: bool,
     #[serde(default)]
     pub can_like: bool,
+    #[serde(default)]
+    pub video_id: Option<String>,
 }
 
 struct BridgeState {

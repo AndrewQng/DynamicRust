@@ -98,6 +98,8 @@ pub struct AppConfig {
     pub language: String,           // "en" | "vi" | "zh"
     pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
     pub focus_default_mins: u32,   // 1..=180 custom Pomodoro focus duration (minutes)
+    pub weather_city: String,      // optional city name for Weather widget (empty = Auto by IP)
+    pub weather_fahrenheit: bool,  // display temperatures in °F instead of °C
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -185,6 +187,8 @@ impl Default for AppConfig {
             language: "en".to_string(),
             spotify_client_id: String::new(),
             focus_default_mins: 25,
+            weather_city: String::new(),
+            weather_fahrenheit: false,
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),

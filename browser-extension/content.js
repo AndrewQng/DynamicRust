@@ -174,6 +174,23 @@
     };
   }
 
+  function getYtVideoId() {
+    try {
+      const sp = new URLSearchParams(location.search);
+      const v = sp.get('v');
+      if (v && /^[A-Za-z0-9_-]{11}$/.test(v)) return v;
+      const link = document.querySelector(
+        'ytmusic-player-bar a.ytp-title-link[href*="watch?v="], a.ytp-title-link[href*="watch?v="], ytmusic-player-bar a[href*="watch?v="]'
+      );
+      if (link && link.href) {
+        const u = new URL(link.href, location.origin);
+        const lv = u.searchParams.get('v');
+        if (lv && /^[A-Za-z0-9_-]{11}$/.test(lv)) return lv;
+      }
+    } catch {}
+    return null;
+  }
+
   function readSiteState() {
     if (host.includes('open.spotify.com')) return getSpotifyState();
     if (host.includes('music.youtube.com')) return getYtmState();
@@ -195,6 +212,7 @@
       can_shuffle: raw.can_shuffle,
       can_repeat: raw.can_repeat,
       can_like: raw.can_like,
+      video_id: (raw.source === 'youtube' || raw.source === 'ytmusic') ? getYtVideoId() : null,
     };
     const json = JSON.stringify(payload);
     if (!force && json === lastJson) return;
