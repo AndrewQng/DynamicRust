@@ -1284,13 +1284,23 @@ impl UiState {
                 let rate = self.media.effective_rate();
                 let elapsed = now.duration_since(self.last_pos_tick).as_secs_f64();
                 let est_pos = self.estimate_pos_at(now, elapsed, rate);
+                let clock_pos = if let Some((anchor_pos, anchor_at)) = self.smtc_anchor {
+                    let t = anchor_pos + now.saturating_duration_since(anchor_at).as_secs_f64() * rate;
+                    if self.media.duration_secs > 0.0 {
+                        t.clamp(0.0, self.media.duration_secs)
+                    } else {
+                        t.max(0.0)
+                    }
+                } else {
+                    est_pos
+                };
                 let (cur_at_est, next_t) = self.lyrics.line_at(est_pos, offset);
                 let est_idx = cur_at_est.map(|(i, _)| i);
                 if est_idx != self.lyric_line_idx {
                     // Line boundary already crossed -> trigger immediate deadline_due wakeup!
                     consider(Some(now));
                 } else if let Some(nt) = next_t {
-                    let delta = (nt - est_pos) / rate;
+                    let delta = (nt - clock_pos) / rate;
                     if delta <= 0.002 {
                         consider(Some(now));
                     } else {
