@@ -77,6 +77,7 @@ const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
 const WM_APP_WEATHER: u32 = WM_APP + 13;
+const WM_APP_BG_PLAYER: u32 = WM_APP + 14;
 const WM_APP_SEARCH: u32 = WM_APP + 15;
 const WM_IME_SETCONTEXT: u32 = 0x0281;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
@@ -377,6 +378,7 @@ struct AppContext {
     lyrics_ctrl: LyricsController,
     search_ctrl: crate::search::MusicSearchController,
     weather_ctrl: crate::widgets::WeatherController,
+    bg_player: crate::bg_player::BgPlayerController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
@@ -1485,6 +1487,55 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.weather_ctrl
                     .request_refresh(&ctx.ui.config.weather_city, force);
             }
+            UiEffect::BgPlayUrl(url) => {
+                ctx.bg_player.play_url(url);
+            }
+            UiEffect::BgPasteAndPlay => {
+                let text = unsafe {
+                    use windows::Win32::System::DataExchange::{
+                        CloseClipboard, GetClipboardData, OpenClipboard,
+                    };
+                    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+                    let mut out = None;
+                    if OpenClipboard(ctx.hwnd).is_ok() {
+                        if let Ok(handle) = GetClipboardData(13) {
+                            let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+                            let ptr = GlobalLock(hmem) as *const u16;
+                            if !ptr.is_null() {
+                                let mut len = 0usize;
+                                while len < 512 && *ptr.add(len) != 0 {
+                                    len += 1;
+                                }
+                                let slice = std::slice::from_raw_parts(ptr, len);
+                                out = Some(String::from_utf16_lossy(slice));
+                                let _ = GlobalUnlock(hmem);
+                            }
+                        }
+                        let _ = CloseClipboard();
+                    }
+                    out
+                };
+                if let Some(text) = text {
+                    let mut next_fx = Vec::new();
+                    ctx.ui.submit_bg_url(&text, &mut next_fx);
+                    apply_effects(ctx, next_fx);
+                }
+            }
+            UiEffect::BgStop => {
+                ctx.bg_player.stop();
+                if let Ok(m) = ctx.media_ctrl.latest.lock() {
+                    let info = m.clone();
+                    drop(m);
+                    ctx.ui.on_media_update(info);
+                }
+                sync_lyrics_request(ctx);
+            }
+            UiEffect::BgTogglePlay => {
+                ctx.bg_player.toggle_play();
+            }
+            UiEffect::BgSeek(secs) => {
+                ctx.bg_player.seek(secs);
+            }
         }
     }
 }
@@ -1834,6 +1885,27 @@ unsafe extern "system" fn wnd_proc(
                     let data = wx.clone();
                     drop(wx);
                     ctx.ui.on_weather_update(data);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_BG_PLAYER => {
+            with_ctx(|ctx| {
+                let st = ctx.bg_player.latest.lock().ok().map(|g| g.clone());
+                if let Some(st) = st {
+                    let was_active = ctx.ui.bg_active;
+                    ctx.ui.on_bg_player_update(&st);
+                    if st.active {
+                        sync_lyrics_request(ctx);
+                    } else if was_active && !st.loading {
+                        if let Ok(m) = ctx.media_ctrl.latest.lock() {
+                            let info = m.clone();
+                            drop(m);
+                            ctx.ui.on_media_update(info);
+                        }
+                        sync_lyrics_request(ctx);
+                    }
+                    sync_timers(ctx);
                 }
             });
             LRESULT(0)
@@ -2392,6 +2464,7 @@ pub fn run() {
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
     let search_ctrl = crate::search::start_search_service(hwnd_raw, WM_APP_SEARCH);
     let weather_ctrl = crate::widgets::start_weather_service(hwnd_raw, WM_APP_WEATHER);
+    let bg_player = crate::bg_player::start_bg_player_service(hwnd_raw, WM_APP_BG_PLAYER);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,
         WM_APP_NOTIFICATION,
@@ -2446,6 +2519,7 @@ pub fn run() {
             lyrics_ctrl,
             search_ctrl,
             weather_ctrl,
+            bg_player,
             notif_ctrl,
             sys_ctrl,
             volume_latest,
