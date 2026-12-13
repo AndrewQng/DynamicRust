@@ -45,6 +45,13 @@ pub enum SystemHudKind {
     FocusComplete,
 }
 
+#[derive(Clone, Debug)]
+pub struct NotifEntry {
+    pub banner: NotifBanner,
+    pub received_at: Instant,
+    pub read: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExpandedPanel {
     Media,
@@ -158,6 +165,10 @@ pub enum WidgetAction {
     ToggleNotifications,
     OpenNotif,
     DismissNotif,
+    ToggleNotifCenter,
+    OpenNotifHistory(usize),
+    DismissNotifHistory(usize),
+    ClearNotifHistory,
     ToggleFullscreenHide,
     ToggleGhostMode,
     ToggleStartWithWindows,
@@ -253,6 +264,10 @@ pub struct UiState {
     pub volume_hud_until: Option<Instant>,
     pub active_notif: Option<NotifBanner>,
     pub notif_until: Option<Instant>,
+    pub notif_history: Vec<NotifEntry>,
+    pub notif_center_open: bool,
+    pub notif_scroll_y: f32,
+    pub notif_max_scroll: f32,
     pub idle_trim_at: Option<Instant>,
 
     // Animated spring values (logical px)
@@ -417,6 +432,10 @@ impl UiState {
             volume_hud_until: None,
             active_notif: None,
             notif_until: None,
+            notif_history: Vec::new(),
+            notif_center_open: false,
+            notif_scroll_y: 0.0,
+            notif_max_scroll: 0.0,
             idle_trim_at: None,
             cur_w: 170.0,
             cur_h: 38.0,
@@ -868,13 +887,32 @@ impl UiState {
                 .unwrap_or(false)
     }
 
+    pub fn unread_notif_count(&self) -> usize {
+        self.notif_history.iter().filter(|e| !e.read).count()
+    }
+
     pub fn on_notification(&mut self, banner: NotifBanner) {
         if !self.config.show_notifications {
             return;
         }
+        let now = Instant::now();
+        self.notif_history.retain(|e| {
+            !(e.banner.app_name == banner.app_name
+                && e.banner.title == banner.title
+                && e.banner.body == banner.body)
+        });
+        self.notif_history.insert(
+            0,
+            NotifEntry {
+                banner: banner.clone(),
+                received_at: now,
+                read: self.notif_center_open,
+            },
+        );
+        self.notif_history.truncate(20);
         let dur_ms = self.config.notif_duration_ms.clamp(2000, 15000) as u64;
         self.active_notif = Some(banner);
-        self.notif_until = Some(Instant::now() + std::time::Duration::from_millis(dur_ms));
+        self.notif_until = Some(now + std::time::Duration::from_millis(dur_ms));
         self.dirty = true;
     }
 
@@ -1051,6 +1089,9 @@ impl UiState {
                     let picker_extra = if self.audio_picker_open {
                         let count = self.audio_devices.len().clamp(1, 5) as f32;
                         34.0 + count * 34.0 + 10.0
+                    } else if self.notif_center_open {
+                        let rows = self.notif_history.len().clamp(1, 5) as f32;
+                        34.0 + rows * 40.0 + 8.0
                     } else {
                         0.0
                     };
@@ -1470,6 +1511,7 @@ impl UiState {
                 {
                     self.expanded = false;
                     self.audio_picker_open = false;
+                    self.notif_center_open = false;
                     self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
                     self.dirty = true;
                 }
@@ -1679,6 +1721,7 @@ impl UiState {
                 // Instant 0ms collapse the exact moment cursor exits Dynamic Island border!
                 self.expanded = false;
                 self.audio_picker_open = false;
+                self.notif_center_open = false;
                 self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
             } else if self.config.auto_collapse_ms > 0 {
                 self.collapse_at = Some(
@@ -1900,12 +1943,26 @@ impl UiState {
                 WidgetAction::ToggleMute => effects.push(UiEffect::ToggleMute),
                 WidgetAction::ToggleAudioPicker => {
                     self.audio_picker_open = !self.audio_picker_open;
+                    if self.audio_picker_open {
+                        self.notif_center_open = false;
+                    }
                     self.picker_scroll_y = 0.0;
                     if self.audio_picker_open {
                         effects.push(UiEffect::RefreshAudioDevices);
                     }
                 }
-                WidgetAction::SelectAudioDevice(id) => {
+                WidgetAction::ToggleNotifCenter => {
+                    self.notif_center_open = !self.notif_center_open;
+                    if self.notif_center_open {
+                        self.expanded_panel = ExpandedPanel::Media;
+                        self.audio_picker_open = false;
+                        self.notif_scroll_y = 0.0;
+                        for entry in &mut self.notif_history {
+                            entry.read = true;
+                        }
+                    }
+                }
+WidgetAction::SelectAudioDevice(id) => {
                     for d in &mut self.audio_devices {
                         d.is_default = d.id == id;
                     }
@@ -2114,6 +2171,7 @@ impl UiState {
                 }
                 WidgetAction::SelectExpandedPanel(panel) => {
                     self.audio_picker_open = false;
+                    self.notif_center_open = false;
                     self.expanded_panel = panel;
                 }
                 WidgetAction::FocusToggleRun => {
@@ -2195,6 +2253,11 @@ impl UiState {
                 WidgetAction::OpenNotif => {
                     if let Some(n) = self.active_notif.take() {
                         self.notif_until = None;
+                        for entry in &mut self.notif_history {
+                            if entry.banner.id == n.id {
+                                entry.read = true;
+                            }
+                        }
                         effects.push(UiEffect::ActivateNotification {
                             target_hwnd: n.target_hwnd,
                             app_match_hint: n.app_match_hint,
@@ -2204,6 +2267,27 @@ impl UiState {
                 WidgetAction::DismissNotif => {
                     self.active_notif = None;
                     self.notif_until = None;
+                }
+                WidgetAction::OpenNotifHistory(idx) => {
+                    if let Some(entry) = self.notif_history.get_mut(idx) {
+                        entry.read = true;
+                        let target_hwnd = entry.banner.target_hwnd;
+                        let app_match_hint = entry.banner.app_match_hint.clone();
+                        self.notif_center_open = false;
+                        effects.push(UiEffect::ActivateNotification {
+                            target_hwnd,
+                            app_match_hint,
+                        });
+                    }
+                }
+                WidgetAction::DismissNotifHistory(idx) => {
+                    if idx < self.notif_history.len() {
+                        self.notif_history.remove(idx);
+                    }
+                }
+                WidgetAction::ClearNotifHistory => {
+                    self.notif_history.clear();
+                    self.notif_scroll_y = 0.0;
                 }
                 WidgetAction::ToggleFullscreenHide => {
                     self.config.fullscreen_auto_hide = !self.config.fullscreen_auto_hide;
@@ -2302,7 +2386,14 @@ impl UiState {
             self.picker_scroll_y =
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
-        } else if self.show_now_playing() && !self.audio_picker_open {
+        } else if self.show_now_playing()
+            && self.notif_center_open
+            && self.notif_max_scroll > 0.0
+        {
+            self.notif_scroll_y =
+                (self.notif_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.notif_max_scroll);
+            self.dirty = true;
+        } else if self.show_now_playing() && !self.audio_picker_open && !self.notif_center_open {
             let over_focus_controls = self.expanded_panel == ExpandedPanel::Focus
                 && !self.focus_running
                 && delta != 0
@@ -4626,7 +4717,12 @@ impl UiState {
             1.0,
         );
 
-        // Top-right Liquid Glass utility buttons: Keep Expanded | Lock Position | Audio Output | Studio Gear
+        // Top-right Liquid Glass utility buttons: Bell | Search | URL | Keep Expanded | Lock | Audio Output | Gear
+        let btn_step = if self.expanded_panel == ExpandedPanel::Media {
+            30.0
+        } else {
+            32.0
+        };
         let gear_rect = RectF {
             x: cx + cw - pad_r - 27.0,
             y: art_y - 2.0,
@@ -4634,23 +4730,61 @@ impl UiState {
             h: 27.0,
         };
         let out_rect = RectF {
-            x: gear_rect.x - 32.0,
+            x: gear_rect.x - btn_step,
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
         };
         let lock_rect = RectF {
-            x: out_rect.x - 32.0,
+            x: out_rect.x - btn_step,
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
         };
         let pin_rect = RectF {
-            x: lock_rect.x - 32.0,
+            x: lock_rect.x - btn_step,
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
         };
+        let bell_rect = RectF {
+            x: pin_rect.x - btn_step,
+            y: art_y - 2.0,
+            w: 27.0,
+            h: 27.0,
+        };
+        let unread_notifs = self.unread_notif_count();
+        let bell_active = self.notif_center_open;
+        let bell_hov = bell_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            bell_rect.x + 13.5,
+            bell_rect.y + 13.5,
+            13.5,
+            bell_hov,
+            bell_active,
+            false,
+            accent,
+        );
+        draw_bell_icon(
+            r,
+            bell_rect.x + 13.5,
+            bell_rect.y + 13.5,
+            if bell_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            },
+        );
+        if unread_notifs > 0 {
+            let dot_x = bell_rect.x + 21.0;
+            let dot_y = bell_rect.y + 6.0;
+            r.fill_circle(dot_x, dot_y, 4.2, Rgba::u8(239, 68, 68, 0.98));
+            r.draw_circle(dot_x, dot_y, 4.2, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.85));
+        }
+        self.widgets.push(HitItem {
+            rect: bell_rect,
+            action: WidgetAction::ToggleNotifCenter,
+        });
 
         let pin_active = self.config.keep_expanded;
         let pin_hov = pin_rect.contains(self.mouse_x, self.mouse_y);
@@ -6392,6 +6526,235 @@ impl UiState {
                             action: WidgetAction::SelectAudioDevice(
                                 self.audio_devices[i].id.clone(),
                             ),
+                        });
+                    }
+                    ry += row_h + row_gap;
+                }
+            }
+            r.pop_rect_clip();
+        } else if self.notif_center_open && picker_avail > 28.0 {
+            let bw = (cw - pad_x - pad_r).max(160.0);
+            let bx = cx + pad_x;
+            r.fill_rounded_rect(bx, picker_top, bw, 1.0, 0.5, Rgba::new(1.0, 1.0, 1.0, 0.16));
+            let hdr_txt = if self.notif_history.is_empty() {
+                tr.notif_center_title.to_uppercase()
+            } else {
+                format!(
+                    "{} ({})",
+                    tr.notif_center_title.to_uppercase(),
+                    self.notif_history.len()
+                )
+            };
+            r.draw_text(
+                &hdr_txt,
+                bx,
+                picker_top + 6.0,
+                bw - 64.0,
+                16.0,
+                family,
+                10.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.70),
+                TextAlign::Left,
+                crisp,
+            );
+            if !self.notif_history.is_empty() {
+                let clr_rect = RectF {
+                    x: bx + bw - 56.0,
+                    y: picker_top + 5.0,
+                    w: 56.0,
+                    h: 18.0,
+                };
+                let clr_hov = clr_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    clr_rect.x,
+                    clr_rect.y,
+                    clr_rect.w,
+                    clr_rect.h,
+                    7.0,
+                    clr_hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    tr.notif_center_clear,
+                    clr_rect.x,
+                    clr_rect.y,
+                    clr_rect.w,
+                    clr_rect.h,
+                    family,
+                    8.8 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.86),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: clr_rect,
+                    action: WidgetAction::ClearNotifHistory,
+                });
+            }
+
+            let list_y = picker_top + 28.0;
+            let list_h = (cy + ch - 10.0 - list_y).max(20.0);
+            let row_h = 36.0;
+            let row_gap = 4.0;
+            let total_h = (self.notif_history.len().max(1) as f32) * (row_h + row_gap) - row_gap;
+            self.notif_max_scroll = (total_h - list_h).max(0.0);
+            self.notif_scroll_y = self.notif_scroll_y.clamp(0.0, self.notif_max_scroll);
+
+            r.push_rect_clip(bx - 2.0, list_y, bw + 4.0, list_h);
+            if self.notif_history.is_empty() {
+                r.draw_text(
+                    tr.notif_center_empty,
+                    bx,
+                    list_y + 4.0,
+                    bw,
+                    22.0,
+                    family,
+                    10.0 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.54),
+                    TextAlign::Center,
+                    crisp,
+                );
+            } else {
+                let now = Instant::now();
+                let mut ry = list_y - self.notif_scroll_y;
+                for i in 0..self.notif_history.len() {
+                    if ry + row_h >= list_y && ry <= list_y + list_h {
+                        let entry = &self.notif_history[i];
+                        let n = &entry.banner;
+                        let dismiss_rect = RectF {
+                            x: bx + bw - 22.0,
+                            y: ry + 7.0,
+                            w: 20.0,
+                            h: 22.0,
+                        };
+                        let row_rect = RectF {
+                            x: bx,
+                            y: ry,
+                            w: (bw - 26.0).max(80.0),
+                            h: row_h,
+                        };
+                        let row_hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                        let brand_col = Rgba::from_hex(n.accent_hex, 0.92);
+                        r.draw_glass_pill_btn(
+                            row_rect.x,
+                            row_rect.y,
+                            row_rect.w,
+                            row_rect.h,
+                            10.0,
+                            row_hov,
+                            false,
+                            brand_col,
+                        );
+                        // Brand squircle badge
+                        let bsz = 24.0;
+                        let bix = row_rect.x + 6.0;
+                        let biy = ry + (row_h - bsz) * 0.5;
+                        r.fill_rounded_rect(bix, biy, bsz, bsz, 7.0, brand_col);
+                        let badge_fg = if n.accent_hex == "#E2E8F0" {
+                            Rgba::u8(15, 23, 42, 0.96)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.98)
+                        };
+                        r.draw_text(
+                            n.badge_text,
+                            bix,
+                            biy,
+                            bsz,
+                            bsz,
+                            family,
+                            if n.badge_text.len() > 1 {
+                                9.2 * fscale
+                            } else {
+                                11.5 * fscale
+                            },
+                            700,
+                            badge_fg,
+                            TextAlign::Center,
+                            crisp,
+                        );
+
+                        let age_secs = now.saturating_duration_since(entry.received_at).as_secs();
+                        let age_lbl = if age_secs < 60 {
+                            match Lang::from_code(&self.config.language) {
+                                Lang::Vi => "vừa xong".to_string(),
+                                Lang::Zh => "刚刚".to_string(),
+                                Lang::En => "now".to_string(),
+                            }
+                        } else if age_secs < 3600 {
+                            format!("{}m", age_secs / 60)
+                        } else {
+                            format!("{}h", age_secs / 3600)
+                        };
+                        let tx = bix + bsz + 8.0;
+                        let tw = (row_rect.x + row_rect.w - tx - 6.0).max(40.0);
+                        let line1 = format!("{}  \u{00B7}  {}  \u{00B7}  {}", n.app_name, age_lbl, n.title);
+                        r.draw_text(
+                            &line1,
+                            tx,
+                            ry + 3.0,
+                            tw,
+                            15.0,
+                            family,
+                            9.6 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.95),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let line2 = if !n.body.is_empty() {
+                            n.body.as_str()
+                        } else {
+                            tr.notif_center_jump_hint
+                        };
+                        r.draw_text(
+                            line2,
+                            tx,
+                            ry + 18.0,
+                            tw,
+                            14.0,
+                            family,
+                            8.8 * fscale,
+                            400,
+                            Rgba::new(1.0, 1.0, 1.0, 0.62),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: row_rect,
+                            action: WidgetAction::OpenNotifHistory(i),
+                        });
+
+                        let dhov = dismiss_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            dismiss_rect.x,
+                            dismiss_rect.y,
+                            dismiss_rect.w,
+                            dismiss_rect.h,
+                            6.0,
+                            dhov,
+                            false,
+                            accent,
+                        );
+                        r.draw_text(
+                            "\u{00D7}",
+                            dismiss_rect.x,
+                            dismiss_rect.y,
+                            dismiss_rect.w,
+                            dismiss_rect.h,
+                            family,
+                            10.0 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, if dhov { 0.96 } else { 0.68 }),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: dismiss_rect,
+                            action: WidgetAction::DismissNotifHistory(i),
                         });
                     }
                     ry += row_h + row_gap;
@@ -9047,6 +9410,14 @@ fn draw_skip_icon(r: &NativeRenderer, cx: f32, cy: f32, forward: bool, color: Rg
     }
 }
 
+fn draw_bell_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Clean geometric notification bell: dome + flared base + clapper
+    r.draw_rounded_rect(cx - 3.8, cy - 5.2, 7.6, 8.2, 3.8, 1.4, color);
+    r.draw_line(cx - 5.4, cy + 3.0, cx + 5.4, cy + 3.0, 1.5, color);
+    r.fill_circle(cx, cy + 5.2, 1.3, color);
+    r.draw_line(cx, cy - 6.6, cx, cy - 5.2, 1.4, color);
+}
+
 fn draw_volume_icon(r: &NativeRenderer, cx: f32, cy: f32, muted: bool, color: Rgba) {
     r.fill_rounded_rect(cx - 6.0, cy - 2.5, 3.5, 5.0, 1.0, color);
     r.fill_triangle((cx - 3.0, cy - 2.5), (cx - 3.0, cy + 2.5), (cx + 1.5, cy - 5.5), color);
@@ -10473,5 +10844,91 @@ mod tests {
             let _ = ui.tick(0.016);
         }
         assert!(!ui.is_spring_moving());
+    }
+
+    #[test]
+    fn notification_backlog_records_dedups_opens_and_clears() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        let base_h = ui.target_size().1;
+
+        let mk = |id: u64, app: &str, title: &str, body: &str, hwnd: isize, hint: &str| NotifBanner {
+            id,
+            app_name: app.into(),
+            title: title.into(),
+            body: body.into(),
+            accent_hex: "#5865F2",
+            badge_text: "D",
+            target_hwnd: hwnd,
+            app_match_hint: hint.into(),
+            unread_count: 0,
+        };
+
+        ui.on_notification(mk(1, "Discord", "Alex", "Hey!", 0, "Discord|com.squirrel.Discord.Discord"));
+        ui.on_notification(mk(2, "Discord", "Alex", "Hey!", 0, "Discord|com.squirrel.Discord.Discord"));
+        ui.on_notification(mk(3, "Zalo", "Minh", "Ping", 42, "Zalo"));
+        assert_eq!(ui.notif_history.len(), 2, "duplicate notification must deduplicate");
+        assert_eq!(ui.notif_history[0].banner.app_name, "Zalo");
+        assert_eq!(ui.unread_notif_count(), 2);
+
+        // Clicking live banner activates target app & marks that entry read
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 0.0, w: 80.0, h: 40.0 },
+            action: WidgetAction::OpenNotif,
+        });
+        let (fx, _) = ui.on_mouse_down(20.0, 20.0);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::ActivateNotification { target_hwnd: 42, app_match_hint } if app_match_hint == "Zalo"
+        )));
+        assert_eq!(ui.unread_notif_count(), 1);
+
+        // Opening Notification Center drawer marks remaining unread as read & expands height
+        ui.expanded_panel = ExpandedPanel::Focus;
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 100.0, y: 0.0, w: 30.0, h: 30.0 },
+            action: WidgetAction::ToggleNotifCenter,
+        });
+        let _ = ui.on_mouse_down(115.0, 15.0);
+        assert!(ui.notif_center_open);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+        assert_eq!(ui.unread_notif_count(), 0);
+        assert!(ui.target_size().1 > base_h + 60.0);
+
+        // Clicking backlog entry #1 (Discord) activates its app & closes drawer
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 60.0, w: 120.0, h: 36.0 },
+            action: WidgetAction::OpenNotifHistory(1),
+        });
+        let (fx2, _) = ui.on_mouse_down(40.0, 75.0);
+        assert!(!ui.notif_center_open);
+        assert!(fx2.iter().any(|e| matches!(
+            e,
+            UiEffect::ActivateNotification { target_hwnd: 0, app_match_hint }
+                if app_match_hint == "Discord|com.squirrel.Discord.Discord"
+        )));
+
+        // Dismiss & Clear
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 120.0, w: 20.0, h: 20.0 },
+            action: WidgetAction::DismissNotifHistory(0),
+        });
+        let _ = ui.on_mouse_down(10.0, 130.0);
+        assert_eq!(ui.notif_history.len(), 1);
+
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 30.0, y: 120.0, w: 40.0, h: 20.0 },
+            action: WidgetAction::ClearNotifHistory,
+        });
+        let _ = ui.on_mouse_down(45.0, 130.0);
+        assert!(ui.notif_history.is_empty());
     }
 }

@@ -72,6 +72,10 @@ pub struct Strings {
     pub shadow_title: &'static str,
     pub ambient_title: &'static str,
     pub ambient_sub: &'static str,
+    pub notif_center_title: &'static str,
+    pub notif_center_empty: &'static str,
+    pub notif_center_clear: &'static str,
+    pub notif_center_jump_hint: &'static str,
     pub accent_title: &'static str,
     pub accent_sub: &'static str,
 
@@ -241,6 +245,10 @@ const EN: Strings = Strings {
     shadow_title: "Soft Drop Shadow",
     ambient_title: "Ambient Album Glow",
     ambient_sub: "Tint glass subtly from active media artwork",
+    notif_center_title: "Notifications",
+    notif_center_empty: "No recent notifications",
+    notif_center_clear: "Clear",
+    notif_center_jump_hint: "Click to switch to app",
     accent_title: "Accent Color",
     accent_sub: "Visualizer, slider & highlights",
 
@@ -407,6 +415,10 @@ const VI: Strings = Strings {
     shadow_title: "Đổ bóng mờ",
     ambient_title: "Ánh nền theo ảnh nhạc",
     ambient_sub: "Hòa màu & làm mờ ảnh bìa nhạc làm nền",
+    notif_center_title: "Thông báo",
+    notif_center_empty: "Chưa có thông báo mới",
+    notif_center_clear: "Xóa hết",
+    notif_center_jump_hint: "Nhấn để mở ứng dụng",
     accent_title: "Màu chủ đạo",
     accent_sub: "Sóng nhạc, thanh trượt & điểm nhấn",
 
@@ -573,6 +585,10 @@ const ZH: Strings = Strings {
     shadow_title: "柔和阴影",
     ambient_title: "专辑封面氛围光",
     ambient_sub: "根据当前播放封面柔化背景光",
+    notif_center_title: "通知中心",
+    notif_center_empty: "暂无最近通知",
+    notif_center_clear: "清除",
+    notif_center_jump_hint: "点击跳转到应用",
     accent_title: "主题强调色",
     accent_sub: "频谱、滑块与高亮颜色",
 
