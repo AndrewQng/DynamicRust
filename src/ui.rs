@@ -1464,11 +1464,12 @@ impl UiState {
             if now >= col_at {
                 self.collapse_at = None;
                 if !self.hovered
-                    && !self.settings_open
                     && !self.config.keep_expanded
                     && self.active_slider.is_none()
+                    && self.focused_field.is_none()
                 {
                     self.expanded = false;
+                    self.settings_open = false;
                     self.audio_picker_open = false;
                     self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
                     self.dirty = true;
@@ -1659,12 +1660,35 @@ impl UiState {
         self.dirty = true;
     }
 
+    fn maybe_auto_collapse_on_leave(&mut self, now: Instant) {
+        if self.hovered
+            || !self.expanded
+            || self.config.keep_expanded
+            || self.active_slider.is_some()
+            || self.focused_field.is_some()
+        {
+            return;
+        }
+        if self.config.instant_collapse {
+            self.expanded = false;
+            self.settings_open = false;
+            self.audio_picker_open = false;
+            self.collapse_at = None;
+            self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
+            self.dirty = true;
+        } else if self.config.auto_collapse_ms > 0 {
+            self.collapse_at = Some(
+                now + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64),
+            );
+            self.dirty = true;
+        }
+    }
+
     pub fn on_hover_leave(&mut self) {
         self.hovered = false;
         self.hover_open_at = None;
 
-        // While Settings Studio is open, NEVER auto-collapse on cursor leave!
-        if self.settings_open || self.active_slider.is_some() {
+        if self.active_slider.is_some() || self.focused_field.is_some() {
             return;
         }
 
@@ -1674,20 +1698,7 @@ impl UiState {
             self.dirty = true;
         }
 
-        if self.expanded && !self.config.keep_expanded {
-            if self.config.instant_collapse {
-                // Instant 0ms collapse the exact moment cursor exits Dynamic Island border!
-                self.expanded = false;
-                self.audio_picker_open = false;
-                self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
-            } else if self.config.auto_collapse_ms > 0 {
-                self.collapse_at = Some(
-                    Instant::now()
-                        + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64),
-                );
-            }
-            self.dirty = true;
-        }
+        self.maybe_auto_collapse_on_leave(Instant::now());
         if self.config.auto_hide_edge && !self.expand_up {
             // Tuck straight back to the top-edge lip without lingering on any compact pill
             self.edge_reveal_until = None;
@@ -2282,11 +2293,7 @@ impl UiState {
             ) {
                 effects.push(UiEffect::SaveConfig);
             }
-            if !self.hovered && !self.settings_open && self.config.instant_collapse {
-                self.expanded = false;
-                self.audio_picker_open = false;
-                self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
-            }
+            self.maybe_auto_collapse_on_leave(Instant::now());
             self.dirty = true;
         }
         effects
@@ -2371,12 +2378,14 @@ impl UiState {
         if ch == '\r' || ch == '\n' {
             self.commit_focused_field(&mut effects);
             effects.push(UiEffect::SetFocusable(false));
+            self.maybe_auto_collapse_on_leave(Instant::now());
             self.dirty = true;
             return effects;
         }
         if ch == '\x1b' {
             self.focused_field = None;
             effects.push(UiEffect::SetFocusable(false));
+            self.maybe_auto_collapse_on_leave(Instant::now());
             self.dirty = true;
             return effects;
         }
@@ -10473,5 +10482,84 @@ mod tests {
             let _ = ui.tick(0.016);
         }
         assert!(!ui.is_spring_moving());
+    }
+
+    #[test]
+    fn settings_auto_collapses_on_hover_leave_unless_editing_or_kept_expanded() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+
+        let mut ui = UiState::new(
+            AppConfig {
+                instant_collapse: true,
+                ..Default::default()
+            },
+            hw.clone(),
+        );
+        ui.expanded = true;
+        ui.settings_open = true;
+        ui.on_hover_enter();
+        ui.on_hover_leave();
+        assert!(!ui.expanded);
+        assert!(!ui.settings_open);
+
+        let mut ui_delay = UiState::new(
+            AppConfig {
+                instant_collapse: false,
+                auto_collapse_ms: 200,
+                ..Default::default()
+            },
+            hw.clone(),
+        );
+        ui_delay.expanded = true;
+        ui_delay.settings_open = true;
+        ui_delay.on_hover_enter();
+        ui_delay.on_hover_leave();
+        assert!(ui_delay.expanded);
+        assert!(ui_delay.settings_open);
+        assert!(ui_delay.collapse_at.is_some());
+        ui_delay.collapse_at = Some(Instant::now() - std::time::Duration::from_secs(1));
+        let _ = ui_delay.tick(0.016);
+        assert!(!ui_delay.expanded);
+        assert!(!ui_delay.settings_open);
+
+        let mut ui_edit = UiState::new(
+            AppConfig {
+                instant_collapse: true,
+                ..Default::default()
+            },
+            hw.clone(),
+        );
+        ui_edit.expanded = true;
+        ui_edit.settings_open = true;
+        ui_edit.focused_field = Some(FieldId::FontScale);
+        ui_edit.on_hover_enter();
+        ui_edit.on_hover_leave();
+        assert!(ui_edit.expanded);
+        assert!(ui_edit.settings_open);
+        let _ = ui_edit.on_char('\x1b');
+        assert!(!ui_edit.expanded);
+        assert!(!ui_edit.settings_open);
+
+        let mut ui_keep = UiState::new(
+            AppConfig {
+                keep_expanded: true,
+                instant_collapse: true,
+                ..Default::default()
+            },
+            hw,
+        );
+        ui_keep.expanded = true;
+        ui_keep.settings_open = true;
+        ui_keep.on_hover_enter();
+        ui_keep.on_hover_leave();
+        assert!(ui_keep.expanded);
+        assert!(ui_keep.settings_open);
     }
 }
