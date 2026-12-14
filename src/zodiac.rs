@@ -30,6 +30,9 @@ pub struct ZodiacTheme {
 /// Stars in a unit box: x in 0..=1 (east on the left, as on a sky chart),
 /// y in 0..=`aspect`, plus apparent magnitude (lower = brighter = bigger dot).
 pub struct Constellation {
+    /// Smallest star core radius, in the same units as `fit`'s output. 0.9 for most signs; a sign
+    /// made only of faint stars (Cancer) raises it so its dots don't vanish on light glass.
+    pub min_core: f32,
     pub aspect: f32,
     pub stars: &'static [(f32, f32, f32)],
     pub lines: &'static [(usize, usize)],
@@ -59,8 +62,8 @@ impl Constellation {
                     .map(|(_, &(qx, qy))| (qx - px).hypot(qy - py))
                     .fold(f32::INFINITY, f32::min);
                 // mag 1.3 (Regulus) -> 2.2, mag 4 -> ~1.0
-                let r = (2.8 - mag * 0.45).clamp(0.9, 2.3);
-                let core = r.min((near * 0.36).max(0.9));
+                let r = (2.8 - mag * 0.45).clamp(self.min_core, 2.3);
+                let core = r.min((near * 0.36).max(self.min_core));
                 let halo = (r * 2.6).min((near * 0.55).max(core * 1.3));
                 (px, py, core, halo)
             })
@@ -246,6 +249,61 @@ const GEMINI_LINES: [(usize, usize); 15] = [
     (11, 12),
     (12, 13),
     (11, 14),
+    (14, 15),
+];
+
+// Cancer: the upside-down Y. Tarf up to Asellus Australis, on through Asellus Borealis to Iota, and
+// Asellus Australis out to Acubens; Praesepe (M44, NGC 2632 centre 08h40.4m +19d40m, integrated
+// V ~3.7) as one unlinked dot, like the Pleiades in Taurus. The real figure is 1.9× taller than wide,
+// so it is turned 90° counter-clockwise (north on the left), as the sign looks when rising in the
+// east; every other sign keeps north up.
+const CANCER_STARS: [(f32, f32, f32); 6] = [
+    (1.000, 0.000, 3.53), // 0 Beta (Tarf)
+    (0.543, 0.353, 3.94), // 1 Delta (Asellus Australis)
+    (0.375, 0.335, 4.66), // 2 Gamma (Asellus Borealis)
+    (0.000, 0.371, 4.03), // 3 Iota
+    (0.861, 0.529, 4.26), // 4 Alpha (Acubens)
+    (0.466, 0.301, 3.70), // 5 Praesepe (M44)
+];
+const CANCER_LINES: [(usize, usize); 4] = [(0, 1), (1, 2), (2, 3), (1, 4)];
+
+// Virgo: the head (Nu, Omicron), Zavijava -> Zaniah -> Porrima -> Minelauva -> Vindemiatrix,
+// Porrima -> Theta -> Spica, Minelauva -> Heze -> Spica, Heze -> Tau -> 109 Vir, Heze -> Syrma -> Mu,
+// Spica -> Kappa -> Lambda.
+const VIRGO_STARS: [(f32, f32, f32); 16] = [
+    (0.452, 0.471, 0.98), // 0 Alpha (Spica)
+    (0.970, 0.194, 3.59), // 1 Beta (Zavijava)
+    (0.681, 0.265, 2.74), // 2 Gamma (Porrima)
+    (0.607, 0.162, 3.39), // 3 Delta (Minelauva)
+    (0.573, 0.000, 2.85), // 4 Epsilon (Vindemiatrix)
+    (0.402, 0.247, 3.38), // 5 Zeta (Heze)
+    (0.800, 0.249, 3.89), // 6 Eta (Zaniah)
+    (0.531, 0.351, 4.38), // 7 Theta
+    (1.000, 0.085, 4.04), // 8 Nu
+    (0.885, 0.040, 4.12), // 9 Omicron
+    (0.257, 0.201, 4.23), // 10 Tau
+    (0.000, 0.191, 3.73), // 11 109 Vir
+    (0.178, 0.365, 4.07), // 12 Iota (Syrma)
+    (0.021, 0.362, 3.87), // 13 Mu (Rijl al Awwa)
+    (0.196, 0.458, 4.18), // 14 Kappa
+    (0.162, 0.530, 4.52), // 15 Lambda
+];
+const VIRGO_LINES: [(usize, usize); 16] = [
+    (8, 9),
+    (8, 1),
+    (1, 6),
+    (6, 2),
+    (2, 3),
+    (3, 4),
+    (2, 7),
+    (7, 0),
+    (3, 5),
+    (5, 0),
+    (5, 10),
+    (10, 11),
+    (5, 12),
+    (12, 13),
+    (0, 14),
     (14, 15),
 ];
 
@@ -468,7 +526,7 @@ pub enum Element {
 /// How much album-art color leaks into a zodiac glass when Ambient Glow is on.
 pub const ART_MIX: f32 = 0.30;
 
-pub const THEMES: [ZodiacTheme; 6] = [
+pub const THEMES: [ZodiacTheme; 8] = [
     // Aries — cardinal fire: ember red, oxblood core, hot coral light.
     ZodiacTheme {
         id: "aries",
@@ -479,6 +537,7 @@ pub const THEMES: [ZodiacTheme; 6] = [
         glow: (1.00, 0.40, 0.26),
         accent: "#ff5a3c",
         constellation: Constellation {
+            min_core: 0.9,
             aspect: 0.62,
             stars: &ARIES_STARS,
             lines: &ARIES_LINES,
@@ -494,6 +553,7 @@ pub const THEMES: [ZodiacTheme; 6] = [
         glow: (1.00, 0.78, 0.30),
         accent: "#f5b301",
         constellation: Constellation {
+            min_core: 0.9,
             aspect: 0.482,
             stars: &LEO_STARS,
             lines: &LEO_LINES,
@@ -509,6 +569,7 @@ pub const THEMES: [ZodiacTheme; 6] = [
         glow: (0.70, 0.70, 1.00),
         accent: "#8a8cff",
         constellation: Constellation {
+            min_core: 0.9,
             aspect: 0.456,
             stars: &AQUARIUS_STARS,
             lines: &AQUARIUS_LINES,
@@ -525,6 +586,7 @@ pub const THEMES: [ZodiacTheme; 6] = [
         glow: (0.66, 0.96, 0.92),
         accent: "#5fe3cf",
         constellation: Constellation {
+            min_core: 0.9,
             aspect: 0.686,
             stars: &PISCES_STARS,
             lines: &PISCES_LINES,
@@ -541,6 +603,7 @@ pub const THEMES: [ZodiacTheme; 6] = [
         glow: (0.48, 0.90, 0.64),
         accent: "#3ddc84",
         constellation: Constellation {
+            min_core: 0.9,
             aspect: 0.610,
             stars: &TAURUS_STARS,
             lines: &TAURUS_LINES,
@@ -557,9 +620,44 @@ pub const THEMES: [ZodiacTheme; 6] = [
         glow: (0.94, 1.00, 0.66),
         accent: "#d4ec5c",
         constellation: Constellation {
+            min_core: 0.9,
             aspect: 1.026,
             stars: &GEMINI_STARS,
             lines: &GEMINI_LINES,
+        },
+    },
+    // Cancer — cardinal water: "moonlit pearl", moon silver above a night-blue core. Chosen
+    // 2026-12-15 as variant C1 in docs/zodiac/design/phase-3.html.
+    ZodiacTheme {
+        id: "cancer",
+        element: Element::Water,
+        top: (0.66, 0.72, 0.86),
+        mid: (0.09, 0.11, 0.18),
+        bot: (0.42, 0.48, 0.66),
+        glow: (0.86, 0.90, 1.00),
+        accent: "#a9c0ff",
+        constellation: Constellation {
+            min_core: 1.15,
+            aspect: 0.529,
+            stars: &CANCER_STARS,
+            lines: &CANCER_LINES,
+        },
+    },
+    // Virgo — mutable earth: "terracotta & olive", olive above, fired clay below. Chosen
+    // 2026-12-15 as variant V3; Capricorn (graphite & bronze) must lean cooler to stay apart.
+    ZodiacTheme {
+        id: "virgo",
+        element: Element::Earth,
+        top: (0.44, 0.46, 0.26),
+        mid: (0.09, 0.08, 0.05),
+        bot: (0.62, 0.34, 0.22),
+        glow: (0.96, 0.78, 0.56),
+        accent: "#e39a6c",
+        constellation: Constellation {
+            min_core: 0.9,
+            aspect: 0.530,
+            stars: &VIRGO_STARS,
+            lines: &VIRGO_LINES,
         },
     },
 ];
@@ -733,6 +831,8 @@ mod tests {
         assert!(theme("pisces").is_some());
         assert!(theme("taurus").is_some());
         assert!(theme("gemini").is_some());
+        assert!(theme("cancer").is_some());
+        assert!(theme("virgo").is_some());
         assert!(theme("liquid").is_none());
         for (i, a) in THEMES.iter().enumerate() {
             for b in &THEMES[i + 1..] {
@@ -777,6 +877,15 @@ mod tests {
         let (_, leo) = theme("leo").unwrap();
         let p = leo.constellation.fit(60.0, 30.0, 81.0, 44.0);
         assert!((p[0].2 - (2.8f32 - 1.35 * 0.45)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn faint_cancer_keeps_a_larger_minimum_dot() {
+        let (_, t) = theme("cancer").unwrap();
+        // Island emblem size: every star, Praesepe included, stays at or above the raised floor.
+        for &(_, _, core, _) in &t.constellation.fit(100.0, 50.0, 74.0, 30.0) {
+            assert!(core >= 1.15 - 1e-4);
+        }
     }
 
     #[test]
