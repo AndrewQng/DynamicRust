@@ -875,14 +875,16 @@ pub fn zodiac_element(lang: Lang, e: crate::zodiac::Element) -> &'static str {
     }
 }
 
-/// "20/1 – 18/2 · Khí" style meta line for a picker tile; `with_element: false` drops the
-/// element when the line would not fit.
-pub fn zodiac_meta(lang: Lang, sign: &crate::zodiac::ZodiacSign, with_element: bool) -> String {
+/// "20/1 – 18/2 · Khí" style meta line for a picker tile. `numeric` swaps English month names
+/// for "10/23–11/21" (the picker uses it for the whole grid when a named line would not fit, so
+/// tiles stay consistent); `with_element: false` drops the element as the last resort.
+pub fn zodiac_meta(lang: Lang, sign: &crate::zodiac::ZodiacSign, numeric: bool, with_element: bool) -> String {
     const MON: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
     let ((sm, sd), (em, ed)) = (sign.start, sign.end);
     let dates = match lang {
+        Lang::En if numeric => format!("{sm}/{sd}–{em}/{ed}"),
         Lang::En => format!(
             "{} {sd}–{} {ed}",
             MON[(sm as usize).saturating_sub(1) % 12],
@@ -904,5 +906,21 @@ pub fn zodiac_tint_sub(lang: Lang, material: &str) -> String {
         Lang::Vi => format!("Phủ màu cung lên chất liệu {material}"),
         Lang::Zh => format!("为{material}材质叠加星座色"),
         _ => format!("Sign color over {material} glass"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zodiac_meta_formats() {
+        let sco = crate::zodiac::sign("scorpio").unwrap();
+        assert_eq!(zodiac_meta(Lang::En, sco, false, true), "Oct 23–Nov 21 · Water");
+        assert_eq!(zodiac_meta(Lang::En, sco, true, true), "10/23–11/21 · Water");
+        assert_eq!(zodiac_meta(Lang::En, sco, true, false), "10/23–11/21");
+        // Vietnamese and Chinese are numeric either way.
+        assert_eq!(zodiac_meta(Lang::Vi, sco, false, true), zodiac_meta(Lang::Vi, sco, true, true));
+        assert_eq!(zodiac_meta(Lang::Vi, sco, true, true), "23/10 – 21/11 · Nước");
     }
 }

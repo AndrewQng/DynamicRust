@@ -307,6 +307,60 @@ const VIRGO_LINES: [(usize, usize); 16] = [
     (14, 15),
 ];
 
+// Libra: the beam triangle Zubenelgenubi - Zubeneschamali - Zubenelakrab, the pans hanging down to
+// Brachium and to Upsilon / Tau, Theta off Zubeneschamali. North up (aspect 1.36, ~22 px wide in
+// the island); kept upright for now, 2026-12-15.
+const LIBRA_STARS: [(f32, f32, f32); 7] = [
+    (1.000, 0.454, 2.75), // 0 Alpha2 (Zubenelgenubi)
+    (0.587, 0.000, 2.61), // 1 Beta (Zubeneschamali)
+    (0.289, 0.363, 3.91), // 2 Gamma (Zubenelakrab)
+    (0.773, 1.059, 3.25), // 3 Sigma (Brachium)
+    (0.284, 1.248, 3.60), // 4 Upsilon
+    (0.262, 1.360, 3.66), // 5 Tau
+    (0.000, 0.500, 4.13), // 6 Theta
+];
+const LIBRA_LINES: [(usize, usize); 7] = [(0, 1), (1, 2), (2, 0), (0, 3), (2, 4), (4, 5), (1, 6)];
+
+// Scorpius: the claws Jabbah - Acrab - Dschubba - Fang - Rho, the body Dschubba - Alniyat - Antares -
+// Paikauhale - Larawag, the tail Xamidimura - Zeta2 - Eta - Sargas - Iota1 - Kappa - Shaula - Lesath.
+const SCORPIO_STARS: [(f32, f32, f32); 17] = [
+    (0.691, 0.301, 1.06), // 0 Alpha (Antares)
+    (0.960, 0.020, 2.56), // 1 Beta1 (Acrab)
+    (1.000, 0.152, 2.29), // 2 Delta (Dschubba)
+    (0.996, 0.310, 2.89), // 3 Pi (Fang)
+    (0.999, 0.449, 3.87), // 4 Rho
+    (0.892, 0.000, 4.00), // 5 Nu (Jabbah)
+    (0.775, 0.269, 2.90), // 6 Sigma (Alniyat)
+    (0.625, 0.377, 2.82), // 7 Tau (Paikauhale)
+    (0.487, 0.638, 2.29), // 8 Epsilon (Larawag)
+    (0.472, 0.802, 3.00), // 9 Mu1 (Xamidimura)
+    (0.449, 0.993, 3.62), // 10 Zeta2
+    (0.308, 1.038, 3.32), // 11 Eta
+    (0.102, 1.047, 1.86), // 12 Theta (Sargas)
+    (0.000, 0.931, 2.99), // 13 Iota1
+    (0.038, 0.875, 2.39), // 14 Kappa
+    (0.107, 0.780, 1.62), // 15 Lambda (Shaula)
+    (0.133, 0.786, 2.70), // 16 Upsilon (Lesath)
+];
+const SCORPIO_LINES: [(usize, usize); 16] = [
+    (5, 1),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (2, 6),
+    (6, 0),
+    (0, 7),
+    (7, 8),
+    (8, 9),
+    (9, 10),
+    (10, 11),
+    (11, 12),
+    (12, 13),
+    (13, 14),
+    (14, 15),
+    (15, 16),
+];
+
 /// One stroke command of a sign glyph, in a 24 × 24 box (y down).
 /// `O` is a full circle (cx, cy, r) drawn as its own closed figure.
 #[derive(Clone, Copy, Debug)]
@@ -526,7 +580,7 @@ pub enum Element {
 /// How much album-art color leaks into a zodiac glass when Ambient Glow is on.
 pub const ART_MIX: f32 = 0.30;
 
-pub const THEMES: [ZodiacTheme; 8] = [
+pub const THEMES: [ZodiacTheme; 10] = [
     // Aries — cardinal fire: ember red, oxblood core, hot coral light.
     ZodiacTheme {
         id: "aries",
@@ -658,6 +712,41 @@ pub const THEMES: [ZodiacTheme; 8] = [
             aspect: 0.530,
             stars: &VIRGO_STARS,
             lines: &VIRGO_LINES,
+        },
+    },
+    // Libra — cardinal air: rose quartz, top to bottom, over a soft plum core. Chosen 2026-12-15
+    // as variant L1 in docs/zodiac/design/phase-4.html.
+    ZodiacTheme {
+        id: "libra",
+        element: Element::Air,
+        top: (0.82, 0.48, 0.62),
+        mid: (0.20, 0.08, 0.14),
+        bot: (0.64, 0.40, 0.52),
+        glow: (1.00, 0.74, 0.84),
+        accent: "#ff8fb8",
+        constellation: Constellation {
+            min_core: 0.9,
+            aspect: 1.360,
+            stars: &LIBRA_STARS,
+            lines: &LIBRA_LINES,
+        },
+    },
+    // Scorpio — fixed water: "black garnet", wine leaning violet and nearly black at the core, so it
+    // never reads as Aries' ember. Chosen 2026-12-15 as variant S2; Sagittarius must now lean
+    // blue-violet, not magenta.
+    ZodiacTheme {
+        id: "scorpio",
+        element: Element::Water,
+        top: (0.40, 0.06, 0.30),
+        mid: (0.06, 0.02, 0.06),
+        bot: (0.26, 0.04, 0.24),
+        glow: (0.92, 0.36, 0.70),
+        accent: "#d6409f",
+        constellation: Constellation {
+            min_core: 0.9,
+            aspect: 1.047,
+            stars: &SCORPIO_STARS,
+            lines: &SCORPIO_LINES,
         },
     },
 ];
@@ -833,6 +922,8 @@ mod tests {
         assert!(theme("gemini").is_some());
         assert!(theme("cancer").is_some());
         assert!(theme("virgo").is_some());
+        assert!(theme("libra").is_some());
+        assert!(theme("scorpio").is_some());
         assert!(theme("liquid").is_none());
         for (i, a) in THEMES.iter().enumerate() {
             for b in &THEMES[i + 1..] {

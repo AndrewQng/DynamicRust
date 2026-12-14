@@ -8516,6 +8516,14 @@ impl UiState {
         let grid_y = cy + 52.0;
         let tile_w = (inner_w - gap * 3.0) / 4.0;
         let tile_h = ((cy + ch - 14.0 - grid_y - gap * 2.0) / 3.0).clamp(92.0, 112.0);
+        // Meta line "dates · element": English month names are wider than a tile, so if any
+        // named line overflows, the whole grid switches to numeric dates (keeps the element and
+        // keeps tiles consistent). Other languages are numeric already.
+        let meta_size = 11.0 * fscale;
+        let meta_max = tile_w - 16.0;
+        let numeric_dates = crate::zodiac::SIGNS.iter().any(|sg| {
+            r.measure_text_width(&i18n::zodiac_meta(lang, sg, false, true), family, meta_size, base_w) > meta_max
+        });
         for (i, sg) in crate::zodiac::SIGNS.iter().enumerate() {
             let tx = inner_x + (i % 4) as f32 * (tile_w + gap);
             let ty = grid_y + (i / 4) as f32 * (tile_h + gap);
@@ -8598,10 +8606,9 @@ impl UiState {
                 TextAlign::Left,
                 crisp,
             );
-            let meta_size = 11.0 * fscale;
-            let mut meta = i18n::zodiac_meta(lang, sg, true);
-            if r.measure_text_width(&meta, family, meta_size, base_w) > tile_w - 16.0 {
-                meta = i18n::zodiac_meta(lang, sg, false);
+            let mut meta = i18n::zodiac_meta(lang, sg, numeric_dates, true);
+            if r.measure_text_width(&meta, family, meta_size, base_w) > meta_max {
+                meta = i18n::zodiac_meta(lang, sg, numeric_dates, false);
             }
             r.draw_text(
                 &meta,
