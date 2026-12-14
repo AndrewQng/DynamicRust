@@ -61,7 +61,6 @@ pub enum ExpandedPanel {
     Widgets,
     Focus,
     Shelf,
-    Perf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -954,7 +953,6 @@ impl UiState {
 
     pub fn wants_live_sys_stats(&self) -> bool {
         self.config.show_sys_stats
-            || (self.show_now_playing() && self.expanded_panel == ExpandedPanel::Perf)
     }
 
     pub fn wants_live_spectrum(&self) -> bool {
@@ -1293,7 +1291,6 @@ impl UiState {
             let h = match self.expanded_panel {
                 ExpandedPanel::Widgets => 214.0 * scale,
                 ExpandedPanel::Focus => 186.0 * scale,
-                ExpandedPanel::Perf => 152.0 * scale,
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
                         164.0 * scale
@@ -2941,15 +2938,13 @@ WidgetAction::SelectSearchTab(tab) => {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
             } else if delta != 0 {
-                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Widgets <-> Focus <-> Shelf <-> Perf!
+                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Widgets <-> Focus <-> Shelf!
                 self.expanded_panel = match (self.expanded_panel, delta < 0) {
                     (ExpandedPanel::Media, true) => ExpandedPanel::Widgets,
                     (ExpandedPanel::Widgets, true) => ExpandedPanel::Focus,
                     (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
-                    (ExpandedPanel::Shelf, true) => ExpandedPanel::Perf,
-                    (ExpandedPanel::Perf, true) => ExpandedPanel::Media,
-                    (ExpandedPanel::Media, false) => ExpandedPanel::Perf,
-                    (ExpandedPanel::Perf, false) => ExpandedPanel::Shelf,
+                    (ExpandedPanel::Shelf, true) => ExpandedPanel::Media,
+                    (ExpandedPanel::Media, false) => ExpandedPanel::Shelf,
                     (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
                     (ExpandedPanel::Focus, false) => ExpandedPanel::Widgets,
                     (ExpandedPanel::Widgets, false) => ExpandedPanel::Media,
@@ -5540,7 +5535,6 @@ WidgetAction::SelectSearchTab(tab) => {
                 ExpandedPanel::Widgets,
                 ExpandedPanel::Focus,
                 ExpandedPanel::Shelf,
-                ExpandedPanel::Perf,
             ];
             let spacing = 12.5;
             let total_h = (panels.len() as f32 - 1.0) * spacing;
@@ -6485,153 +6479,6 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
             }
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::Shelf);
-            return;
-        }
-
-        if self.expanded_panel == ExpandedPanel::Perf {
-            let hdr_txt = tr.perf_title.to_uppercase();
-            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
-                .clamp(80.0, 200.0);
-            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
-            r.draw_text(
-                &hdr_txt,
-                art_x,
-                art_y + 2.0,
-                hdr_w,
-                20.0,
-                family,
-                10.0 * fscale,
-                700,
-                accent,
-                TextAlign::Center,
-                crisp,
-            );
-
-            let panel_x = cx + pad_x;
-            let panel_y = cy + 48.0 * s;
-            let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - 62.0 * s).max(96.0);
-            r.draw_liquid_glass_panel(
-                panel_x,
-                panel_y,
-                panel_w,
-                panel_h,
-                16.0 * s,
-                neutral_glass,
-                self.config.specular_intensity,
-            );
-
-            let bar_x = panel_x + 14.0;
-            let bar_w = (panel_w - 28.0).max(80.0);
-
-            // Row 1: CPU Load
-            let cpu = self.stats.cpu_percent.min(100);
-            let cpu_y = panel_y + 12.0;
-            r.draw_text(
-                "CPU",
-                bar_x,
-                cpu_y,
-                48.0,
-                16.0,
-                family,
-                11.0 * fscale,
-                700,
-                Rgba::new(1.0, 1.0, 1.0, 0.72),
-                TextAlign::Left,
-                crisp,
-            );
-            let cpu_detail = format!("{cpu}%  \u{00B7}  {} {}", self.hardware.cpu_cores, tr.perf_cores);
-            r.draw_text(
-                &cpu_detail,
-                bar_x + 52.0,
-                cpu_y,
-                bar_w - 52.0,
-                16.0,
-                family,
-                11.5 * fscale,
-                700,
-                if cpu >= 85 {
-                    Rgba::u8(248, 113, 113, 0.98)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.96)
-                },
-                TextAlign::Right,
-                crisp,
-            );
-            r.fill_rounded_rect(bar_x, cpu_y + 19.0, bar_w, 5.5, 2.75, Rgba::new(1.0, 1.0, 1.0, 0.16));
-            let cpu_fill = (bar_w * (cpu as f32 / 100.0)).max(if cpu > 0 { 4.0 } else { 0.0 });
-            if cpu_fill > 0.5 {
-                r.fill_rounded_rect(
-                    bar_x,
-                    cpu_y + 19.0,
-                    cpu_fill,
-                    5.5,
-                    2.75,
-                    if cpu >= 85 {
-                        Rgba::u8(248, 113, 113, 0.95)
-                    } else {
-                        accent
-                    },
-                );
-            }
-
-            // Row 2: System RAM
-            let ram = self.stats.ram_percent.min(100);
-            let ram_y = panel_y + 48.0;
-            r.draw_text(
-                "RAM",
-                bar_x,
-                ram_y,
-                48.0,
-                16.0,
-                family,
-                11.0 * fscale,
-                700,
-                Rgba::new(1.0, 1.0, 1.0, 0.72),
-                TextAlign::Left,
-                crisp,
-            );
-            let total_gb = if self.stats.ram_total_gb > 0.1 {
-                self.stats.ram_total_gb
-            } else {
-                self.hardware.total_ram_gb
-            };
-            let ram_detail = format!("{ram}%  \u{00B7}  {:.1} / {:.1} GB", self.stats.ram_used_gb, total_gb);
-            r.draw_text(
-                &ram_detail,
-                bar_x + 52.0,
-                ram_y,
-                bar_w - 52.0,
-                16.0,
-                family,
-                11.5 * fscale,
-                700,
-                if ram >= 88 {
-                    Rgba::u8(248, 113, 113, 0.98)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.96)
-                },
-                TextAlign::Right,
-                crisp,
-            );
-            r.fill_rounded_rect(bar_x, ram_y + 19.0, bar_w, 5.5, 2.75, Rgba::new(1.0, 1.0, 1.0, 0.16));
-            let ram_fill = (bar_w * (ram as f32 / 100.0)).max(if ram > 0 { 4.0 } else { 0.0 });
-            if ram_fill > 0.5 {
-                r.fill_rounded_rect(
-                    bar_x,
-                    ram_y + 19.0,
-                    ram_fill,
-                    5.5,
-                    2.75,
-                    if ram >= 88 {
-                        Rgba::u8(248, 113, 113, 0.95)
-                    } else {
-                        accent
-                    },
-                );
-            }
-
-            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Perf);
             return;
         }
 
@@ -12733,14 +12580,11 @@ mod tests {
         assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
         assert!(ui.on_wheel(-120).is_empty());
-        assert_eq!(ui.expanded_panel, ExpandedPanel::Perf);
-        assert!(ui.wants_live_sys_stats());
-        assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
         assert!(!ui.wants_live_sys_stats());
         // Wheel up cycles backwards
         assert!(ui.on_wheel(120).is_empty());
-        assert_eq!(ui.expanded_panel, ExpandedPanel::Perf);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
     }
 
     #[test]

@@ -339,9 +339,14 @@ pub fn weather_label_for_wmo(code: u16, lang: Lang) -> &'static str {
     }
 }
 
+fn is_auto_weather_city(city: &str) -> bool {
+    let trimmed = city.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto")
+}
+
 fn resolve_location(http: &mut WinHttpClient, city: &str) -> Option<(f64, f64, String)> {
     let trimmed = city.trim();
-    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
+    if !is_auto_weather_city(trimmed) {
         let q = format!(
             "/v1/search?name={}&count=1&language=en&format=json",
             url_encode_component(trimmed)
@@ -358,10 +363,6 @@ fn resolve_location(http: &mut WinHttpClient, city: &str) -> Option<(f64, f64, S
                 }
             }
         }
-        return None;
-    }
-
-    if !trimmed.eq_ignore_ascii_case("auto") {
         return None;
     }
 
@@ -550,5 +551,14 @@ mod tests {
         assert_eq!(days_in_month(2026, 2), 28);
         assert_eq!(shift_month(2026, 1, -1), (2025, 12));
         assert_eq!(shift_month(2026, 12, 1), (2027, 1));
+    }
+
+    #[test]
+    fn weather_city_empty_or_auto_uses_ip_location() {
+        assert!(is_auto_weather_city(""));
+        assert!(is_auto_weather_city("   "));
+        assert!(is_auto_weather_city("auto"));
+        assert!(is_auto_weather_city("AUTO"));
+        assert!(!is_auto_weather_city("Hanoi"));
     }
 }
