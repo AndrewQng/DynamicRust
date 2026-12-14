@@ -9210,12 +9210,12 @@ fn draw_constellation(
     let core = crate::zodiac::lerp(z.glow, (1.0, 1.0, 1.0), 0.65);
     let line = Rgba::new(gr, gg, gb, 0.42 * fade);
     for &(a, b) in c.lines {
-        let (x1, y1, _) = pts[a];
-        let (x2, y2, _) = pts[b];
+        let (x1, y1, _, _) = pts[a];
+        let (x2, y2, _, _) = pts[b];
         r.draw_line(x1, y1, x2, y2, 0.9, line);
     }
-    for &(x, y, rad) in &pts {
-        r.fill_circle(x, y, rad * 2.6, Rgba::new(gr, gg, gb, 0.20 * fade));
+    for &(x, y, rad, halo) in &pts {
+        r.fill_circle(x, y, halo, Rgba::new(gr, gg, gb, 0.20 * fade));
         r.fill_circle(x, y, rad, Rgba::new(core.0, core.1, core.2, 0.92 * fade));
     }
 }

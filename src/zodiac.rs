@@ -37,17 +37,32 @@ pub struct Constellation {
 
 impl Constellation {
     /// Fits the figure into a box centered on (`cx`, `cy`) with at most `max_w` × `max_h`,
-    /// returning star positions and core radii in the same units.
-    pub fn fit(&self, cx: f32, cy: f32, max_w: f32, max_h: f32) -> Vec<(f32, f32, f32)> {
+    /// returning star positions, core radii and halo radii in the same units.
+    ///
+    /// Sizes follow magnitude, but a star never claims more than its share of the gap to its
+    /// nearest neighbour, so tight groups (the Hyades V in Taurus) stay separate dots at small
+    /// sizes instead of merging into one smear. Spread-out figures are unaffected.
+    pub fn fit(&self, cx: f32, cy: f32, max_w: f32, max_h: f32) -> Vec<(f32, f32, f32, f32)> {
         let w = max_w.min(max_h / self.aspect).max(0.0);
         let h = w * self.aspect;
         let (x0, y0) = (cx - w * 0.5, cy - h * 0.5);
+        let pos: Vec<(f32, f32)> = self.stars.iter().map(|&(x, y, _)| (x0 + x * w, y0 + y * w)).collect();
         self.stars
             .iter()
-            .map(|&(x, y, mag)| {
+            .enumerate()
+            .map(|(i, &(_, _, mag))| {
+                let (px, py) = pos[i];
+                let near = pos
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != i)
+                    .map(|(_, &(qx, qy))| (qx - px).hypot(qy - py))
+                    .fold(f32::INFINITY, f32::min);
                 // mag 1.3 (Regulus) -> 2.2, mag 4 -> ~1.0
                 let r = (2.8 - mag * 0.45).clamp(0.9, 2.3);
-                (x0 + x * w, y0 + y * w, r)
+                let core = r.min((near * 0.36).max(0.9));
+                let halo = (r * 2.6).min((near * 0.55).max(core * 1.3));
+                (px, py, core, halo)
             })
             .collect()
     }
@@ -160,6 +175,78 @@ const PISCES_LINES: [(usize, usize); 17] = [
     (13, 14),
     (14, 15),
     (15, 11),
+];
+
+// Coordinates below: Hipparcos main catalogue (VizieR I/239/hip_main) RA/Dec ICRS and Vmag,
+// same projection as above. Generator data and star list: docs/zodiac/design/phase-2.html.
+
+// Taurus: the horns from Elnath through Tau to Ain and from Aldebaran to Zeta, the Hyades V
+// (Gamma, Delta1, Ain, Theta2, Aldebaran) at true scale, the forelegs Gamma -> Lambda -> Xi / Omicron.
+// The Pleiades are Alcyone alone, unlinked, as on the IAU chart.
+const TAURUS_STARS: [(f32, f32, f32); 12] = [
+    (0.447, 0.392, 0.87), // 0 Alpha (Aldebaran)
+    (0.104, 0.000, 1.65), // 1 Beta (Elnath)
+    (0.000, 0.226, 2.97), // 2 Zeta (Tianguan)
+    (0.500, 0.412, 3.40), // 3 Theta2 (Chamukuy)
+    (0.565, 0.419, 3.65), // 4 Gamma (Prima Hyadum)
+    (0.542, 0.361, 3.77), // 5 Delta1 (Secunda Hyadum)
+    (0.500, 0.311, 3.53), // 6 Epsilon (Ain)
+    (0.404, 0.196, 4.27), // 7 Tau
+    (0.710, 0.512, 3.41), // 8 Lambda
+    (0.979, 0.588, 3.73), // 9 Xi
+    (1.000, 0.610, 3.61), // 10 Omicron
+    (0.789, 0.149, 2.85), // 11 Eta (Alcyone, Pleiades)
+];
+const TAURUS_LINES: [(usize, usize); 10] = [
+    (1, 7),
+    (7, 6),
+    (6, 5),
+    (5, 4),
+    (4, 3),
+    (3, 0),
+    (0, 2),
+    (4, 8),
+    (8, 9),
+    (8, 10),
+];
+
+// Gemini, full figure: Castor's body (Castor, Tau, Mebsuta, Tejat, Propus) with Theta and Nu,
+// Pollux's body (Pollux, Upsilon, Wasat, Mekbuda, Alhena) with Kappa and Lambda -> Alzirr,
+// the twins joined hand to hand through Iota. Taller than wide (aspect 1.03).
+const GEMINI_STARS: [(f32, f32, f32); 16] = [
+    (0.133, 0.089, 1.58), // 0 Alpha (Castor)
+    (0.004, 0.269, 1.16), // 1 Beta (Pollux)
+    (0.376, 0.183, 4.41), // 2 Tau
+    (0.566, 0.000, 3.60), // 3 Theta
+    (0.668, 0.429, 3.06), // 4 Epsilon (Mebsuta)
+    (0.846, 0.661, 4.13), // 5 Nu
+    (0.908, 0.545, 2.87), // 6 Mu (Tejat)
+    (1.000, 0.539, 3.31), // 7 Eta (Propus)
+    (0.217, 0.296, 3.78), // 8 Iota
+    (0.103, 0.333, 4.06), // 9 Upsilon
+    (0.000, 0.448, 3.57), // 10 Kappa
+    (0.267, 0.580, 3.50), // 11 Delta (Wasat)
+    (0.446, 0.652, 4.01), // 12 Zeta (Mekbuda)
+    (0.753, 0.851, 1.93), // 13 Gamma (Alhena)
+    (0.282, 0.845, 3.58), // 14 Lambda
+    (0.669, 1.026, 3.35), // 15 Xi (Alzirr)
+];
+const GEMINI_LINES: [(usize, usize); 15] = [
+    (0, 2),
+    (2, 3),
+    (2, 4),
+    (4, 5),
+    (4, 6),
+    (6, 7),
+    (2, 8),
+    (8, 9),
+    (1, 9),
+    (9, 10),
+    (9, 11),
+    (11, 12),
+    (12, 13),
+    (11, 14),
+    (14, 15),
 ];
 
 /// One stroke command of a sign glyph, in a 24 × 24 box (y down).
@@ -381,7 +468,7 @@ pub enum Element {
 /// How much album-art color leaks into a zodiac glass when Ambient Glow is on.
 pub const ART_MIX: f32 = 0.30;
 
-pub const THEMES: [ZodiacTheme; 4] = [
+pub const THEMES: [ZodiacTheme; 6] = [
     // Aries — cardinal fire: ember red, oxblood core, hot coral light.
     ZodiacTheme {
         id: "aries",
@@ -441,6 +528,38 @@ pub const THEMES: [ZodiacTheme; 4] = [
             aspect: 0.686,
             stars: &PISCES_STARS,
             lines: &PISCES_LINES,
+        },
+    },
+    // Taurus — fixed earth: malachite, one deep green from top to bottom with a lit vein at the
+    // base. Chosen 2026-12-15 as variant T2 in docs/zodiac/design/phase-2.html.
+    ZodiacTheme {
+        id: "taurus",
+        element: Element::Earth,
+        top: (0.10, 0.46, 0.30),
+        mid: (0.02, 0.10, 0.06),
+        bot: (0.12, 0.34, 0.22),
+        glow: (0.48, 0.90, 0.64),
+        accent: "#3ddc84",
+        constellation: Constellation {
+            aspect: 0.610,
+            stars: &TAURUS_STARS,
+            lines: &TAURUS_LINES,
+        },
+    },
+    // Gemini — mutable air: "citrine silver", cool silver above and a lime glint below; the
+    // accent leans green so it never reads as Leo's amber. Chosen 2026-12-15 as variant G2.
+    ZodiacTheme {
+        id: "gemini",
+        element: Element::Air,
+        top: (0.72, 0.75, 0.80),
+        mid: (0.10, 0.11, 0.13),
+        bot: (0.46, 0.52, 0.32),
+        glow: (0.94, 1.00, 0.66),
+        accent: "#d4ec5c",
+        constellation: Constellation {
+            aspect: 1.026,
+            stars: &GEMINI_STARS,
+            lines: &GEMINI_LINES,
         },
     },
 ];
@@ -612,6 +731,8 @@ mod tests {
         assert!(theme("leo").is_some());
         assert!(theme("aquarius").is_some());
         assert!(theme("pisces").is_some());
+        assert!(theme("taurus").is_some());
+        assert!(theme("gemini").is_some());
         assert!(theme("liquid").is_none());
         for (i, a) in THEMES.iter().enumerate() {
             for b in &THEMES[i + 1..] {
@@ -632,10 +753,30 @@ mod tests {
                 assert!(a < c.stars.len() && b < c.stars.len() && a != b);
             }
             let pts = c.fit(100.0, 50.0, 80.0, 30.0);
-            for &(x, y, _) in &pts {
+            for &(x, y, core, halo) in &pts {
                 assert!((60.0..=140.0).contains(&x) && (35.0..=65.0).contains(&y));
+                assert!((0.9..=2.3).contains(&core) && halo >= core);
             }
         }
+    }
+
+    #[test]
+    fn crowded_stars_keep_their_cores_apart() {
+        // Taurus in a picker tile: the Hyades sit ~4 px apart around Aldebaran.
+        let (_, t) = theme("taurus").unwrap();
+        let pts = t.constellation.fit(60.0, 30.0, 81.0, 44.0);
+        for (i, a) in pts.iter().enumerate() {
+            for b in &pts[i + 1..] {
+                let d = (a.0 - b.0).hypot(a.1 - b.1);
+                if d > 2.6 {
+                    assert!(a.2 + b.2 < d - 0.5, "cores touch at {d:.1} px");
+                }
+            }
+        }
+        // A spread-out figure keeps its magnitude sizes: Regulus stays the biggest dot.
+        let (_, leo) = theme("leo").unwrap();
+        let p = leo.constellation.fit(60.0, 30.0, 81.0, 44.0);
+        assert!((p[0].2 - (2.8f32 - 1.35 * 0.45)).abs() < 1e-4);
     }
 
     #[test]
