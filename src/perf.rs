@@ -9,7 +9,9 @@ pub struct HardwareProfile {
     pub effective_fps_target: u32,
     #[allow(dead_code)]
     pub effective_hit_test_hz: u32,
+    #[allow(dead_code)]
     pub cpu_cores: u32,
+    #[allow(dead_code)]
     pub total_ram_gb: f32,
     pub app_ram_mb: f32,
 }
