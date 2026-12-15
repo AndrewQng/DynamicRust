@@ -361,6 +361,61 @@ const SCORPIO_LINES: [(usize, usize); 16] = [
     (15, 16),
 ];
 
+// Sagittarius, the Teapot: spout Alnasl - Kaus Media - Kaus Australis, lid Kaus Media - Kaus Borealis -
+// Phi, body Kaus Media - Phi - Ascella - Kaus Australis, handle Phi - Nunki - Tau - Ascella. Hipparcos
+// (VizieR I/239) HIP 90185 89931 88635 90496 92041 92855 93864 93506, gnomonic, east left.
+const SAGITTARIUS_STARS: [(f32, f32, f32); 8] = [
+    (0.693, 0.673, 1.79), // 0 Epsilon (Kaus Australis)
+    (0.755, 0.333, 2.72), // 1 Delta (Kaus Media)
+    (1.000, 0.391, 2.98), // 2 Gamma2 (Alnasl)
+    (0.650, 0.000, 2.82), // 3 Lambda (Kaus Borealis)
+    (0.353, 0.116, 3.17), // 4 Phi
+    (0.191, 0.068, 2.05), // 5 Sigma (Nunki)
+    (0.000, 0.180, 3.32), // 6 Tau
+    (0.081, 0.341, 2.60), // 7 Zeta (Ascella)
+];
+const SAGITTARIUS_LINES: [(usize, usize); 11] = [
+    (2, 1),
+    (2, 0),
+    (1, 0),
+    (1, 3),
+    (3, 4),
+    (1, 4),
+    (4, 7),
+    (7, 0),
+    (4, 5),
+    (5, 6),
+    (6, 7),
+];
+
+// Capricornus, a closed arrowhead: north edge Algedi - Theta - Iota - Nashira - Deneb Algedi, south
+// edge Dabih - Psi - Omega - 24 (A) - Zeta - Deneb Algedi. Hipparcos HIP 100064 100345 102485 102978
+// 104234 105881 107556 106985 105515 104139, gnomonic, east left.
+const CAPRICORN_STARS: [(f32, f32, f32); 10] = [
+    (1.000, 0.000, 3.58), // 0 Alpha2 (Algedi)
+    (0.959, 0.103, 3.05), // 1 Beta1 (Dabih)
+    (0.663, 0.575, 4.13), // 2 Psi
+    (0.602, 0.650, 4.12), // 3 Omega
+    (0.445, 0.560, 4.49), // 4 24 Cap (A)
+    (0.237, 0.445, 3.77), // 5 Zeta
+    (0.000, 0.165, 2.85), // 6 Delta (Deneb Algedi)
+    (0.080, 0.186, 3.69), // 7 Gamma (Nashira)
+    (0.278, 0.188, 4.28), // 8 Iota
+    (0.456, 0.204, 4.08), // 9 Theta
+];
+const CAPRICORN_LINES: [(usize, usize); 10] = [
+    (0, 1),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (4, 5),
+    (5, 6),
+    (6, 7),
+    (7, 8),
+    (8, 9),
+    (9, 0),
+];
+
 /// One stroke command of a sign glyph, in a 24 × 24 box (y down).
 /// `O` is a full circle (cx, cy, r) drawn as its own closed figure.
 #[derive(Clone, Copy, Debug)]
@@ -580,7 +635,7 @@ pub enum Element {
 /// How much album-art color leaks into a zodiac glass when Ambient Glow is on.
 pub const ART_MIX: f32 = 0.30;
 
-pub const THEMES: [ZodiacTheme; 10] = [
+pub const THEMES: [ZodiacTheme; 12] = [
     // Aries — cardinal fire: ember red, oxblood core, hot coral light.
     ZodiacTheme {
         id: "aries",
@@ -747,6 +802,40 @@ pub const THEMES: [ZodiacTheme; 10] = [
             aspect: 1.047,
             stars: &SCORPIO_STARS,
             lines: &SCORPIO_LINES,
+        },
+    },
+    // Sagittarius — mutable fire: "royal ember", royal violet over a smouldering rose-ash base.
+    // Chosen 2026-12-16 as variant N1 in docs/zodiac/design/phase-5.html.
+    ZodiacTheme {
+        id: "sagittarius",
+        element: Element::Fire,
+        top: (0.42, 0.22, 0.74),
+        mid: (0.09, 0.04, 0.18),
+        bot: (0.62, 0.30, 0.40),
+        glow: (0.80, 0.60, 1.00),
+        accent: "#9d6bff",
+        constellation: Constellation {
+            min_core: 0.9,
+            aspect: 0.673,
+            stars: &SAGITTARIUS_STARS,
+            lines: &SAGITTARIUS_LINES,
+        },
+    },
+    // Capricorn — cardinal earth: "slate & brass", cool slate above, yellow brass below, kept cooler
+    // than Virgo's terracotta. Chosen 2026-12-16 as variant K2.
+    ZodiacTheme {
+        id: "capricorn",
+        element: Element::Earth,
+        top: (0.42, 0.46, 0.52),
+        mid: (0.06, 0.07, 0.09),
+        bot: (0.52, 0.46, 0.28),
+        glow: (0.94, 0.86, 0.60),
+        accent: "#cdb46a",
+        constellation: Constellation {
+            min_core: 0.9,
+            aspect: 0.650,
+            stars: &CAPRICORN_STARS,
+            lines: &CAPRICORN_LINES,
         },
     },
 ];
@@ -924,7 +1013,11 @@ mod tests {
         assert!(theme("virgo").is_some());
         assert!(theme("libra").is_some());
         assert!(theme("scorpio").is_some());
+        assert!(theme("sagittarius").is_some());
+        assert!(theme("capricorn").is_some());
         assert!(theme("liquid").is_none());
+        // All twelve signs are pickable now.
+        assert!(SIGNS.iter().all(|s| s.theme().is_some()));
         for (i, a) in THEMES.iter().enumerate() {
             for b in &THEMES[i + 1..] {
                 assert_ne!(a.id, b.id);
