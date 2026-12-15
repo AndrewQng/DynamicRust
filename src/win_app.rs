@@ -44,23 +44,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GetClassNameW, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics, GetWindow, GetWindowLongW,
-    GetWindowRect, GUI_INMOVESIZE, GUITHREADINFO,
-    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
-    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW,
-    MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowExW, FindWindowW, GetClassNameW, GetCursorPos, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindow, GetWindowLongW, GetWindowRect, GUI_INMOVESIZE, GUITHREADINFO, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MSGFLT_ALLOW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV,
+    HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE,
+    QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_COPYDATA, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 #[cfg(target_pointer_width = "64")]
 use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
@@ -78,6 +78,7 @@ const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
 const WM_APP_WEATHER: u32 = WM_APP + 13;
 const WM_APP_SEARCH: u32 = WM_APP + 15;
+const WM_APP_CONTROL_CENTER: u32 = WM_APP + 16;
 const WM_IME_SETCONTEXT: u32 = 0x0281;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_COMPOSITION: u32 = 0x010F;
@@ -377,6 +378,7 @@ struct AppContext {
     lyrics_ctrl: LyricsController,
     search_ctrl: crate::search::MusicSearchController,
     weather_ctrl: crate::widgets::WeatherController,
+    cc_ctrl: crate::control_center::ControlCenterController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
@@ -514,14 +516,24 @@ fn ms_until_next_minute() -> u32 {
     }
 }
 
-fn sync_timers(ctx: &mut AppContext) {
-    sync_taskbar_owner(ctx);
-    let want_sys = ctx.ui.wants_live_sys_stats();
+fn sync_telemetry_worker(ctx: &mut AppContext) {
+    let mask = if ctx.visible && !ctx.hidden_by_fullscreen {
+        ctx.ui.telemetry_sensor_mask()
+    } else {
+        0
+    };
+    let want_sys = mask != 0;
+    let prev_mask = ctx.sys_ctrl.sensor_mask.swap(mask, Ordering::Relaxed);
     let prev_sys = ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed);
-    if want_sys && !prev_sys {
+    if want_sys && (!prev_sys || mask != prev_mask) {
         ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
         ctx.sys_ctrl.trigger_refresh();
     }
+}
+
+fn sync_timers(ctx: &mut AppContext) {
+    sync_taskbar_owner(ctx);
+    sync_telemetry_worker(ctx);
     unsafe {
         // 1. Minute-aligned clock timer (only active when show_clock is enabled!)
         if ctx.ui.config.show_clock {
@@ -1169,10 +1181,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 let _ = config::save_config(&ctx.ui.config);
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
-                let prev_sys = ctx
-                    .sys_ctrl
-                    .active_flag
-                    .swap(ctx.ui.config.show_sys_stats, Ordering::Relaxed);
+                sync_telemetry_worker(ctx);
                 let prev_bat = ctx
                     .sys_ctrl
                     .battery_flag
@@ -1192,8 +1201,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     .set_web_browsing_mode(ctx.ui.config.web_browsing_mode);
                 ctx.media_ctrl
                     .set_spotify_client_id(&ctx.ui.config.spotify_client_id);
-                if (ctx.ui.config.show_sys_stats && !prev_sys)
-                    || (ctx.ui.config.show_battery && !prev_bat)
+                if (ctx.ui.config.show_battery && !prev_bat)
                     || (ctx.ui.config.show_privacy_dots && !prev_priv)
                 {
                     ctx.sys_ctrl.trigger_refresh();
@@ -1330,9 +1338,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 let _ = config::save_config(&def);
                 ctx.ui.config = def;
                 apply_ghost_mode(ctx.hwnd, false);
-                ctx.sys_ctrl
-                    .active_flag
-                    .store(ctx.ui.config.show_sys_stats, Ordering::Relaxed);
+                sync_telemetry_worker(ctx);
                 ctx.sys_ctrl
                     .battery_flag
                     .store(ctx.ui.config.show_battery, Ordering::Relaxed);
@@ -1484,6 +1490,25 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             UiEffect::RefreshWeather { force } => {
                 ctx.weather_ctrl
                     .request_refresh(&ctx.ui.config.weather_city, force);
+            }
+            UiEffect::RefreshControlCenter => {
+                ctx.cc_ctrl.refresh();
+            }
+            UiEffect::SetBrightness(pct) => {
+                ctx.last_brightness = Some(pct);
+                ctx.cc_ctrl.set_brightness(pct);
+            }
+            UiEffect::ToggleWifi => {
+                ctx.cc_ctrl.toggle_wifi();
+            }
+            UiEffect::ToggleBluetooth => {
+                ctx.cc_ctrl.toggle_bluetooth();
+            }
+            UiEffect::TogglePowerSaver => {
+                ctx.cc_ctrl.toggle_power_saver();
+            }
+            UiEffect::LockScreen => {
+                ctx.cc_ctrl.lock_screen();
             }
         }
     }
@@ -1834,6 +1859,16 @@ unsafe extern "system" fn wnd_proc(
                     let data = wx.clone();
                     drop(wx);
                     ctx.ui.on_weather_update(data);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_CONTROL_CENTER => {
+            with_ctx(|ctx| {
+                if let Ok(cc) = ctx.cc_ctrl.latest.lock() {
+                    let data = cc.clone();
+                    drop(cc);
+                    ctx.ui.on_control_center_update(data);
                 }
             });
             LRESULT(0)
@@ -2329,6 +2364,11 @@ pub fn run() {
     extend_dwm_glass_frame(hwnd);
     unsafe {
         DragAcceptFiles(hwnd, true);
+        // allow Explorer drag-and-drop across UIPI when elevated
+        const WM_COPYGLOBALDATA: u32 = 0x0049;
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None);
     }
 
     let (phys_w, phys_h, init_expand_up, init_align, init_rect, actual_dpi) =
@@ -2392,15 +2432,40 @@ pub fn run() {
     let lyrics_ctrl = lyrics::start_lyrics_service(hwnd_raw, WM_APP_LYRICS);
     let search_ctrl = crate::search::start_search_service(hwnd_raw, WM_APP_SEARCH);
     let weather_ctrl = crate::widgets::start_weather_service(hwnd_raw, WM_APP_WEATHER);
+    let cc_ctrl = crate::control_center::start_control_center_service(
+        hwnd_raw,
+        WM_APP_CONTROL_CENTER,
+    );
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,
         WM_APP_NOTIFICATION,
         initial_cfg.show_notifications,
     );
+    let init_mask = if initial_cfg.show_sys_stats {
+        let mut m = 0u8;
+        if initial_cfg.telemetry_cpu_pct {
+            m |= crate::telemetry::BIT_CPU_PCT;
+        }
+        if initial_cfg.telemetry_cpu_temp {
+            m |= crate::telemetry::BIT_CPU_TEMP;
+        }
+        if initial_cfg.telemetry_ram_pct {
+            m |= crate::telemetry::BIT_RAM_PCT;
+        }
+        if initial_cfg.telemetry_gpu_pct {
+            m |= crate::telemetry::BIT_GPU_PCT;
+        }
+        if initial_cfg.telemetry_gpu_temp {
+            m |= crate::telemetry::BIT_GPU_TEMP;
+        }
+        m
+    } else {
+        0
+    };
     let sys_ctrl = system::start_system_monitor(
         hwnd_raw,
         WM_APP_STATS,
-        initial_cfg.show_sys_stats,
+        init_mask,
         initial_cfg.show_battery,
         initial_cfg.show_privacy_dots,
     );
@@ -2446,6 +2511,7 @@ pub fn run() {
             lyrics_ctrl,
             search_ctrl,
             weather_ctrl,
+            cc_ctrl,
             notif_ctrl,
             sys_ctrl,
             volume_latest,
@@ -2626,13 +2692,7 @@ pub fn run() {
                     let prev_cap = ctx.ui.capsule_rect;
                     let effects = ctx.ui.tick(dt);
                     apply_effects(ctx, effects);
-                    let want_sys = ctx.ui.wants_live_sys_stats();
-                    if ctx.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed) != want_sys
-                        && want_sys
-                    {
-                        ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
-                        ctx.sys_ctrl.trigger_refresh();
-                    }
+                    sync_telemetry_worker(ctx);
 
                     // Re-verify click-through if the capsule resized under a stationary cursor
                     let cur_cap = ctx.ui.capsule_rect;

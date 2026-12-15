@@ -49,7 +49,34 @@ fn main() {
     let res_file = out_dir.join("app_icon.res");
 
     let escaped = icon_path.to_string_lossy().replace('\\', "\\\\");
-    let rc_content = format!("1 ICON \"{escaped}\"\n");
+    let mut rc_content = format!("1 ICON \"{escaped}\"\n");
+
+    // embed UAC manifest only in release so cargo test runs without elevation
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        let manifest_file = out_dir.join("app.manifest");
+        let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#;
+        if fs::write(&manifest_file, manifest_xml).is_err() {
+            return;
+        }
+        let escaped_manifest = manifest_file.to_string_lossy().replace('\\', "\\\\");
+        rc_content.push_str(&format!("1 24 \"{escaped_manifest}\"\n"));
+    }
+
     if fs::write(&rc_file, rc_content).is_err() {
         return;
     }
