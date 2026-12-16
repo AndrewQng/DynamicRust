@@ -1,10 +1,10 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{implement, w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, FILETIME,
-    GENERIC_READ, HANDLE, HWND, LPARAM, RECT, S_OK, WPARAM,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, LPARAM, RECT, S_OK, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -54,9 +54,12 @@ pub struct SystemStats {
     pub battery_percent: u8,
     pub is_charging: bool,
     pub cpu_percent: u8,
+    pub cpu_temp_c: Option<i16>,
     pub ram_percent: u8,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    pub gpu_percent: Option<u8>,
+    pub gpu_temp_c: Option<i16>,
     pub camera_active: bool,
     pub mic_active: bool,
 }
@@ -68,9 +71,12 @@ impl Default for SystemStats {
             battery_percent: 100,
             is_charging: true,
             cpu_percent: 0,
+            cpu_temp_c: None,
             ram_percent: 0,
             ram_used_gb: 0.0,
             ram_total_gb: 0.0,
+            gpu_percent: None,
+            gpu_temp_c: None,
             camera_active: false,
             mic_active: false,
         }
@@ -113,6 +119,7 @@ pub struct SystemController {
     pub latest: Arc<Mutex<SystemStats>>,
     wake_event: Arc<WakeEvent>,
     pub active_flag: Arc<AtomicBool>,
+    pub sensor_mask: Arc<AtomicU8>,
     pub battery_flag: Arc<AtomicBool>,
     pub privacy_flag: Arc<AtomicBool>,
 }
@@ -668,18 +675,32 @@ pub fn set_start_with_windows(enable: bool) -> bool {
     }
 }
 
+const IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS: u32 = 0x0023_0494;
+const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
+const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
+
+#[repr(C)]
+#[derive(Default)]
+struct DisplayBrightness {
+    display_policy: u8,
+    ac_brightness: u8,
+    dc_brightness: u8,
+}
+
+/// Snaps `pct` to the nearest discrete backlight level supported by the panel.
+pub fn snap_brightness_level(pct: u8, levels: &[u8]) -> u8 {
+    let clamped = pct.min(100);
+    levels
+        .iter()
+        .copied()
+        .min_by_key(|&lv| lv.abs_diff(clamped))
+        .unwrap_or(clamped)
+}
+
 /// Queries the internal laptop LCD panel brightness (`0..=100%`) directly via `\\.\LCD`
 /// `IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS` (`<0.05 ms`, zero WMI/COM overhead).
 /// Returns `None` on desktop PCs without an internal laptop panel.
 pub fn read_laptop_brightness() -> Option<u8> {
-    const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
-    #[repr(C)]
-    #[derive(Default)]
-    struct DisplayBrightness {
-        display_policy: u8,
-        ac_brightness: u8,
-        dc_brightness: u8,
-    }
     unsafe {
         let handle = CreateFileW(
             w!("\\\\.\\LCD"),
@@ -708,13 +729,72 @@ pub fn read_laptop_brightness() -> Option<u8> {
         if !ok || bytes_ret < 3 {
             return None;
         }
-        // display_policy bit 1 = AC, bit 2 = DC
-        let val = if (db.display_policy & 0x02) != 0 && (db.display_policy & 0x01) == 0 {
+        let mut sps = SYSTEM_POWER_STATUS::default();
+        let on_battery = GetSystemPowerStatus(&mut sps).is_ok() && sps.ACLineStatus == 0;
+        // check power source directly because many laptops set both AC/DC policy bits
+        let val = if (db.display_policy & 0x02) != 0 && (on_battery || (db.display_policy & 0x01) == 0)
+        {
             db.dc_brightness
         } else {
             db.ac_brightness
         };
         Some(val.min(100))
+    }
+}
+
+/// Sets the internal laptop LCD panel brightness (`0..=100%`) directly via `\\.\LCD`.
+pub fn set_laptop_brightness(pct: u8) -> bool {
+    let clamped = pct.min(100);
+    unsafe {
+        let Ok(handle) = CreateFileW(
+            w!("\\\\.\\LCD"),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        ) else {
+            return false;
+        };
+        let mut levels = [0u8; 256];
+        let mut bytes_ret: u32 = 0;
+        let q_ok = DeviceIoControl(
+            handle,
+            IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS,
+            None,
+            0,
+            Some(levels.as_mut_ptr().cast()),
+            levels.len() as u32,
+            Some(&mut bytes_ret),
+            None,
+        )
+        .is_ok();
+        let target = if q_ok && bytes_ret > 0 {
+            let count = (bytes_ret as usize).min(levels.len());
+            snap_brightness_level(clamped, &levels[..count])
+        } else {
+            clamped
+        };
+        let mut db = DisplayBrightness {
+            display_policy: 0x03,
+            ac_brightness: target,
+            dc_brightness: target,
+        };
+        let mut written: u32 = 0;
+        let set_ok = DeviceIoControl(
+            handle,
+            IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
+            Some((&mut db as *mut DisplayBrightness).cast()),
+            std::mem::size_of::<DisplayBrightness>() as u32,
+            None,
+            0,
+            Some(&mut written),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        set_ok
     }
 }
 
@@ -798,19 +878,21 @@ pub fn start_file_drag_out(path: &str) -> bool {
 pub fn start_system_monitor(
     hwnd_raw: isize,
     msg_id: u32,
-    initially_sys_stats: bool,
+    initial_sensor_mask: u8,
     initially_battery: bool,
     initially_privacy: bool,
 ) -> SystemController {
     let latest = Arc::new(Mutex::new(SystemStats::default()));
     let wake_event = Arc::new(WakeEvent::new().expect("CreateEventW failed"));
-    let active_flag = Arc::new(AtomicBool::new(initially_sys_stats));
+    let active_flag = Arc::new(AtomicBool::new(initial_sensor_mask != 0));
+    let sensor_mask = Arc::new(AtomicU8::new(initial_sensor_mask));
     let battery_flag = Arc::new(AtomicBool::new(initially_battery));
     let privacy_flag = Arc::new(AtomicBool::new(initially_privacy));
 
     let latest_ref = latest.clone();
     let wake_ref = wake_event.clone();
     let active_ref = active_flag.clone();
+    let mask_ref = sensor_mask.clone();
     let battery_ref = battery_flag.clone();
     let privacy_ref = privacy_flag.clone();
 
@@ -822,6 +904,7 @@ pub fn start_system_monitor(
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             let mut sampler = CpuSampler::default();
+            let mut telem = crate::telemetry::TelemetrySampler::new();
             let mut audio_enum: Option<IMMDeviceEnumerator> = None;
             let mut audio_enum_tried = false;
             let mut reg_watcher: Option<ConsentRegWatcher> = None;
@@ -835,12 +918,14 @@ pub fn start_system_monitor(
             let mut force_bat = true;
 
             loop {
-                let want_sys = active_ref.load(Ordering::Relaxed);
+                let mask = mask_ref.load(Ordering::Relaxed);
+                let want_sys = active_ref.load(Ordering::Relaxed) && mask != 0;
                 let want_bat = battery_ref.load(Ordering::Relaxed);
                 let want_priv = privacy_ref.load(Ordering::Relaxed);
 
                 if !want_sys && prev_want_sys {
                     sampler = CpuSampler::default();
+                    telem.reset();
                 }
                 prev_want_sys = want_sys;
 
@@ -877,12 +962,21 @@ pub fn start_system_monitor(
                     } else {
                         (false, 100, true)
                     };
-                    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = if want_sys {
-                        let cpu = sampler.sample_percent();
-                        let (rp, ru, rt) = read_memory();
-                        (cpu, rp, ru, rt)
+                    let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb, extra) = if want_sys {
+                        let cpu = if (mask & crate::telemetry::BIT_CPU_PCT) != 0 {
+                            sampler.sample_percent()
+                        } else {
+                            0
+                        };
+                        let (rp, ru, rt) = if (mask & crate::telemetry::BIT_RAM_PCT) != 0 {
+                            read_memory()
+                        } else {
+                            (0, 0.0, 0.0)
+                        };
+                        let extra = telem.sample(mask);
+                        (cpu, rp, ru, rt, extra)
                     } else {
-                        (0, 0, 0.0, 0.0)
+                        (0, 0, 0.0, 0.0, crate::telemetry::ExtraTelemetry::default())
                     };
                     let (camera_active, mic_active) = if want_priv {
                         let priv_interval = if reg_watcher.is_some() { 15 } else { 3 };
@@ -908,9 +1002,12 @@ pub fn start_system_monitor(
                         battery_percent,
                         is_charging,
                         cpu_percent,
+                        cpu_temp_c: extra.cpu_temp_c,
                         ram_percent,
                         ram_used_gb,
                         ram_total_gb,
+                        gpu_percent: extra.gpu_percent,
+                        gpu_temp_c: extra.gpu_temp_c,
                         camera_active,
                         mic_active,
                     };
@@ -932,7 +1029,7 @@ pub fn start_system_monitor(
 
                 // Event-driven kernel wait!
                 let wait_ms: u32 = if want_sys {
-                    1_400
+                    2_000
                 } else if want_priv {
                     if reg_watcher.is_some() { 15_000 } else { 3_000 }
                 } else if want_bat {
@@ -968,6 +1065,7 @@ pub fn start_system_monitor(
         latest,
         wake_event,
         active_flag,
+        sensor_mask,
         battery_flag,
         privacy_flag,
     }
