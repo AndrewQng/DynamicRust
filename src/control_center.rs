@@ -46,32 +46,54 @@ pub enum ControlCenterCmd {
 
 pub struct ControlCenterController {
     pub latest: Arc<Mutex<ControlCenterState>>,
-    tx: mpsc::Sender<ControlCenterCmd>,
+    tx: Option<mpsc::Sender<ControlCenterCmd>>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ControlCenterController {
     pub fn refresh(&self) {
-        let _ = self.tx.send(ControlCenterCmd::Refresh);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ControlCenterCmd::Refresh);
+        }
     }
 
     pub fn set_brightness(&self, pct: u8) {
-        let _ = self.tx.send(ControlCenterCmd::SetBrightness(pct.min(100)));
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ControlCenterCmd::SetBrightness(pct.min(100)));
+        }
     }
 
     pub fn toggle_wifi(&self) {
-        let _ = self.tx.send(ControlCenterCmd::ToggleWifi);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ControlCenterCmd::ToggleWifi);
+        }
     }
 
     pub fn toggle_bluetooth(&self) {
-        let _ = self.tx.send(ControlCenterCmd::ToggleBluetooth);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ControlCenterCmd::ToggleBluetooth);
+        }
     }
 
     pub fn toggle_power_saver(&self) {
-        let _ = self.tx.send(ControlCenterCmd::TogglePowerSaver);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ControlCenterCmd::TogglePowerSaver);
+        }
     }
 
     pub fn lock_screen(&self) {
-        let _ = self.tx.send(ControlCenterCmd::LockScreen);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(ControlCenterCmd::LockScreen);
+        }
+    }
+}
+
+impl Drop for ControlCenterController {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -105,9 +127,8 @@ fn start_control_center_inner(
     let (tx, rx) = mpsc::channel::<ControlCenterCmd>();
     let latest_bg = latest.clone();
 
-    let _ = std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("control-center".to_string())
-        .stack_size(256 * 1024)
         .spawn(move || {
             let mut backend = PlatformBackend::new(hwnd_raw);
             let mut pending: VecDeque<ControlCenterCmd> = VecDeque::new();
@@ -198,9 +219,14 @@ fn start_control_center_inner(
                     }
                 }
             }
-        });
+        })
+        .ok();
 
-    ControlCenterController { latest, tx }
+    ControlCenterController {
+        latest,
+        tx: Some(tx),
+        worker,
+    }
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -219,8 +245,11 @@ pub(crate) fn scale_gamma_ramp(baseline: &[u16; 768], pct: u8) -> [u16; 768] {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{scale_gamma_ramp, ControlCenterState};
+    use std::sync::mpsc;
+    use std::time::Duration;
     use windows::core::{w, BSTR, GUID, PCSTR, PCWSTR, VARIANT};
     use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+    use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
     use windows::Win32::Devices::Display::{
         DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
         GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, SetMonitorBrightness,
@@ -237,9 +266,10 @@ mod platform {
         COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
         SAFEARRAY,
     };
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Ole::{
-        SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+        SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound,
+        SafeArrayUnaccessData,
     };
     use windows::Win32::System::Power::{
         GetSystemPowerStatus, PowerGetActiveScheme, PowerSetActiveScheme, SYSTEM_POWER_STATUS,
@@ -248,11 +278,36 @@ mod platform {
     use windows::Win32::System::Shutdown::LockWorkStation;
     use windows::Win32::System::Wmi::{
         IWbemClassObject, IWbemLocator, IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
-        WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
+        WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_GENERIC_FLAG_TYPE,
     };
 
     const RPC_C_AUTHN_WINNT: u32 = 10;
     const RPC_C_AUTHZ_NONE: u32 = 0;
+    const WMI_NEXT_TIMEOUT_MS: i32 = 2_000;
+    const WINRT_RADIO_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+    fn await_winrt_op<T: windows::core::RuntimeType + 'static>(
+        op: &IAsyncOperation<T>,
+        timeout: Duration,
+    ) -> Option<T> {
+        if op.Status().ok() == Some(AsyncStatus::Completed) {
+            return op.GetResults().ok();
+        }
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let handler = AsyncOperationCompletedHandler::<T>::new(move |_, _| {
+            let _ = tx.try_send(());
+            Ok(())
+        });
+        if op.SetCompleted(&handler).is_err() {
+            return None;
+        }
+        if op.Status().ok() == Some(AsyncStatus::Completed) || rx.recv_timeout(timeout).is_ok() {
+            op.GetResults().ok()
+        } else {
+            let _ = op.Cancel();
+            None
+        }
+    }
 
     const GUID_OVERLAY_BATTERY_SAVER: GUID =
         GUID::from_u128(0x961cc777_2547_4f9d_8174_7d86181b8a7a);
@@ -619,8 +674,11 @@ mod platform {
                     .ok()?;
                 let mut objs = [None];
                 let mut returned = 0u32;
-                let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                let hr = enumerator.Next(WMI_NEXT_TIMEOUT_MS, &mut objs, &mut returned);
                 if hr.is_err() || returned == 0 {
+                    if hr.is_err() {
+                        self.wmi_services = None;
+                    }
                     return None;
                 }
                 let obj = objs[0].as_ref()?;
@@ -698,8 +756,11 @@ mod platform {
                 loop {
                     let mut objs = [None];
                     let mut returned = 0u32;
-                    let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
+                    let hr = enumerator.Next(WMI_NEXT_TIMEOUT_MS, &mut objs, &mut returned);
                     if hr.is_err() || returned == 0 {
+                        if hr.is_err() {
+                            self.wmi_services = None;
+                        }
                         break;
                     }
                     let Some(ref inst) = objs[0] else {
@@ -826,7 +887,7 @@ mod platform {
             if !self.radio_access_requested {
                 self.radio_access_requested = true;
                 if let Ok(op) = Radio::RequestAccessAsync() {
-                    let _ = op.get();
+                    let _ = await_winrt_op(&op, WINRT_RADIO_TIMEOUT);
                 }
             }
         }
@@ -836,7 +897,7 @@ mod platform {
             let Ok(op) = Radio::GetRadiosAsync() else {
                 return (false, false, false, false);
             };
-            let Ok(list) = op.get() else {
+            let Some(list) = await_winrt_op(&op, WINRT_RADIO_TIMEOUT) else {
                 return (false, false, false, false);
             };
             let count = list.Size().unwrap_or(0);
@@ -869,7 +930,7 @@ mod platform {
             let Ok(op) = Radio::GetRadiosAsync() else {
                 return;
             };
-            let Ok(list) = op.get() else {
+            let Some(list) = await_winrt_op(&op, WINRT_RADIO_TIMEOUT) else {
                 return;
             };
             let count = list.Size().unwrap_or(0);
@@ -893,7 +954,7 @@ mod platform {
             };
             for radio in matches {
                 if let Ok(set_op) = radio.SetStateAsync(next_state) {
-                    let _ = set_op.get();
+                    let _ = await_winrt_op(&set_op, WINRT_RADIO_TIMEOUT);
                 }
             }
         }
@@ -946,7 +1007,7 @@ mod platform {
     }
 
     unsafe fn load_overlay_fns() -> (Option<FnGetOverlay>, Option<FnSetOverlay>) {
-        let Ok(hmod) = LoadLibraryW(w!("powrprof.dll")) else {
+        let Ok(hmod) = GetModuleHandleW(w!("powrprof.dll")) else {
             return (None, None);
         };
         let get_ptr = GetProcAddress(
@@ -980,7 +1041,7 @@ mod platform {
             return None;
         }
         let psa = raw.Anonymous.Anonymous.Anonymous.parray as *const SAFEARRAY;
-        if psa.is_null() {
+        if psa.is_null() || SafeArrayGetDim(psa) != 1 {
             return None;
         }
         let lbound = SafeArrayGetLBound(psa, 1).ok()?;
@@ -988,7 +1049,7 @@ mod platform {
         if ubound < lbound {
             return None;
         }
-        let len = (ubound - lbound + 1) as usize;
+        let len = (ubound as i64 - lbound as i64 + 1) as usize;
         let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         SafeArrayAccessData(psa, &mut data_ptr).ok()?;
         let out = if data_ptr.is_null() {

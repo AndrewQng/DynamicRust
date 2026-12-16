@@ -105,10 +105,13 @@ mod platform {
         CoCreateInstance, CoSetProxyBlanket, CLSCTX_INPROC_SERVER, EOAC_NONE,
         RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
     };
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryExW, LoadLibraryW,
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
     use windows::Win32::System::Wmi::{
         IWbemServices, WbemLocator, WBEM_FLAG_FORWARD_ONLY, WBEM_FLAG_RETURN_IMMEDIATELY,
-        WBEM_GENERIC_FLAG_TYPE, WBEM_INFINITE,
+        WBEM_GENERIC_FLAG_TYPE,
     };
 
     const RPC_C_AUTHN_WINNT: u32 = 10;
@@ -125,11 +128,8 @@ mod platform {
     const MSR_IA32_TEMPERATURE_TARGET: u64 = 0x0000_01A2;
     const MSR_IA32_PACKAGE_THERM_STATUS: u64 = 0x0000_01B1;
     const AMD_SMN_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
-
-    #[cfg(target_arch = "x86_64")]
-    const PAWNIO_INTEL_MSR_BIN: &[u8] = include_bytes!("../packaging/pawnio/IntelMSR.bin");
-    #[cfg(target_arch = "x86_64")]
-    const PAWNIO_AMD_FAM17_BIN: &[u8] = include_bytes!("../packaging/pawnio/AMDFamily17.bin");
+    const WMI_NEXT_TIMEOUT_MS: i32 = 1_000;
+    const MAX_PAWNIO_MODULE_BYTES: usize = 256 * 1024;
 
     #[repr(C)]
     struct D3dkmtOpenAdapterFromLuid {
@@ -290,7 +290,7 @@ mod platform {
     struct AdapterNodeHistory {
         luid: LUID,
         node_count: u32,
-        prev_ticks: Vec<i64>,
+        prev_ticks: Vec<Option<i64>>,
         prev_at: Option<Instant>,
     }
 
@@ -439,25 +439,37 @@ mod platform {
                         ..Default::default()
                     };
                     let running = if unsafe { api_query(&mut qs) } == 0 {
-                        qs.query_result[0] as i64
+                        Some(qs.query_result[0] as i64)
                     } else {
-                        0
+                        None
                     };
                     cur_ticks.push(running);
                 }
 
                 if let Some(prev_at) = ad.prev_at {
-                    let elapsed_100ns = now.duration_since(prev_at).as_secs_f64() * 10_000_000.0;
-                    if elapsed_100ns > 1_000.0 && ad.prev_ticks.len() == cur_ticks.len() {
+                    let elapsed = now.duration_since(prev_at);
+                    let elapsed_100ns = elapsed.as_secs_f64() * 10_000_000.0;
+                    if elapsed <= Duration::from_secs(10)
+                        && elapsed_100ns > 1_000.0
+                        && ad.prev_ticks.len() == cur_ticks.len()
+                    {
                         let mut ad_peak = 0u8;
+                        let mut any_valid = false;
                         for (&cur, &prev) in cur_ticks.iter().zip(ad.prev_ticks.iter()) {
-                            let delta = cur.saturating_sub(prev).max(0) as f64;
-                            let pct = ((delta / elapsed_100ns) * 100.0).round().clamp(0.0, 100.0) as u8;
-                            if pct > ad_peak {
-                                ad_peak = pct;
+                            if let (Some(c), Some(p)) = (cur, prev) {
+                                any_valid = true;
+                                let delta = c.saturating_sub(p).max(0) as f64;
+                                let pct = ((delta / elapsed_100ns) * 100.0)
+                                    .round()
+                                    .clamp(0.0, 100.0) as u8;
+                                if pct > ad_peak {
+                                    ad_peak = pct;
+                                }
                             }
                         }
-                        max_pct = Some(max_pct.map_or(ad_peak, |p| p.max(ad_peak)));
+                        if any_valid {
+                            max_pct = Some(max_pct.map_or(ad_peak, |p| p.max(ad_peak)));
+                        }
                     }
                 }
                 ad.prev_ticks = cur_ticks;
@@ -625,23 +637,31 @@ mod platform {
                     return None;
                 }
                 let stride = std::mem::size_of::<PdhFmtCounterValueItemW>();
-                let alloc_elems = (buf_sz as usize).div_ceil(stride);
-                let mut buf: Vec<PdhFmtCounterValueItemW> = Vec::with_capacity(alloc_elems);
+                let alloc_elems = (buf_sz as usize).div_ceil(stride).max(item_count as usize);
+                let mut buf: Vec<std::mem::MaybeUninit<PdhFmtCounterValueItemW>> =
+                    Vec::with_capacity(alloc_elems);
+                buf.resize_with(alloc_elems, std::mem::MaybeUninit::uninit);
                 if (pdh.get_array)(
                     pdh.counter,
                     PDH_FMT_DOUBLE,
                     &mut buf_sz,
                     &mut item_count,
-                    buf.as_mut_ptr(),
+                    buf.as_mut_ptr().cast(),
                 ) != 0
                 {
                     return None;
                 }
-                let items = std::slice::from_raw_parts(buf.as_ptr(), item_count as usize);
+                let count = item_count as usize;
+                if count > alloc_elems {
+                    return None;
+                }
                 let mut max_c: Option<i16> = None;
-                for item in items {
+                for slot in &buf[..count] {
+                    let item = slot.assume_init_ref();
                     if item.fmt_value.c_status <= 1 {
-                        if let Some(c) = parse_acpi_thermal_celsius(item.fmt_value.value.double_value) {
+                        if let Some(c) =
+                            parse_acpi_thermal_celsius(item.fmt_value.value.double_value)
+                        {
                             max_c = Some(max_c.map_or(c, |m| m.max(c)));
                         }
                     }
@@ -674,15 +694,21 @@ mod platform {
                     flags,
                     None,
                 ) else {
+                    self.wmi_services = None;
                     self.wmi_cooldown_until = Some(Instant::now() + Duration::from_secs(60));
                     return None;
                 };
                 let mut max_c: Option<i16> = None;
+                let mut query_failed = false;
                 loop {
                     let mut objs = [None];
                     let mut returned = 0u32;
-                    let hr = enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned);
-                    if hr.is_err() || returned == 0 {
+                    let hr = enumerator.Next(WMI_NEXT_TIMEOUT_MS, &mut objs, &mut returned);
+                    if hr.is_err() {
+                        query_failed = true;
+                        break;
+                    }
+                    if returned == 0 {
                         break;
                     }
                     if let Some(ref obj) = objs[0] {
@@ -701,6 +727,9 @@ mod platform {
                             }
                         }
                     }
+                }
+                if query_failed {
+                    self.wmi_services = None;
                 }
                 if max_c.is_none() {
                     self.wmi_cooldown_until = Some(Instant::now() + Duration::from_secs(60));
@@ -750,14 +779,16 @@ mod platform {
     }
 
     unsafe fn load_nvml_api() -> Option<NvmlApi> {
-        let hmod = LoadLibraryW(w!("nvml.dll")).ok().or_else(|| {
-            let sys = std::env::var_os("SystemRoot")?;
-            let path = std::path::PathBuf::from(sys)
-                .join("System32")
-                .join("nvml.dll");
-            let wide = HSTRING::from(path.as_os_str());
-            LoadLibraryW(&wide).ok()
-        })?;
+        let hmod = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+            .ok()
+            .or_else(|| {
+                let sys = std::env::var_os("SystemRoot")?;
+                let path = std::path::PathBuf::from(sys)
+                    .join("System32")
+                    .join("nvml.dll");
+                let wide = HSTRING::from(path.as_os_str());
+                LoadLibraryW(&wide).ok()
+            })?;
 
         let init_p = GetProcAddress(hmod, PCSTR(c"nvmlInit_v2".as_ptr().cast()));
         let shut_p = GetProcAddress(hmod, PCSTR(c"nvmlShutdown".as_ptr().cast()));
@@ -773,14 +804,14 @@ mod platform {
             return None;
         };
 
-        let init: FnNvmlInit = std::mem::transmute(init_p);
+        let init = std::mem::transmute::<RawFarProc, FnNvmlInit>(init_p);
         if init() != 0 {
             let _ = FreeLibrary(hmod);
             return None;
         }
-        let shutdown: Option<FnNvmlShutdown> = shut_p.map(|p| std::mem::transmute(p));
-        let get_count: FnNvmlDeviceGetCount = std::mem::transmute(cnt_p);
-        let get_handle: FnNvmlDeviceGetHandleByIndex = std::mem::transmute(hnd_p);
+        let shutdown = shut_p.map(|p| std::mem::transmute::<RawFarProc, FnNvmlShutdown>(p));
+        let get_count = std::mem::transmute::<RawFarProc, FnNvmlDeviceGetCount>(cnt_p);
+        let get_handle = std::mem::transmute::<RawFarProc, FnNvmlDeviceGetHandleByIndex>(hnd_p);
 
         let mut count = 0u32;
         if get_count(&mut count) != 0 || count == 0 {
@@ -808,7 +839,7 @@ mod platform {
     }
 
     unsafe fn init_pdh_thermal() -> Option<PdhThermal> {
-        let hmod = LoadLibraryW(w!("pdh.dll")).ok()?;
+        let hmod = LoadLibraryExW(w!("pdh.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
         let p_open = GetProcAddress(hmod, PCSTR(c"PdhOpenQueryW".as_ptr().cast()));
         let p_add = GetProcAddress(hmod, PCSTR(c"PdhAddEnglishCounterW".as_ptr().cast()));
         let p_collect = GetProcAddress(hmod, PCSTR(c"PdhCollectQueryData".as_ptr().cast()));
@@ -822,11 +853,11 @@ mod platform {
             return None;
         };
 
-        let open_query: FnPdhOpenQueryW = std::mem::transmute(p_open);
-        let add_counter: FnPdhAddEnglishCounterW = std::mem::transmute(p_add);
-        let collect: FnPdhCollectQueryData = std::mem::transmute(p_collect);
-        let get_array: FnPdhGetFormattedCounterArrayW = std::mem::transmute(p_arr);
-        let close_query: FnPdhCloseQuery = std::mem::transmute(p_close);
+        let open_query = std::mem::transmute::<RawFarProc, FnPdhOpenQueryW>(p_open);
+        let add_counter = std::mem::transmute::<RawFarProc, FnPdhAddEnglishCounterW>(p_add);
+        let collect = std::mem::transmute::<RawFarProc, FnPdhCollectQueryData>(p_collect);
+        let get_array = std::mem::transmute::<RawFarProc, FnPdhGetFormattedCounterArrayW>(p_arr);
+        let close_query = std::mem::transmute::<RawFarProc, FnPdhCloseQuery>(p_close);
 
         let mut query = 0isize;
         if open_query(PCWSTR::null(), 0, &mut query) != 0 {
@@ -868,6 +899,38 @@ mod platform {
     }
 
     #[cfg(target_arch = "x86_64")]
+    fn load_pawnio_module_bytes(file_name: &str) -> Option<Vec<u8>> {
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            let base = std::path::PathBuf::from(pf).join("PawnIO");
+            dirs.push(base.join("modules"));
+            dirs.push(base);
+        }
+        if let Some(pf64) = std::env::var_os("ProgramW6432") {
+            let base = std::path::PathBuf::from(pf64).join("PawnIO");
+            dirs.push(base.join("modules"));
+            dirs.push(base);
+        }
+        let fallback = std::path::PathBuf::from(r"C:\Program Files\PawnIO");
+        dirs.push(fallback.join("modules"));
+        dirs.push(fallback);
+
+        for dir in dirs {
+            let path = dir.join(file_name);
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_PAWNIO_MODULE_BYTES as u64 {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
+                return Some(bytes);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
     unsafe fn init_pawnio_cpu_temp() -> Option<PawnIoCpuTemp> {
         let leaf0 = std::arch::x86_64::__cpuid(0);
         let is_intel =
@@ -877,11 +940,32 @@ mod platform {
         if !is_intel && !is_amd {
             return None;
         }
+        if is_amd {
+            if leaf0.eax < 1 {
+                return None;
+            }
+            let eax = std::arch::x86_64::__cpuid(1).eax;
+            let base_family = (eax >> 8) & 0xF;
+            let ext_family = (eax >> 20) & 0xFF;
+            let family = if base_family == 0xF {
+                base_family + ext_family
+            } else {
+                base_family
+            };
+            if !matches!(family, 0x17 | 0x19 | 0x1A) {
+                return None;
+            }
+        }
 
-        let hmod = LoadLibraryW(w!("PawnIOLib.dll"))
-            .ok()
-            .or_else(|| {
-                let pf = std::env::var_os("ProgramFiles")?;
+        let module_name = if is_intel {
+            "IntelMSR.bin"
+        } else {
+            "AMDFamily17.bin"
+        };
+        let blob = load_pawnio_module_bytes(module_name)?;
+
+        let hmod = std::env::var_os("ProgramFiles")
+            .and_then(|pf| {
                 let path = std::path::PathBuf::from(pf)
                     .join("PawnIO")
                     .join("PawnIOLib.dll");
@@ -921,11 +1005,6 @@ mod platform {
             return None;
         }
 
-        let blob = if is_intel {
-            PAWNIO_INTEL_MSR_BIN
-        } else {
-            PAWNIO_AMD_FAM17_BIN
-        };
         if load(handle, blob.as_ptr(), blob.len()) < 0 {
             let _ = close(handle);
             let _ = FreeLibrary(hmod);
@@ -998,7 +1077,7 @@ mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{parse_thermal_celsius, ExtraTelemetry, BIT_CPU_TEMP, BIT_GPU_PCT, BIT_GPU_TEMP};
+    use super::{ExtraTelemetry, BIT_CPU_TEMP, BIT_GPU_PCT, BIT_GPU_TEMP};
     use std::fs;
     use std::path::PathBuf;
 
@@ -1066,12 +1145,27 @@ mod platform {
             }
             if self.cpu_temp_path.is_none() {
                 if let Ok(zones) = fs::read_dir("/sys/class/thermal") {
+                    let mut fallback: Option<PathBuf> = None;
                     for entry in zones.flatten() {
-                        let cand = entry.path().join("temp");
-                        if cand.exists() {
+                        let p = entry.path();
+                        let cand = p.join("temp");
+                        if !cand.exists() {
+                            continue;
+                        }
+                        let kind = fs::read_to_string(p.join("type"))
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase();
+                        if kind == "x86_pkg_temp" || kind.contains("cpu") || kind.contains("tctl") {
                             self.cpu_temp_path = Some(cand);
                             break;
                         }
+                        if fallback.is_none() {
+                            fallback = Some(cand);
+                        }
+                    }
+                    if self.cpu_temp_path.is_none() {
+                        self.cpu_temp_path = fallback;
                     }
                 }
             }
@@ -1102,8 +1196,15 @@ mod platform {
 
     fn read_sysfs_temp(path: &std::path::Path) -> Option<i16> {
         let raw: f64 = fs::read_to_string(path).ok()?.trim().parse().ok()?;
-        let c = if raw > 1000.0 { raw / 1000.0 } else { raw };
-        parse_thermal_celsius(c)
+        if !raw.is_finite() {
+            return None;
+        }
+        let c = (raw / 1000.0).round();
+        if (15.0..=120.0).contains(&c) {
+            Some(c as i16)
+        } else {
+            None
+        }
     }
 }
 

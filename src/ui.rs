@@ -1275,7 +1275,10 @@ impl UiState {
         self.dirty = true;
     }
 
-    pub fn on_control_center_update(&mut self, state: crate::control_center::ControlCenterState) {
+    pub fn on_control_center_update(&mut self, mut state: crate::control_center::ControlCenterState) {
+        if matches!(self.active_slider, Some((SliderId::Brightness, ..))) {
+            state.brightness = self.control_center.brightness;
+        }
         self.control_center = state;
         self.dirty = true;
     }
@@ -1445,7 +1448,7 @@ impl UiState {
                         } as f32;
                         72.0 + rows * 26.0
                     } else if self.show_media_telemetry_row() {
-                        28.0 * scale
+                        34.0 * scale
                     } else {
                         0.0
                     };
@@ -1871,7 +1874,12 @@ impl UiState {
                 }
             }
         }
-        if self.show_now_playing() && self.expanded_panel == ExpandedPanel::ControlCenter {
+        if self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::ControlCenter
+            && !matches!(self.active_slider, Some((SliderId::Brightness, ..)))
+            && !self.control_center.wifi_busy
+            && !self.control_center.bluetooth_busy
+        {
             let stale = self
                 .cc_last_refresh
                 .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(3))
@@ -2421,6 +2429,7 @@ impl UiState {
                 WidgetAction::ToggleAudioPicker => {
                     self.audio_picker_open = !self.audio_picker_open;
                     if self.audio_picker_open {
+                        self.expanded_panel = ExpandedPanel::Media;
                         self.notif_center_open = false;
                         self.search_open = false;
                     }
@@ -6076,7 +6085,9 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
             };
 
-            let wifi_sub = if !cc.wifi_available {
+            let wifi_sub = if !cc.loaded {
+                tr.cc_busy
+            } else if !cc.wifi_available {
                 tr.cc_unavailable
             } else if cc.wifi_busy {
                 tr.cc_busy
@@ -6103,7 +6114,9 @@ WidgetAction::SelectSearchTab(tab) => {
                 WidgetAction::CcToggleWifi,
             );
 
-            let bt_sub = if !cc.bluetooth_available {
+            let bt_sub = if !cc.loaded {
+                tr.cc_busy
+            } else if !cc.bluetooth_available {
                 tr.cc_unavailable
             } else if cc.bluetooth_busy {
                 tr.cc_busy
@@ -6130,7 +6143,9 @@ WidgetAction::SelectSearchTab(tab) => {
                 WidgetAction::CcToggleBluetooth,
             );
 
-            let pwr_sub = if !cc.power_mode_supported {
+            let pwr_sub = if !cc.loaded {
+                tr.cc_busy
+            } else if !cc.power_mode_supported {
                 tr.cc_unavailable
             } else if cc.power_saver_on {
                 tr.cc_on
@@ -8462,16 +8477,17 @@ WidgetAction::SelectSearchTab(tab) => {
         // Inline expandable Audio Output Device Switcher (Speakers / Headphones / Bluetooth)
         let picker_top = cy + media_base_h + 2.0;
         let picker_avail = (cy + ch - 10.0) - picker_top;
-        if self.show_media_telemetry_row() && picker_avail >= 22.0 {
+        let chip_h = (21.0 * s).round().max(18.0);
+        if self.show_media_telemetry_row() && picker_avail >= chip_h {
             let row_w = (cw - pad_x - pad_r).max(120.0);
             draw_telemetry_chip_row(
                 r,
                 cx + pad_x,
                 picker_top,
                 row_w,
-                21.0,
+                chip_h,
                 &self.stats,
-                accent,
+                &self.config,
                 family,
                 fscale,
                 crisp,
@@ -8481,7 +8497,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     x: cx + pad_x,
                     y: picker_top,
                     w: row_w,
-                    h: 21.0,
+                    h: chip_h,
                 },
                 action: WidgetAction::SelectExpandedPanel(ExpandedPanel::Perf),
             });
@@ -12789,54 +12805,88 @@ fn draw_telemetry_chip_row(
     w: f32,
     h: f32,
     stats: &SystemStats,
-    accent: Rgba,
+    cfg: &AppConfig,
     family: &str,
     fscale: f32,
     crisp: bool,
 ) {
-    let cpu_txt = if let Some(t) = stats.cpu_temp_c {
-        format!("CPU {}% \u{00B7} {t}\u{00B0}C", stats.cpu_percent)
-    } else {
-        format!("CPU {}%", stats.cpu_percent)
-    };
-    let cpu_col = if let Some(t) = stats.cpu_temp_c {
-        if t >= 65 {
-            thermal_color(thermal_tone(t), 1.0)
+    let mut cols: Vec<(String, Rgba)> = Vec::with_capacity(3);
+    let show_cpu = cfg.telemetry_cpu_pct || cfg.telemetry_cpu_temp;
+    if show_cpu {
+        let temp = if cfg.telemetry_cpu_temp {
+            stats
+                .cpu_temp_c
+                .filter(|&t| !cfg.telemetry_temp_hot_only || t >= 70)
         } else {
-            Rgba::new(1.0, 1.0, 1.0, 0.88)
-        }
-    } else {
-        Rgba::new(1.0, 1.0, 1.0, 0.88)
-    };
-    let ram_txt = format!("RAM {}%", stats.ram_percent);
-    let ram_col = if stats.ram_percent >= 88 {
-        Rgba::u8(248, 113, 113, 0.96)
-    } else {
-        Rgba::new(1.0, 1.0, 1.0, 0.88)
-    };
-    let (gpu_txt, gpu_col) = match (stats.gpu_percent, stats.gpu_temp_c) {
-        (Some(g), Some(t)) => (
-            format!("GPU {g}% \u{00B7} {t}\u{00B0}C"),
+            None
+        };
+        let cpu_txt = match (cfg.telemetry_cpu_pct, temp) {
+            (true, Some(t)) => format!("CPU {}% \u{00B7} {t}\u{00B0}C", stats.cpu_percent),
+            (true, None) => format!("CPU {}%", stats.cpu_percent),
+            (false, Some(t)) => format!("CPU {t}\u{00B0}C"),
+            (false, None) => "CPU --".to_string(),
+        };
+        let cpu_col = if let Some(t) = temp {
             if t >= 65 {
                 thermal_color(thermal_tone(t), 1.0)
             } else {
                 Rgba::new(1.0, 1.0, 1.0, 0.88)
-            },
-        ),
-        (Some(g), None) => (format!("GPU {g}%"), Rgba::new(1.0, 1.0, 1.0, 0.88)),
-        (None, Some(t)) => (
-            format!("GPU {t}\u{00B0}C"),
-            thermal_color(thermal_tone(t), 1.0),
-        ),
-        (None, None) => ("GPU --".to_string(), Rgba::new(1.0, 1.0, 1.0, 0.42)),
-    };
+            }
+        } else if cfg.telemetry_cpu_pct {
+            Rgba::new(1.0, 1.0, 1.0, 0.88)
+        } else {
+            Rgba::new(1.0, 1.0, 1.0, 0.42)
+        };
+        cols.push((cpu_txt, cpu_col));
+    }
+    if cfg.telemetry_ram_pct {
+        let ram_txt = format!("RAM {}%", stats.ram_percent);
+        let ram_col = if stats.ram_percent >= 88 {
+            Rgba::u8(248, 113, 113, 0.96)
+        } else {
+            Rgba::new(1.0, 1.0, 1.0, 0.88)
+        };
+        cols.push((ram_txt, ram_col));
+    }
+    if cfg.telemetry_gpu_pct || cfg.telemetry_gpu_temp {
+        let pct = if cfg.telemetry_gpu_pct {
+            stats.gpu_percent
+        } else {
+            None
+        };
+        let temp = if cfg.telemetry_gpu_temp {
+            stats
+                .gpu_temp_c
+                .filter(|&t| !cfg.telemetry_temp_hot_only || t >= 70)
+        } else {
+            None
+        };
+        let (gpu_txt, gpu_col) = match (pct, temp) {
+            (Some(g), Some(t)) => (
+                format!("GPU {g}% \u{00B7} {t}\u{00B0}C"),
+                if t >= 65 {
+                    thermal_color(thermal_tone(t), 1.0)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.88)
+                },
+            ),
+            (Some(g), None) => (format!("GPU {g}%"), Rgba::new(1.0, 1.0, 1.0, 0.88)),
+            (None, Some(t)) => (
+                format!("GPU {t}\u{00B0}C"),
+                thermal_color(thermal_tone(t), 1.0),
+            ),
+            (None, None) => ("GPU --".to_string(), Rgba::new(1.0, 1.0, 1.0, 0.42)),
+        };
+        cols.push((gpu_txt, gpu_col));
+    }
+    if cols.is_empty() {
+        return;
+    }
 
-    let _ = accent;
     r.fill_rounded_rect(x, y, w, h, h * 0.5, Rgba::new(1.0, 1.0, 1.0, 0.05));
     r.draw_rounded_rect(x, y, w, h, h * 0.5, 0.6, Rgba::new(1.0, 1.0, 1.0, 0.10));
 
-    let col_w = (w / 3.0).max(40.0);
-    let cols = [(cpu_txt, cpu_col), (ram_txt, ram_col), (gpu_txt, gpu_col)];
+    let col_w = (w / cols.len() as f32).max(40.0);
     for (i, (label, col)) in cols.iter().enumerate() {
         let cx = x + i as f32 * col_w;
         if i > 0 {

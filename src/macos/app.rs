@@ -1076,16 +1076,20 @@ impl MacApp {
     }
 
     fn render_if_needed(&mut self, force_render: bool) {
-        if !self.visible {
-            return;
-        }
-        let mask = self.ui.telemetry_sensor_mask();
+        let mask = if self.visible {
+            self.ui.telemetry_sensor_mask()
+        } else {
+            0
+        };
         let want_sys = mask != 0;
         let prev_mask = self.sys_ctrl.sensor_mask.swap(mask, Ordering::Relaxed);
         let prev_sys = self.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed);
         if want_sys && (!prev_sys || mask != prev_mask) {
             self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
             self.sys_ctrl.trigger_refresh();
+        }
+        if !self.visible {
+            return;
         }
         let animating = self.ui.is_animating();
         let deadline_due = self

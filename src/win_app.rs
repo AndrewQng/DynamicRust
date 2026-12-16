@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
     SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
-    WM_COPYDATA, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES,
     WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -1868,6 +1868,9 @@ unsafe extern "system" fn wnd_proc(
                 if let Ok(cc) = ctx.cc_ctrl.latest.lock() {
                     let data = cc.clone();
                     drop(cc);
+                    if data.brightness_supported {
+                        ctx.last_brightness = Some(data.brightness);
+                    }
                     ctx.ui.on_control_center_update(data);
                 }
             });
@@ -2364,10 +2367,9 @@ pub fn run() {
     extend_dwm_glass_frame(hwnd);
     unsafe {
         DragAcceptFiles(hwnd, true);
-        // allow Explorer drag-and-drop across UIPI when elevated
+        // allow Explorer drag-and-drop across UIPI when user manually runs elevated
         const WM_COPYGLOBALDATA: u32 = 0x0049;
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
-        let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None);
     }
 
