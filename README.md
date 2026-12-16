@@ -9,7 +9,7 @@
 
 <p>
   <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.7.3-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.7.3" />
+    <img src="https://img.shields.io/badge/Release-v1.8.0-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.8.0" />
   </a>
   <a href="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml">
     <img src="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI Status" height="28" />
@@ -55,7 +55,7 @@
 
 Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly burning **60–250 MB of RAM** and **10–25% CPU** in the background while stuttering on high-refresh-rate monitors.
 
-**Rustamic (Dynamic Rust) v1.7.3** is engineered in **100% native Rust** across all three desktop operating systems — **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, WinHTTP, and Win32/WinRT** on **Windows**, a **100% Pure Rust `objc2` AppKit + CoreAudio + Apple Events backend** on **macOS (Universal Apple Silicon & Intel)**, and a **100% Pure Rust Wayland/X11 + direct `swash` + MPRIS2 + PipeWire/PulseAudio backend** (~10 MB idle RAM) on **Linux** — shipping on Windows as a single **~1.3 MB portable `.exe`** (with native Live Synced Lyrics, WASAPI FFT spectrum, Focus Timer, File Drop Shelf, System Monitor, Auto-Hide Top Edge, Magnetic Auto-Snap, subsetted embedded Inter & Plus Jakarta Sans fonts, and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
+**Rustamic (Dynamic Rust) v1.8.0** is engineered in **100% native Rust** across all three desktop operating systems — **Direct3D 11, Direct2D 1, DirectWrite, Windows.UI.Composition (GPU HostBackdrop Gaussian Blur), WIC, WinHTTP, and Win32/WinRT** on **Windows**, a **100% Pure Rust `objc2` AppKit + CoreAudio + Apple Events backend** on **macOS (Universal Apple Silicon & Intel)**, and a **100% Pure Rust Wayland/X11 + direct `swash` + MPRIS2 + PipeWire/PulseAudio backend** (~10 MB idle RAM) on **Linux** — shipping on Windows as a single **~1.3 MB portable `.exe`** (with native Live Synced Lyrics, WASAPI FFT spectrum, Focus Timer, File Drop Shelf, System Monitor, Auto-Hide Top Edge, Magnetic Auto-Snap, subsetted embedded Inter & Plus Jakarta Sans fonts, and EN / VI / 中文 UI), **zero browser runtime**, and silky **240Hz / 360Hz+** damped spring physics.
 
 ---
 
@@ -63,7 +63,7 @@ Most desktop overlays embed **Electron** or **WebView2 (Chromium)**, quietly bur
 
 Measured live on Windows 11 (x64, 240Hz display):
 
-| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.7.3` (Native GPU)** | Improvement |
+| Metric | Legacy WebView2 / Chromium | **Rustamic `v1.8.0` (Native GPU)** | Improvement |
 | :--- | :---: | :---: | :---: |
 | **Standalone `.exe` Size** | `3.64 MB` *(+ Edge WebView2)* | **`~1.2 MB`** *(incl. 2 fonts + lyrics engine)* | **~3× smaller** |
 | **Total Real RAM (Working Set)** | `~58.3 MB` *(Host + WebView2)* | **`~11 – 14 MB`** *(1 process)* | **~76% less RAM** |
@@ -112,7 +112,9 @@ Measured live on Windows 11 (x64, 240Hz display):
 - **Dynamic Island Notifications**: iPhone-style popups for **Facebook**, **Instagram**, **Threads**, **Messenger**, **Zalo**, **Discord**, and all Windows Toast notifications — includes cached TabStrip UIA background browser tab detection (zero web DOM traversal, skips Electron apps) and 1-click jump straight to the matching app or tab.
 - **Camera & Mic Privacy Dots + Laptop Battery**: Authentic iOS-style green (Camera) and orange (Mic) indicators powered by kernel `RegNotifyChangeKeyValue` + WASAPI capture detection, plus crisp pixel-snapped battery level & charging indicator.
 - **Fullscreen Auto-Hide & Ghost Mode**: Automatically hides in `<1ms` during fullscreen games or videos, and optional Ghost Mode (`WDA_EXCLUDEFROMCAPTURE`) hides the Island from OBS, Discord screen share, and screenshots.
-- **Master Volume Flyout (WASAPI)**: Scroll your mouse wheel over the Island or press keyboard volume keys for an instant floating volume bar.
+- **Control Center & Modular System Telemetry**: Built-in **Control Center** tab with native WinRT Wi-Fi & Bluetooth toggles, Power Saver, Lock Screen, and a smooth 4-tier display brightness slider (`\\.\LCD` → WMI → DDC/CI → reversible GDI gamma fallback), plus optional CPU/RAM/GPU usage & temperature telemetry and per-button top-right toolbar toggles.
+- **Calendar / Lunar & Weather Widgets + Music Search & Up Next Queue**: Built-in **Widgets** tab with Calendar/Lunar date and auto-located Weather, plus in-Island Music Search, Playlist, and live YouTube / YouTube Music **Up Next** queue switching.
+- **Master Volume Flyout (WASAPI)**: Scroll your mouse wheel over the Island or press keyboard volume keys for an instant floating volume bar with live `%` readout.
 
 ### 🎛️ Built-In Rustamic Studio
 Click the **⚙** icon inside the expanded Island (or right-click the System Tray icon) to customize everything live — **every numeric setting supports both dragging the slider and typing exact values directly**:
@@ -160,10 +162,10 @@ flowchart LR
 
 No Node.js, Electron, or WebView2 runtime required — grab the native build for your OS from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**:
 
-1. **Windows 10 / 11 (x64)**: Download **`DynamicRust-v1.7.3-windows-x64.exe`** (portable) or **`Rustamic-1.7.3.0-x64.msix`** (MSIX / Microsoft Store package).
-2. **macOS 13+ (Universal — Apple Silicon & Intel)**: Download **`Rustamic-v1.7.3-macos-universal.dmg`**, open it, and drag **Rustamic.app** into **Applications**.
+1. **Windows 10 / 11 (x64)**: Download **`DynamicRust-v1.8.0-windows-x64.exe`** (portable) or **`Rustamic-1.8.0.0-x64.msix`** (MSIX / Microsoft Store package).
+2. **macOS 13+ (Universal — Apple Silicon & Intel)**: Download **`Rustamic-v1.8.0-macos-universal.dmg`**, open it, and drag **Rustamic.app** into **Applications**.
    - *Free ad-hoc signed build note*: On first launch, if macOS Gatekeeper warns about an unidentified developer, **Right-click → Open** (or run `xattr -dr com.apple.quarantine /Applications/Rustamic.app`).
-3. **Linux (x86_64 — Wayland & X11)**: Download **`Rustamic-v1.7.3-linux-x86_64.tar.gz`**, extract, and run `./rustamic`.
+3. **Linux (x86_64 — Wayland & X11)**: Download **`Rustamic-v1.8.0-linux-x86_64.tar.gz`**, extract, and run `./rustamic`.
 4. Hover the pill to expand Media Controls, double-click to jump straight to the playing app/tab, scroll over the pill to adjust volume, or click **⚙** to open **Rustamic Studio**.
 
 > **Tip:** Click/right-click the **Rustamic** tray / menu bar icon to quickly **Show/Hide Island**, open **Rustamic Studio**, or **Quit**.  
@@ -187,7 +189,7 @@ cargo build --release
 Output binaries:
 ```text
 Windows: target/release/dynamic-rust.exe  (~1.2 MB portable executable)
-macOS:   ./packaging/build-macos-dmg.sh v1.7.3  (Universal arm64 + x86_64 .dmg)
+macOS:   ./packaging/build-macos-dmg.sh v1.8.0  (Universal arm64 + x86_64 .dmg)
 Linux:   target/release/dynamic-rust      (Native Wayland & X11 binary)
 ```
 
@@ -197,6 +199,8 @@ Linux:   target/release/dynamic-rust      (Native Wayland & X11 binary)
 
 Huge thanks to everyone who reported bugs and suggested features (see full details & screenshots in [CHANGELOG.md](CHANGELOG.md)):
 
+- **@CheemsGalaxy** — modular CPU/RAM/GPU telemetry, Control Center, 4-tier brightness slider & toolbar toggles (`v1.8.0`, PR #59)
+- **@thomascng07**, **@tranzduynghia**, **0rion24kk**, **@tungnq2005**, **@ltmnht**, **imzagon** — notification backlog & app focus switching (#46), expanded lyrics font scale & player polish (#36, #45), Calendar/Lunar & Weather widgets (#44), YouTube Up Next queue (#39), File Shelf drag-in/out (#38), and lyrics sync / auto-hide / Settings auto-collapse reports (#40, #42, #43) (`v1.8.0`)
 - **@thanhlong2505** — custom Focus Timer duration, auto-pause on completion & completion chime (`v1.7.3`, #31)
 - **quangkhaiho** — softer, smoother hover-in spring animation (`v1.7.3`, #32)
 - **sicula.mint3**, **nld_1.12** — Spotify Like button suggestion, Apple Music lyric stutter report & Keep Expanded mode (`v1.7.0`, #25, #26)
