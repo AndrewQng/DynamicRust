@@ -2,6 +2,23 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.8.1] - 2026-12-17
+
+### Added
+- **Multilingual Settings Search (`Ctrl+F`)**: Added a persistent cross-tab search bar at the top of **Rustamic Studio** (`Engine`, `Glass`, `Island`) supporting both English and Vietnamese (with full Vietnamese diacritic-insensitive matching, e.g. `"tai tho"`, `"an mep"`, `"do sang"`). Clicking a match or pressing `Enter` jumps directly to the owning tab and scrolls straight to that setting.
+- **Domain Documentation & Comprehensive Test Suite**: Added [CONTEXT.md](CONTEXT.md) (domain glossary), [docs/BUSINESS_LOGIC.md](docs/BUSINESS_LOGIC.md), [docs/TEST_MATRIX.md](docs/TEST_MATRIX.md), architectural decision records under `docs/adr/`, and expanded automated unit test coverage to **90 passing tests** across all core features.
+
+### Improved
+- **Notch (Tai thỏ) Discoverability & Auto-Anchoring**: Moved **Island Shape (Pill / Notch)** to the very top of the **Glass** tab for instant visibility. Switching to **Notch** while at a `custom` or `taskbar-left` position now automatically anchors the Island flush to `top-center` (`y = 0`).
+- **Streamlined EN / VI Localization**: Focused Settings Studio on **English (`EN`)** and **Vietnamese (`VI`)**; removed Chinese (`zh`) with automatic fallback to `en` for legacy config files.
+
+### Fixed
+- **Top-Edge Auto-Hide Defaults & Notch Approach Bug**:
+  - Changed the default `auto_hide_edge_mode` to **Edge-Tuck (`always`)** so turning on **Auto-Hide at Top Edge** immediately tucks the idle Island into a slim top lip and reveals on hover (including when `hover_to_open` is off), with **Tab-Strip Dodge (`tab-strip`)** clearly labeled as an alternate mode.
+  - Fixed the `36px–48px` vertical approach trap zone in **Tab-Strip Dodge** mode across Windows, Linux, and macOS where moving the cursor straight up toward a `36px` Notch previously slammed it shut before the cursor could reach it.
+
+---
+
 ## [v1.8.0] - 2026-12-16
 
 ### Added
