@@ -44,6 +44,20 @@ pub struct AppConfig {
     pub show_clock: bool,
     pub show_battery: bool,
     pub show_sys_stats: bool,
+    pub telemetry_cpu_pct: bool,
+    pub telemetry_cpu_temp: bool,
+    pub telemetry_ram_pct: bool,
+    pub telemetry_gpu_pct: bool,
+    pub telemetry_gpu_temp: bool,
+    pub telemetry_show_prefix: bool,
+    pub telemetry_temp_hot_only: bool,
+    pub show_control_center: bool,
+    pub toolbar_show_bell: bool,
+    pub toolbar_show_pin: bool,
+    pub toolbar_show_lock: bool,
+    pub toolbar_show_cc: bool,
+    pub toolbar_show_audio: bool,
+    pub toolbar_show_search: bool,
     pub show_media_in_idle: bool,
     pub title_marquee: bool,        // auto-scroll overflowing song titles/artists
     pub show_app_badge: bool,       // show source app name badge (e.g. SPOTIFY) on player
@@ -136,6 +150,20 @@ impl Default for AppConfig {
             show_clock: true,
             show_battery: true,
             show_sys_stats: false,
+            telemetry_cpu_pct: true,
+            telemetry_cpu_temp: false,
+            telemetry_ram_pct: true,
+            telemetry_gpu_pct: false,
+            telemetry_gpu_temp: false,
+            telemetry_show_prefix: false,
+            telemetry_temp_hot_only: false,
+            show_control_center: true,
+            toolbar_show_bell: true,
+            toolbar_show_pin: true,
+            toolbar_show_lock: true,
+            toolbar_show_cc: true,
+            toolbar_show_audio: true,
+            toolbar_show_search: true,
             show_media_in_idle: true,
             title_marquee: true,
             show_app_badge: true,
@@ -225,6 +253,16 @@ impl Default for AppConfig {
                 },
             ],
         }
+    }
+}
+
+impl AppConfig {
+    pub fn any_telemetry_metric_enabled(&self) -> bool {
+        self.telemetry_cpu_pct
+            || self.telemetry_cpu_temp
+            || self.telemetry_ram_pct
+            || self.telemetry_gpu_pct
+            || self.telemetry_gpu_temp
     }
 }
 

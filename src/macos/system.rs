@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -13,9 +13,12 @@ pub struct SystemStats {
     pub battery_percent: u8,
     pub is_charging: bool,
     pub cpu_percent: u8,
+    pub cpu_temp_c: Option<i16>,
     pub ram_percent: u8,
     pub ram_used_gb: f32,
     pub ram_total_gb: f32,
+    pub gpu_percent: Option<u8>,
+    pub gpu_temp_c: Option<i16>,
     pub camera_active: bool,
     pub mic_active: bool,
 }
@@ -27,9 +30,12 @@ impl Default for SystemStats {
             battery_percent: 100,
             is_charging: true,
             cpu_percent: 0,
+            cpu_temp_c: None,
             ram_percent: 0,
             ram_used_gb: 0.0,
             ram_total_gb: 0.0,
+            gpu_percent: None,
+            gpu_temp_c: None,
             camera_active: false,
             mic_active: false,
         }
@@ -40,6 +46,7 @@ pub struct SystemController {
     pub latest: Arc<Mutex<SystemStats>>,
     wake_tx: Sender<()>,
     pub active_flag: Arc<AtomicBool>,
+    pub sensor_mask: Arc<AtomicU8>,
     pub battery_flag: Arc<AtomicBool>,
     pub privacy_flag: Arc<AtomicBool>,
 }
@@ -459,18 +466,20 @@ pub fn start_file_drag_out(_path: &str) -> bool {
 
 pub fn start_system_monitor(
     wake_ui: Arc<dyn Fn() + Send + Sync>,
-    initial_sys_stats: bool,
+    initial_sensor_mask: u8,
     initial_battery: bool,
     initial_privacy: bool,
 ) -> SystemController {
     let latest = Arc::new(Mutex::new(SystemStats::default()));
-    let active_flag = Arc::new(AtomicBool::new(initial_sys_stats));
+    let active_flag = Arc::new(AtomicBool::new(initial_sensor_mask != 0));
+    let sensor_mask = Arc::new(AtomicU8::new(initial_sensor_mask));
     let battery_flag = Arc::new(AtomicBool::new(initial_battery));
     let privacy_flag = Arc::new(AtomicBool::new(initial_privacy));
     let (wake_tx, wake_rx) = mpsc::channel::<()>();
 
     let latest_bg = latest.clone();
     let active_bg = active_flag.clone();
+    let mask_bg = sensor_mask.clone();
     let battery_bg = battery_flag.clone();
     let privacy_bg = privacy_flag.clone();
 
@@ -479,16 +488,19 @@ pub fn start_system_monitor(
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut cpu = CpuSampler::default();
+            let mut telem = crate::telemetry::TelemetrySampler::new();
             let mut last_bat_at: Option<std::time::Instant> = None;
             let mut cached_power = (false, 100u8, true);
             let mut prev_want_sys = false;
             loop {
-                let want_sys = active_bg.load(Ordering::Relaxed);
+                let mask = mask_bg.load(Ordering::Relaxed);
+                let want_sys = active_bg.load(Ordering::Relaxed) && mask != 0;
                 let want_bat = battery_bg.load(Ordering::Relaxed);
                 let want_priv = privacy_bg.load(Ordering::Relaxed);
 
                 if !want_sys && prev_want_sys {
                     cpu = CpuSampler::default();
+                    telem.reset();
                 }
                 prev_want_sys = want_sys;
 
@@ -511,12 +523,21 @@ pub fn start_system_monitor(
                 } else {
                     (false, 100, true)
                 };
-                let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb) = if want_sys {
-                    let c = cpu.sample();
-                    let (rp, ru, rt) = read_memory();
-                    (c, rp, ru, rt)
+                let (cpu_percent, ram_percent, ram_used_gb, ram_total_gb, extra) = if want_sys {
+                    let c = if (mask & crate::telemetry::BIT_CPU_PCT) != 0 {
+                        cpu.sample()
+                    } else {
+                        0
+                    };
+                    let (rp, ru, rt) = if (mask & crate::telemetry::BIT_RAM_PCT) != 0 {
+                        read_memory()
+                    } else {
+                        (0, 0.0, 0.0)
+                    };
+                    let extra = telem.sample(mask);
+                    (c, rp, ru, rt, extra)
                 } else {
-                    (0, 0, 0.0, 0.0)
+                    (0, 0, 0.0, 0.0, crate::telemetry::ExtraTelemetry::default())
                 };
                 let (camera_active, mic_active) = if want_priv {
                     (is_camera_active(), is_mic_active())
@@ -529,9 +550,12 @@ pub fn start_system_monitor(
                     battery_percent,
                     is_charging,
                     cpu_percent,
+                    cpu_temp_c: extra.cpu_temp_c,
                     ram_percent,
                     ram_used_gb,
                     ram_total_gb,
+                    gpu_percent: extra.gpu_percent,
+                    gpu_temp_c: extra.gpu_temp_c,
                     camera_active,
                     mic_active,
                 };
@@ -566,6 +590,7 @@ pub fn start_system_monitor(
         latest,
         wake_tx,
         active_flag,
+        sensor_mask,
         battery_flag,
         privacy_flag,
     }

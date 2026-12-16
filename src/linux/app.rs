@@ -21,6 +21,7 @@ enum AppEvent {
     LyricsUpdated,
     SearchUpdated,
     WeatherUpdated,
+    ControlCenterUpdated,
     VolumeUpdated(bool),
     AudioDevicesUpdated,
     StatsUpdated,
@@ -159,6 +160,7 @@ struct CoreRuntime {
     lyrics_ctrl: LyricsController,
     search_ctrl: crate::search::MusicSearchController,
     weather_ctrl: crate::widgets::WeatherController,
+    cc_ctrl: crate::control_center::ControlCenterController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     audio_cmd: AudioCommander,
@@ -217,6 +219,10 @@ impl CoreRuntime {
         let weather_ctrl = crate::widgets::start_weather_service(make_wake(ev_tx.clone(), || {
             AppEvent::WeatherUpdated
         }));
+        let cc_ctrl = crate::control_center::start_control_center_service(make_wake(
+            ev_tx.clone(),
+            || AppEvent::ControlCenterUpdated,
+        ));
         let notif_ctrl = notifications::start_notification_service(
             make_wake(ev_tx.clone(), || AppEvent::NotifUpdated),
             cfg.show_notifications,
@@ -226,10 +232,31 @@ impl CoreRuntime {
             let _ = tx_bright.send(AppEvent::BrightnessChanged(pct));
             signal_pipe();
         });
+        let init_mask = if cfg.show_sys_stats {
+            let mut m = 0u8;
+            if cfg.telemetry_cpu_pct {
+                m |= crate::telemetry::BIT_CPU_PCT;
+            }
+            if cfg.telemetry_cpu_temp {
+                m |= crate::telemetry::BIT_CPU_TEMP;
+            }
+            if cfg.telemetry_ram_pct {
+                m |= crate::telemetry::BIT_RAM_PCT;
+            }
+            if cfg.telemetry_gpu_pct {
+                m |= crate::telemetry::BIT_GPU_PCT;
+            }
+            if cfg.telemetry_gpu_temp {
+                m |= crate::telemetry::BIT_GPU_TEMP;
+            }
+            m
+        } else {
+            0
+        };
         let sys_ctrl = system::start_system_monitor(
             make_wake(ev_tx.clone(), || AppEvent::StatsUpdated),
             wake_bright,
-            cfg.show_sys_stats,
+            init_mask,
             cfg.show_battery,
             cfg.show_privacy_dots,
         );
@@ -272,6 +299,7 @@ impl CoreRuntime {
             lyrics_ctrl,
             search_ctrl,
             weather_ctrl,
+            cc_ctrl,
             notif_ctrl,
             sys_ctrl,
             audio_cmd,
@@ -339,6 +367,13 @@ impl CoreRuntime {
                         let data = wx.clone();
                         drop(wx);
                         self.ui.on_weather_update(data);
+                    }
+                }
+                AppEvent::ControlCenterUpdated => {
+                    if let Ok(cc) = self.cc_ctrl.latest.lock() {
+                        let data = cc.clone();
+                        drop(cc);
+                        self.ui.on_control_center_update(data);
                     }
                 }
                 AppEvent::VolumeUpdated(silent) => {
@@ -489,9 +524,15 @@ impl CoreRuntime {
                     self.ui.hardware = self.perf.profile(&self.ui.config);
                     self.media_ctrl
                         .set_web_browsing_mode(self.ui.config.web_browsing_mode);
+                    let mask = if self.visible {
+                        self.ui.telemetry_sensor_mask()
+                    } else {
+                        0
+                    };
+                    self.sys_ctrl.sensor_mask.store(mask, Ordering::Relaxed);
                     self.sys_ctrl
                         .active_flag
-                        .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);
+                        .store(mask != 0, Ordering::Relaxed);
                     self.sys_ctrl
                         .battery_flag
                         .store(self.ui.config.show_battery, Ordering::Relaxed);
@@ -590,9 +631,15 @@ impl CoreRuntime {
                     self.ui.hardware = self.perf.profile(&self.ui.config);
                     self.media_ctrl
                         .set_web_browsing_mode(self.ui.config.web_browsing_mode);
+                    let mask = if self.visible {
+                        self.ui.telemetry_sensor_mask()
+                    } else {
+                        0
+                    };
+                    self.sys_ctrl.sensor_mask.store(mask, Ordering::Relaxed);
                     self.sys_ctrl
                         .active_flag
-                        .store(self.ui.wants_live_sys_stats(), Ordering::Relaxed);
+                        .store(mask != 0, Ordering::Relaxed);
                     self.sys_ctrl
                         .battery_flag
                         .store(self.ui.config.show_battery, Ordering::Relaxed);
@@ -659,6 +706,24 @@ impl CoreRuntime {
                 UiEffect::RefreshWeather { force } => {
                     self.weather_ctrl
                         .request_refresh(&self.ui.config.weather_city, force);
+                }
+                UiEffect::RefreshControlCenter => {
+                    self.cc_ctrl.refresh();
+                }
+                UiEffect::SetBrightness(pct) => {
+                    self.cc_ctrl.set_brightness(pct);
+                }
+                UiEffect::ToggleWifi => {
+                    self.cc_ctrl.toggle_wifi();
+                }
+                UiEffect::ToggleBluetooth => {
+                    self.cc_ctrl.toggle_bluetooth();
+                }
+                UiEffect::TogglePowerSaver => {
+                    self.cc_ctrl.toggle_power_saver();
+                }
+                UiEffect::LockScreen => {
+                    self.cc_ctrl.lock_screen();
                 }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)
@@ -727,8 +792,15 @@ impl CoreRuntime {
             renderer.trim_transient_caches();
         }
 
-        let want_sys = self.ui.wants_live_sys_stats();
-        if self.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed) != want_sys && want_sys {
+        let mask = if self.visible {
+            self.ui.telemetry_sensor_mask()
+        } else {
+            0
+        };
+        let want_sys = mask != 0;
+        let prev_mask = self.sys_ctrl.sensor_mask.swap(mask, Ordering::Relaxed);
+        let prev_sys = self.sys_ctrl.active_flag.swap(want_sys, Ordering::Relaxed);
+        if want_sys && (!prev_sys || mask != prev_mask) {
             self.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
             self.sys_ctrl.trigger_refresh();
         }

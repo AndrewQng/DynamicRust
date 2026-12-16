@@ -1,6 +1,6 @@
 [package]
 name = "dynamic-rust"
-version = "1.7.3"
+version = "1.8.0"
 description = "Rustamic (Dynamic Rust) — Native Pure-Rust Liquid Glass Dynamic Island for Windows 10/11, macOS & Linux"
 authors = [
     "AndrewNg (AndrewQng) <https://github.com/AndrewQng>",
@@ -19,6 +19,7 @@ windows-core = "0.58"
 windows = { version = "0.58", features = [
     "implement",
     "ApplicationModel",
+    "Devices_Radios",
     "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",
@@ -32,6 +33,7 @@ windows = { version = "0.58", features = [
     "UI_Composition_Effects",
     "UI_Notifications",
     "UI_Notifications_Management",
+    "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -62,12 +64,14 @@ windows = { version = "0.58", features = [
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
     "Win32_System_WinRT_Graphics_Direct2D",
+    "Win32_System_Wmi",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

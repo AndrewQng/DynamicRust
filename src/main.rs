@@ -14,6 +14,7 @@ mod audio;
 mod backdrop;
 mod browser_bridge;
 mod config;
+mod control_center;
 mod i18n;
 mod lyrics;
 #[cfg_attr(target_os = "linux", path = "linux/media.rs")]
@@ -32,6 +33,7 @@ mod spotify_auth;
 #[cfg_attr(target_os = "linux", path = "linux/system.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/system.rs")]
 mod system;
+mod telemetry;
 #[cfg_attr(target_os = "linux", path = "linux/tray.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/tray.rs")]
 mod tray;

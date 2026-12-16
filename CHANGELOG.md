@@ -2,6 +2,44 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.8.0] - 2026-12-16
+
+### Added
+- **Modular System Telemetry, Control Center & Toolbar Toggles** (#59):
+  - Native Windows GPU usage & temperature (`gdi32.dll` `D3DKMT` + optional `nvml.dll`), CPU temperature via dynamic PawnIO modules (`%ProgramFiles%\PawnIO\modules\`) with PDH/WMI fallback, plus Linux `/sys/class/hwmon` & `/sys/class/drm` support.
+  - Expanded **Control Center** panel with native WinRT Wi-Fi & Bluetooth toggles, Power Saver toggle, Lock Screen button, and a smooth cached 4-tier display brightness slider (`\\.\LCD` IOCTL → WMI → DDC/CI → reversible GDI gamma ramp fallback restored cleanly on exit).
+  - Per-button visibility toggles in **Rustamic Studio** for top-right utility buttons (`Search`, `Bell`, `Pin`, `Lock`, `Control Center`, `Audio`) and granular CPU/RAM/GPU telemetry pills (`CPU %`, `CPU °C`, `RAM %`, `GPU %`, `GPU °C`, prefix toggle, `Temp > 70°C` filter).
+- **Calendar / Lunar & Weather Widgets + Volume % Readout** (#44, #50): Added an expanded **Widgets** panel with live local Calendar + Vietnamese Lunar calendar and Weather (with automatic IP location detection when city is left blank), plus a crisp live `%` readout on the Volume HUD.
+- **Music Search, Playlist & Live YouTube / YouTube Music Up Next Queue** (#34, #39, #57): Stabilized in-Island music search, local playlist management, browser bridge extension sync, and a live **Up Next** queue tab for picking the next YouTube / YouTube Music track directly from the Island.
+- **Notification Backlog Center & Reliable App Focus Switching** (#46, #56): Added an expandable notification history list in the Island and reliable 1-click auto-switching/focusing to the notified desktop or browser app.
+- **Dynamic Album-Art Accent Colors & Player Polish** (#45, #55): Added dynamic accent color adaptation from active album art, toggles for title marquee and source app badge, smooth track-change transition hold, and a full-width lowered song title row below the top-right toolbar.
+- **Independent Expanded Lyrics Font Size** (#36, #53): Added a dedicated font-scale slider (`80%–180%`) for the expanded 3-line Live Lyrics stage independent of the global UI font scale.
+- **File Shelf Drag-In Auto-Open & Battery Color Tiers** (#38, #54): Automatically opens the File Shelf when dragging files onto the Island, fixed file drag-out reliability, and added green/yellow/red battery level color tiers.
+
+### Improved
+- **DirectWrite Text Layout Caching**: Cached `IDWriteTextLayout` instances in `NativeRenderer` (cleared on resize and memory trim) for lower frame CPU overhead.
+- **Top-Edge Auto-Hide Precision** (#42, #48): Refined top-edge auto-hide so it triggers strictly when hovering the top tab strip rather than accidentally revealing across the full top bezel.
+
+### Fixed
+- **Lyrics Sync Drift, LRC Parsing & Scoring** (#40, #49): Fixed LRC timestamp parsing edge cases, candidate scoring, MV intro shift guards, YouTube lyrics lookup reliability, and idle wakeup drift.
+- **Settings Auto-Collapse on Mouse-Out** (#43, #47): Fixed the Island not auto-collapsing on mouse-out when Settings is open.
+- **Brightness Slider Drag Smoothness**: Cached the active brightness backend tier, added a 600ms post-drag hold window to prevent stale worker echoes from snapping the slider backwards, and throttled hardware writes to 35ms while keeping visual tracking at native refresh rate.
+
+### Credits
+- Huge thanks to **@CheemsGalaxy** for contributing modular CPU/RAM/GPU telemetry, the Control Center, 4-tier brightness control, and toolbar toggles (PR #59)! 🙏
+- Huge thanks to **@thomascng07** for suggesting auto-switching and focusing the notified app when clicking notifications (#46)! 🙏
+- Huge thanks to **@tranzduynghia** for suggesting independent expanded lyrics font sizing (#36) and media player visual polish (#45)! 🙏
+- Huge thanks to **0rion24kk** for suggesting Calendar/Lunar & Weather widgets, volume % readout, and YouTube lyrics improvements (#44)! 🙏
+- Huge thanks to **@tungnq2005** for suggesting the live YouTube / YouTube Music Up Next queue in the Island (#39)! 🙏
+- Huge thanks to **@ltmnht** for suggesting File Shelf drag-in/drag-out improvements (#38)! 🙏
+- Huge thanks to **imzagon** for reporting lyrics sync drift (#40), top-edge auto-hide behavior (#42), and Settings mouse-out auto-collapse (#43)! 🙏
+
+<p>
+  <img src="docs/credits/imzagon-feedback.png" alt="Credit to imzagon for lyrics sync, top-edge auto-hide, and Settings auto-collapse feedback" width="380" />
+</p>
+
+---
+
 ## [v1.7.3] - 2026-12-09
 
 ### Added

@@ -247,6 +247,7 @@ pub struct NativeRenderer {
     glass_panel_brushes: Option<GlassPanelCache>,
     btn_brushes: HashMap<GlassBtnKey, (ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>,
     format_cache: HashMap<TextFormatKey, IDWriteTextFormat>,
+    layout_cache: HashMap<u64, IDWriteTextLayout>,
     width_cache: HashMap<u64, f32>,
     /// Tracks previous two frames' dirty rects (BufferCount: 2 flip-sequential) for clipped Clear & Present1.
     prev_dirty_rect: Option<RECT>,
@@ -446,6 +447,7 @@ impl NativeRenderer {
                 glass_panel_brushes: None,
                 btn_brushes: HashMap::with_capacity(16),
                 format_cache: HashMap::with_capacity(24),
+                layout_cache: HashMap::with_capacity(64),
                 width_cache: HashMap::with_capacity(64),
                 prev_dirty_rect: None,
                 prev2_dirty_rect: None,
@@ -498,6 +500,7 @@ impl NativeRenderer {
         self.prev_dirty_rect = None;
         self.prev2_dirty_rect = None;
         self.width_cache.clear();
+        self.layout_cache.clear();
         self.full_present_countdown = 2;
         unsafe {
             self.dc.SetTarget(None);
@@ -540,6 +543,7 @@ impl NativeRenderer {
     /// (drops transient WIC decoder without evicting active DirectWrite fonts, GPU brushes, or VRAM!).
     pub fn trim_transient_caches(&mut self) {
         self.wic = None;
+        self.layout_cache.clear();
         if self.btn_brushes.is_empty() {
             self.btn_brushes.shrink_to_fit();
         }
@@ -550,6 +554,8 @@ impl NativeRenderer {
     pub fn trim_gpu_memory(&mut self) {
         self.format_cache.clear();
         self.format_cache.shrink_to_fit();
+        self.layout_cache.clear();
+        self.layout_cache.shrink_to_fit();
         self.width_cache.clear();
         self.width_cache.shrink_to_fit();
         self.btn_brushes.clear();
@@ -2262,29 +2268,54 @@ impl NativeRenderer {
         };
         let sx = x.round();
         let sy = y.round();
-        with_utf16(text, |wide| unsafe {
-            if crisp_shadow {
-                if let Ok(layout) = self.dwrite.CreateTextLayout(wide, &fmt, w, h) {
+        if crisp_shadow {
+            let layout_key = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                text.hash(&mut hasher);
+                family.hash(&mut hasher);
+                (size.clamp(6.0, 72.0) * 10.0).round().to_bits().hash(&mut hasher);
+                weight.hash(&mut hasher);
+                align.hash(&mut hasher);
+                w.round().to_bits().hash(&mut hasher);
+                h.round().to_bits().hash(&mut hasher);
+                hasher.finish()
+            };
+            if !self.layout_cache.contains_key(&layout_key) {
+                if self.layout_cache.len() >= 128 {
+                    self.layout_cache.clear();
+                }
+                let created = with_utf16(text, |wide| unsafe {
+                    self.dwrite.CreateTextLayout(wide, &fmt, w, h).ok()
+                });
+                if let Some(layout) = created {
+                    self.layout_cache.insert(layout_key, layout);
+                }
+            }
+            if let Some(layout) = self.layout_cache.get(&layout_key) {
+                unsafe {
                     self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.54 * color.a));
                     self.dc.DrawTextLayout(
                         D2D_POINT_2F {
                             x: sx,
                             y: sy + 0.85,
                         },
-                        &layout,
+                        layout,
                         &self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                     self.set_brush(color);
                     self.dc.DrawTextLayout(
                         D2D_POINT_2F { x: sx, y: sy },
-                        &layout,
+                        layout,
                         &self.brush,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
-                    return;
                 }
+                return;
             }
+        }
+        with_utf16(text, |wide| unsafe {
             self.set_brush(color);
             let rect = D2D_RECT_F {
                 left: sx,
