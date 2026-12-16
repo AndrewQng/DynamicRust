@@ -482,6 +482,8 @@ pub struct UiState {
     pub weather: crate::widgets::WeatherInfo,
     pub control_center: crate::control_center::ControlCenterState,
     cc_last_refresh: Option<Instant>,
+    cc_brightness_hold_until: Option<Instant>,
+    cc_brightness_last_sent: Option<Instant>,
     pub cal_year: i32,
     pub cal_month: u32,
     pub cal_selected: Option<(i32, u32, u32)>,
@@ -666,6 +668,8 @@ impl UiState {
             weather: crate::widgets::WeatherInfo::default(),
             control_center: crate::control_center::ControlCenterState::default(),
             cc_last_refresh: None,
+            cc_brightness_hold_until: None,
+            cc_brightness_last_sent: None,
             cal_year: today.year,
             cal_month: today.month,
             cal_selected: None,
@@ -1156,6 +1160,45 @@ impl UiState {
         if self.bridge_queue.is_empty() {
             self.queue_scroll_y = 0.0;
             self.queue_max_scroll = 0.0;
+        } else {
+            fn parse_duration_secs(raw: &str) -> u32 {
+                let mut total = 0u32;
+                for part in raw.trim().split(':') {
+                    let Ok(v) = part.trim().parse::<u32>() else {
+                        return 0;
+                    };
+                    total = total.saturating_mul(60).saturating_add(v);
+                }
+                total
+            }
+            let target = match self.bridge_queue_source.as_str() {
+                "ytmusic" => crate::search::SearchTarget::YouTubeMusic,
+                "youtube" => crate::search::SearchTarget::YouTube,
+                _ => crate::search::SearchTarget::Auto,
+            };
+            let mut active_idx = None;
+            let synced: Vec<crate::search::SearchTrack> = self
+                .bridge_queue
+                .iter()
+                .take(100)
+                .enumerate()
+                .map(|(i, item)| {
+                    if item.active && active_idx.is_none() {
+                        active_idx = Some(i);
+                    }
+                    crate::search::SearchTrack {
+                        title: item.title.clone(),
+                        artist: item.artist.clone(),
+                        duration_secs: parse_duration_secs(&item.duration),
+                        source: target,
+                        spotify_id: None,
+                        yt_video_id: item.video_id.clone(),
+                    }
+                })
+                .collect();
+            self.playlist.items = synced;
+            self.playlist.current_idx = active_idx;
+            self.playlist.active = false;
         }
         self.dirty = true;
     }
@@ -1276,7 +1319,12 @@ impl UiState {
     }
 
     pub fn on_control_center_update(&mut self, mut state: crate::control_center::ControlCenterState) {
-        if matches!(self.active_slider, Some((SliderId::Brightness, ..))) {
+        let hold_bright = matches!(self.active_slider, Some((SliderId::Brightness, ..)))
+            || self
+                .cc_brightness_hold_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+        if hold_bright {
             state.brightness = self.control_center.brightness;
         }
         self.control_center = state;
@@ -1877,6 +1925,10 @@ impl UiState {
         if self.show_now_playing()
             && self.expanded_panel == ExpandedPanel::ControlCenter
             && !matches!(self.active_slider, Some((SliderId::Brightness, ..)))
+            && !self
+                .cc_brightness_hold_until
+                .map(|t| now < t)
+                .unwrap_or(false)
             && !self.control_center.wifi_busy
             && !self.control_center.bluetooth_busy
         {
@@ -2382,7 +2434,10 @@ impl UiState {
                         self.lyrics_stage_hold_until =
                             Some(Instant::now() + std::time::Duration::from_millis(2400));
                     }
-                    if self.playlist.active && !self.playlist.items.is_empty() {
+                    if self.playlist.active
+                        && self.bridge_queue.is_empty()
+                        && !self.playlist.items.is_empty()
+                    {
                         if let Some(track) = self.playlist.advance_next() {
                             effects.push(UiEffect::LaunchTrack {
                                 track,
@@ -2513,10 +2568,23 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
                 WidgetAction::PlayPlaylistTrack(idx) => {
                     if let Some(track) = self.playlist.select(idx) {
-                        effects.push(UiEffect::LaunchTrack {
-                            track,
-                            target: self.search_target,
-                        });
+                        if let Some(q_item) = track.yt_video_id.as_deref().and_then(|vid| {
+                            self.bridge_queue
+                                .iter()
+                                .find(|q| q.video_id.as_deref() == Some(vid))
+                        }) {
+                            self.playlist.active = false;
+                            effects.push(UiEffect::PlayBridgeQueueItem {
+                                index: q_item.index,
+                                video_id: q_item.video_id.clone(),
+                                source: self.bridge_queue_source.clone(),
+                            });
+                        } else {
+                            effects.push(UiEffect::LaunchTrack {
+                                track,
+                                target: self.search_target,
+                            });
+                        }
                         effects.push(UiEffect::SavePlaylist);
                     }
                 }
@@ -3189,6 +3257,8 @@ WidgetAction::SelectSearchTab(tab) => {
                 let step = if delta > 0 { 5 } else { -5 };
                 let next = (self.control_center.brightness as i32 + step).clamp(0, 100) as u8;
                 self.control_center.brightness = next;
+                self.cc_brightness_hold_until =
+                    Some(Instant::now() + std::time::Duration::from_millis(600));
                 self.dirty = true;
                 effects.push(UiEffect::SetBrightness(next));
                 return effects;
@@ -3388,8 +3458,18 @@ WidgetAction::SelectSearchTab(tab) => {
             SliderId::Brightness => {
                 if self.control_center.brightness_supported {
                     let pct = val.round().clamp(0.0, 100.0) as u8;
-                    if self.control_center.brightness != pct || is_release {
-                        self.control_center.brightness = pct;
+                    let now = Instant::now();
+                    self.cc_brightness_hold_until =
+                        Some(now + std::time::Duration::from_millis(600));
+                    let changed = self.control_center.brightness != pct;
+                    self.control_center.brightness = pct;
+                    let due = is_release
+                        || self
+                            .cc_brightness_last_sent
+                            .map(|t| now.duration_since(t) >= std::time::Duration::from_millis(35))
+                            .unwrap_or(true);
+                    if (changed && due) || is_release {
+                        self.cc_brightness_last_sent = Some(now);
                         effects.push(UiEffect::SetBrightness(pct));
                     }
                 }
@@ -7641,7 +7721,10 @@ WidgetAction::SelectSearchTab(tab) => {
         };
 
         // Ping-pong horizontal marquee for long song titles & artists so NOTHING EVER gets truncated with "..."!
-        let title_avail_w = (meta_w - 128.0).max(70.0);
+        // Place title cleanly below the top-right toolbar buttons so it can span the full metadata width.
+        let title_y = (btn_y + btn_sz + 4.0 * s).max(art_y + 26.0);
+        let artist_y = title_y + 20.0;
+        let title_avail_w = meta_w;
         let title_sz = 14.2 * fscale;
         let title_sig = hash_measure_sig(title, family, title_sz, 700);
         let title_w = if self.np_title_w_sig == title_sig {
@@ -7653,13 +7736,13 @@ WidgetAction::SelectSearchTab(tab) => {
             w
         };
         let title_overflow = (title_w - title_avail_w + 8.0).max(0.0);
-        r.push_rect_clip(meta_x, art_y + 21.0, title_avail_w, 23.0);
+        r.push_rect_clip(meta_x, title_y - 1.0, title_avail_w, 23.0);
         if self.config.title_marquee && title_overflow > 0.5 {
             let off = ping_pong_offset(self.title_marquee_secs, title_overflow, 26.0 * s);
             r.draw_text(
                 title,
                 meta_x - off,
-                art_y + 22.0,
+                title_y,
                 title_w + 24.0,
                 21.0,
                 family,
@@ -7673,7 +7756,7 @@ WidgetAction::SelectSearchTab(tab) => {
             r.draw_text(
                 title,
                 meta_x,
-                art_y + 22.0,
+                title_y,
                 title_avail_w.max(title_w + 20.0),
                 21.0,
                 family,
@@ -7697,13 +7780,13 @@ WidgetAction::SelectSearchTab(tab) => {
             w
         };
         let artist_overflow = (artist_w - meta_w + 8.0).max(0.0);
-        r.push_rect_clip(meta_x, art_y + 42.0, meta_w, 19.0);
+        r.push_rect_clip(meta_x, artist_y - 1.0, meta_w, 19.0);
         if self.config.title_marquee && artist_overflow > 0.5 {
             let off = ping_pong_offset(self.title_marquee_secs, artist_overflow, 24.0 * s);
             r.draw_text(
                 artist,
                 meta_x - off,
-                art_y + 43.0,
+                artist_y,
                 artist_w + 24.0,
                 17.0,
                 family,
@@ -7717,7 +7800,7 @@ WidgetAction::SelectSearchTab(tab) => {
             r.draw_text(
                 artist,
                 meta_x,
-                art_y + 43.0,
+                artist_y,
                 meta_w.max(artist_w + 20.0),
                 17.0,
                 family,
@@ -14906,6 +14989,33 @@ mod tests {
         let _ = ui.on_mouse_down(14.0, 14.0);
         assert!(ui.search_open);
         assert_eq!(ui.search_tab, SearchTab::UpNext);
+
+        // Playlist is automatically synced to match the live Up Next queue
+        assert_eq!(ui.playlist.items.len(), 2);
+        assert_eq!(ui.playlist.items[0].title, "Current Song");
+        assert_eq!(ui.playlist.items[0].duration_secs, 200);
+        assert_eq!(ui.playlist.items[1].title, "Next Song");
+        assert_eq!(ui.playlist.items[1].yt_video_id.as_deref(), Some("9bZkp7q19f0"));
+        assert_eq!(ui.playlist.current_idx, Some(0));
+        assert!(!ui.playlist.active);
+
+        // Moving a playlist track up while live bridge queue is active keeps MediaNext working
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 80.0, w: 24.0, h: 24.0 },
+            action: WidgetAction::MovePlaylistTrack(1, -1),
+        });
+        let _ = ui.on_mouse_down(12.0, 92.0);
+        assert_eq!(ui.playlist.items[0].title, "Next Song");
+
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 110.0, w: 32.0, h: 32.0 },
+            action: WidgetAction::MediaNext,
+        });
+        let (next_fx, _) = ui.on_mouse_down(16.0, 126.0);
+        assert!(next_fx.iter().any(|e| matches!(
+            e,
+            UiEffect::MediaCmd(crate::media::MediaCommand::Next)
+        )));
 
         // Clicking queue item #1 emits PlayBridgeQueueItem with its exact DOM index & video_id
         ui.widgets.push(HitItem {

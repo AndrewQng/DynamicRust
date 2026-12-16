@@ -210,12 +210,18 @@ fn start_control_center_inner(
 
                 if let Some(pct) = latest_bright {
                     if backend.set_brightness(pct) {
+                        let mut should_wake = false;
                         if let Ok(mut g) = latest_bg.lock() {
+                            if !g.brightness_supported || !g.loaded {
+                                should_wake = true;
+                            }
                             g.brightness = pct;
                             g.brightness_supported = true;
                             g.loaded = true;
                         }
-                        wake_ui();
+                        if should_wake {
+                            wake_ui();
+                        }
                     }
                 }
             }
@@ -324,6 +330,14 @@ mod platform {
     type FnGetDeviceGammaRamp = unsafe extern "system" fn(HDC, *mut u16) -> i32;
     type FnSetDeviceGammaRamp = unsafe extern "system" fn(HDC, *const u16) -> i32;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BrightnessBackend {
+        LaptopIoctl,
+        Wmi,
+        Dxva2,
+        Gamma,
+    }
+
     pub struct PlatformBackend {
         hwnd_raw: isize,
         com_inited: bool,
@@ -337,6 +351,7 @@ mod platform {
         gamma_baselines: Vec<(Vec<u16>, [u16; 768])>,
         gamma_pct: Option<u8>,
         wmi_levels: Option<Vec<u8>>,
+        brightness_backend: Option<BrightnessBackend>,
     }
 
     impl PlatformBackend {
@@ -357,6 +372,7 @@ mod platform {
                 gamma_baselines: Vec::new(),
                 gamma_pct: None,
                 wmi_levels: None,
+                brightness_backend: None,
             }
         }
 
@@ -381,20 +397,60 @@ mod platform {
 
         pub fn set_brightness(&mut self, pct: u8) -> bool {
             let clamped = pct.min(100);
-            let mut hw_ok = crate::system::set_laptop_brightness(clamped);
-            if !hw_ok {
-                hw_ok = self.set_brightness_wmi(clamped);
-            }
-            for hmon in self.enum_all_hmonitors() {
-                if self.set_dxva2_monitor(hmon, clamped) {
-                    hw_ok = true;
+            // Fast path: reuse the previously detected working backend so dragging never
+            // re-probes slow WMI/DDC/CI tiers on every frame.
+            if let Some(kind) = self.brightness_backend {
+                let ok = match kind {
+                    BrightnessBackend::LaptopIoctl => {
+                        crate::system::set_laptop_brightness(clamped)
+                    }
+                    BrightnessBackend::Wmi => self.set_brightness_wmi(clamped),
+                    BrightnessBackend::Dxva2 => {
+                        let mut any = false;
+                        for hmon in self.enum_all_hmonitors() {
+                            if self.set_dxva2_monitor(hmon, clamped) {
+                                any = true;
+                            }
+                        }
+                        any
+                    }
+                    BrightnessBackend::Gamma => self.set_brightness_gamma(clamped),
+                };
+                if ok {
+                    if kind != BrightnessBackend::Gamma {
+                        self.restore_gamma_baselines();
+                    }
+                    return true;
                 }
+                self.brightness_backend = None;
             }
-            if hw_ok {
+
+            if crate::system::set_laptop_brightness(clamped) {
+                self.brightness_backend = Some(BrightnessBackend::LaptopIoctl);
                 self.restore_gamma_baselines();
                 return true;
             }
-            self.set_brightness_gamma(clamped)
+            if self.set_brightness_wmi(clamped) {
+                self.brightness_backend = Some(BrightnessBackend::Wmi);
+                self.restore_gamma_baselines();
+                return true;
+            }
+            let mut dxva_ok = false;
+            for hmon in self.enum_all_hmonitors() {
+                if self.set_dxva2_monitor(hmon, clamped) {
+                    dxva_ok = true;
+                }
+            }
+            if dxva_ok {
+                self.brightness_backend = Some(BrightnessBackend::Dxva2);
+                self.restore_gamma_baselines();
+                return true;
+            }
+            if self.set_brightness_gamma(clamped) {
+                self.brightness_backend = Some(BrightnessBackend::Gamma);
+                return true;
+            }
+            false
         }
 
         pub fn toggle_wifi(&mut self) {
