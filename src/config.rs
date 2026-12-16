@@ -78,7 +78,7 @@ pub struct AppConfig {
     pub lock_position: bool,          // lock Island position in place (prevent accidental drag-move)
     pub keep_expanded: bool,          // keep Dynamic Island pinned in expanded view until toggled off
     pub auto_hide_edge: bool,         // auto-tuck pill into top screen edge when idle, reveal on hover
-    pub auto_hide_edge_mode: String,  // "tab-strip" | "always"
+    pub auto_hide_edge_mode: String,  // "always" (Edge-Tuck) | "tab-strip" (Tab-Strip Dodge)
     pub magnetic_snap: bool,          // magnetically snap pill to top-center/corners/edges while dragging
     pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
     pub show_volume_hud: bool,
@@ -109,7 +109,7 @@ pub struct AppConfig {
     pub show_notifications: bool,   // show Dynamic Island popups for IG/FB/Messenger/Windows toasts
     pub notif_duration_ms: u32,     // 2000..15000ms auto-dismiss delay for notifications
     pub start_with_windows: bool,   // launch automatically on Windows login
-    pub language: String,           // "en" | "vi" | "zh"
+    pub language: String,           // "en" | "vi"
     pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
     pub focus_default_mins: u32,   // 1..=180 custom Pomodoro focus duration (minutes)
     pub weather_city: String,      // optional city name for Weather widget (empty = Auto by IP)
@@ -182,7 +182,7 @@ impl Default for AppConfig {
             lock_position: false,
             keep_expanded: false,
             auto_hide_edge: false,
-            auto_hide_edge_mode: "tab-strip".to_string(),
+            auto_hide_edge_mode: "always".to_string(),
             magnetic_snap: true,
             pinned_files: Vec::new(),
             show_volume_hud: true,
@@ -306,7 +306,12 @@ pub fn load_config() -> AppConfig {
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() <= 262_144 {
             if let Ok(content) = fs::read_to_string(path) {
-                if let Ok(parsed) = serde_json::from_str::<AppConfig>(&content) {
+                if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&content) {
+                    if !parsed.language.eq_ignore_ascii_case("vi")
+                        && !parsed.language.eq_ignore_ascii_case("vi-vn")
+                    {
+                        parsed.language = "en".to_string();
+                    }
                     return parsed;
                 }
             }

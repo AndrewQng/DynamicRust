@@ -282,16 +282,10 @@ pub fn can_chi_year(lunar_year: i32, lang: Lang) -> String {
     const CHI_VI: [&str; 12] = [
         "Tý", "Sửu", "Dần", "Mão", "Thìn", "Tỵ", "Ngọ", "Mùi", "Thân", "Dậu", "Tuất", "Hợi",
     ];
-    const CAN_ZH: [&str; 10] = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"];
-    const CHI_ZH: [&str; 12] = [
-        "子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥",
-    ];
     let can_idx = (lunar_year + 6).rem_euclid(10) as usize;
     let chi_idx = (lunar_year + 8).rem_euclid(12) as usize;
-    match lang {
-        Lang::Zh => format!("{}{}年", CAN_ZH[can_idx], CHI_ZH[chi_idx]),
-        _ => format!("{} {}", CAN_VI[can_idx], CHI_VI[chi_idx]),
-    }
+    let _ = lang;
+    format!("{} {}", CAN_VI[can_idx], CHI_VI[chi_idx])
 }
 
 // ------------------------------------------------------------------- Live Weather (Open-Meteo + ipwho.is)
@@ -314,28 +308,20 @@ pub fn weather_label_for_wmo(code: u16, lang: Lang) -> &'static str {
     match (weather_icon_for_wmo(code), lang) {
         (WeatherIcon::Clear, Lang::En) => "Clear",
         (WeatherIcon::Clear, Lang::Vi) => "Quang đãng",
-        (WeatherIcon::Clear, Lang::Zh) => "晴朗",
         (WeatherIcon::PartlyCloudy, Lang::En) => "Partly Cloudy",
         (WeatherIcon::PartlyCloudy, Lang::Vi) => "Ít mây",
-        (WeatherIcon::PartlyCloudy, Lang::Zh) => "多云",
         (WeatherIcon::Cloudy, Lang::En) => "Cloudy",
         (WeatherIcon::Cloudy, Lang::Vi) => "Nhiều mây",
-        (WeatherIcon::Cloudy, Lang::Zh) => "阴天",
         (WeatherIcon::Fog, Lang::En) => "Foggy",
         (WeatherIcon::Fog, Lang::Vi) => "Sương mù",
-        (WeatherIcon::Fog, Lang::Zh) => "有雾",
         (WeatherIcon::Drizzle, Lang::En) => "Drizzle",
         (WeatherIcon::Drizzle, Lang::Vi) => "Mưa phùn",
-        (WeatherIcon::Drizzle, Lang::Zh) => "毛毛雨",
         (WeatherIcon::Rain, Lang::En) => "Rain",
         (WeatherIcon::Rain, Lang::Vi) => "Có mưa",
-        (WeatherIcon::Rain, Lang::Zh) => "下雨",
         (WeatherIcon::Snow, Lang::En) => "Snow",
         (WeatherIcon::Snow, Lang::Vi) => "Có tuyết",
-        (WeatherIcon::Snow, Lang::Zh) => "下雪",
         (WeatherIcon::Storm, Lang::En) => "Thunderstorm",
         (WeatherIcon::Storm, Lang::Vi) => "Dông bão",
-        (WeatherIcon::Storm, Lang::Zh) => "雷阵雨",
     }
 }
 
@@ -531,7 +517,7 @@ mod tests {
             }
         );
         assert_eq!(can_chi_year(2026, Lang::Vi), "Bính Ngọ");
-        assert_eq!(can_chi_year(2026, Lang::Zh), "丙午年");
+        assert_eq!(can_chi_year(2026, Lang::En), "Bính Ngọ");
 
         // 2025 has leap 6th lunar month starting 2025-07-25
         assert_eq!(

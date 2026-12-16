@@ -92,6 +92,7 @@ pub enum FieldId {
     SpotifyClientId,
     MusicSearch,
     WeatherCity,
+    SettingsSearch,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -225,6 +226,8 @@ pub enum WidgetAction {
     SpotifyConnect,
     SpotifyDisconnect,
     CopySpotifyUri,
+    ClearSettingsSearch,
+    JumpToSetting(StudioTab, f32),
     FocusField(FieldId),
     DragSlider {
         id: SliderId,
@@ -460,6 +463,7 @@ pub struct UiState {
     pub edit_buffer: String,
     pub scroll_y: f32,
     pub max_scroll: f32,
+    pub settings_search_query: String,
     pub spotify_connected: bool,
     spotify_uri_copied_until: Option<Instant>,
     edge_reveal_until: Option<Instant>,
@@ -646,6 +650,7 @@ impl UiState {
             edit_buffer: String::new(),
             scroll_y: 0.0,
             max_scroll: 0.0,
+            settings_search_query: String::new(),
             spotify_connected: crate::spotify_auth::is_connected(),
             spotify_uri_copied_until: None,
             edge_reveal_until: None,
@@ -766,7 +771,9 @@ impl UiState {
             && !self.show_vol_hud()
             && !self.show_system_hud()
             && !self.show_notif_banner()
-            && (self.config.auto_hide_edge_mode == "always" || self.top_strip_hovered)
+            && ((self.config.auto_hide_edge_mode == "always"
+                && (self.config.hover_to_open || !self.hovered))
+                || (self.config.auto_hide_edge_mode != "always" && self.top_strip_hovered))
     }
 
     /// Interactive hover hit-box: widens along the top monitor edge while tucked AND bridges the
@@ -2801,6 +2808,14 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
                 WidgetAction::SetIslandShape(shape) => {
                     self.config.island_shape = shape.to_string();
+                    if shape == "notch"
+                        && (self.config.dock_position == "custom"
+                            || self.config.dock_position == "taskbar-left")
+                    {
+                        self.config.dock_position = "top-center".to_string();
+                        self.expand_up = false;
+                        self.anchor_align = 1;
+                    }
                     self.capsule_rect.y = self.capsule_y(self.cur_h);
                     effects.push(UiEffect::SaveConfig);
                     effects.push(UiEffect::RepositionWindow);
@@ -2816,6 +2831,12 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.config.auto_hide_edge = !self.config.auto_hide_edge;
                     self.top_strip_hovered = false;
                     self.edge_reveal_until = None;
+                    if self.config.auto_hide_edge && self.expand_up {
+                        self.config.dock_position = "top-center".to_string();
+                        self.expand_up = false;
+                        self.anchor_align = 1;
+                        effects.push(UiEffect::RepositionWindow);
+                    }
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SetAutoHideEdgeMode(mode) => {
@@ -3120,6 +3141,23 @@ WidgetAction::SelectSearchTab(tab) => {
                         crate::spotify_auth::REDIRECT_URI.to_string(),
                     ));
                 }
+                WidgetAction::ClearSettingsSearch => {
+                    self.settings_search_query.clear();
+                    if self.focused_field == Some(FieldId::SettingsSearch) {
+                        self.edit_buffer.clear();
+                    }
+                    self.scroll_y = 0.0;
+                }
+                WidgetAction::JumpToSetting(tab, target_scroll) => {
+                    self.studio_tab = tab;
+                    self.scroll_y = target_scroll.max(0.0);
+                    self.settings_search_query.clear();
+                    if self.focused_field == Some(FieldId::SettingsSearch) {
+                        self.focused_field = None;
+                        self.edit_buffer.clear();
+                        effects.push(UiEffect::SetFocusable(false));
+                    }
+                }
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
                     self.edit_buffer = self.read_field_text(field);
@@ -3295,6 +3333,14 @@ WidgetAction::SelectSearchTab(tab) => {
 
     pub fn on_char(&mut self, ch: char) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        // Ctrl+F focuses Settings Search when Settings Studio is open
+        if ch == '\x06' && self.show_studio() {
+            self.focused_field = Some(FieldId::SettingsSearch);
+            self.edit_buffer = self.settings_search_query.clone();
+            effects.push(UiEffect::SetFocusable(true));
+            self.dirty = true;
+            return effects;
+        }
         let Some(field) = self.focused_field else {
             return effects;
         };
@@ -3306,6 +3352,11 @@ WidgetAction::SelectSearchTab(tab) => {
             return effects;
         }
         if ch == '\x1b' {
+            if field == FieldId::SettingsSearch {
+                self.settings_search_query.clear();
+                self.edit_buffer.clear();
+                self.scroll_y = 0.0;
+            }
             self.focused_field = None;
             effects.push(UiEffect::SetFocusable(false));
             self.maybe_auto_collapse_on_leave(Instant::now());
@@ -3314,7 +3365,10 @@ WidgetAction::SelectSearchTab(tab) => {
         }
         if ch == '\x08' {
             self.edit_buffer.pop();
-            if field == FieldId::MusicSearch {
+            if field == FieldId::SettingsSearch {
+                self.settings_search_query = self.edit_buffer.clone();
+                self.scroll_y = 0.0;
+            } else if field == FieldId::MusicSearch {
                 self.search_query = self.edit_buffer.clone();
                 let q = self.search_query.trim().to_string();
                 if q.is_empty() {
@@ -3343,6 +3397,7 @@ WidgetAction::SelectSearchTab(tab) => {
         let allowed = match field {
             FieldId::SpotifyClientId => ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64,
             FieldId::MusicSearch => !ch.is_control() && self.edit_buffer.chars().count() < 120,
+            FieldId::SettingsSearch => !ch.is_control() && self.edit_buffer.chars().count() < 64,
             FieldId::WeatherCity => {
                 (ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '.' | '\''))
                     && self.edit_buffer.chars().count() < 40
@@ -3358,7 +3413,10 @@ WidgetAction::SelectSearchTab(tab) => {
         };
         if allowed {
             self.edit_buffer.push(ch);
-            if field == FieldId::MusicSearch {
+            if field == FieldId::SettingsSearch {
+                self.settings_search_query = self.edit_buffer.clone();
+                self.scroll_y = 0.0;
+            } else if field == FieldId::MusicSearch {
                 self.search_query = self.edit_buffer.clone();
                 let q = self.search_query.trim().to_string();
                 if q.is_empty() {
@@ -3390,6 +3448,9 @@ WidgetAction::SelectSearchTab(tab) => {
                     ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64
                 }
                 FieldId::MusicSearch => !ch.is_control() && self.edit_buffer.chars().count() < 120,
+                FieldId::SettingsSearch => {
+                    !ch.is_control() && self.edit_buffer.chars().count() < 64
+                }
                 FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                     (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
                 }
@@ -3402,6 +3463,10 @@ WidgetAction::SelectSearchTab(tab) => {
             if ok {
                 self.edit_buffer.push(ch);
             }
+        }
+        if field == FieldId::SettingsSearch {
+            self.settings_search_query = self.edit_buffer.clone();
+            self.scroll_y = 0.0;
         }
         self.dirty = true;
     }
@@ -3561,6 +3626,7 @@ WidgetAction::SelectSearchTab(tab) => {
             FieldId::SpotifyClientId => self.config.spotify_client_id.clone(),
             FieldId::MusicSearch => self.search_query.clone(),
             FieldId::WeatherCity => self.config.weather_city.clone(),
+            FieldId::SettingsSearch => self.settings_search_query.clone(),
         }
     }
 
@@ -3715,6 +3781,18 @@ WidgetAction::SelectSearchTab(tab) => {
             FieldId::WeatherCity => {
                 self.config.weather_city = raw;
                 effects.push(UiEffect::RefreshWeather { force: true });
+            }
+            FieldId::SettingsSearch => {
+                self.settings_search_query = raw.clone();
+                changed = false;
+                if !raw.is_empty() {
+                    let lang = Lang::from_code(&self.config.language);
+                    if let Some(first) = search_settings_catalog(&raw, lang).first() {
+                        self.studio_tab = first.tab;
+                        self.scroll_y = first.scroll_y;
+                        self.settings_search_query.clear();
+                    }
+                }
             }
         }
         if changed {
@@ -5560,7 +5638,6 @@ WidgetAction::SelectSearchTab(tab) => {
 
         let now_lbl = match lang {
             Lang::Vi => "vừa xong",
-            Lang::Zh => "刚刚",
             Lang::En => "now",
         };
         let header_txt = format!("{}  \u{00B7}  {}", notif.app_name.to_uppercase(), now_lbl);
@@ -5581,7 +5658,6 @@ WidgetAction::SelectSearchTab(tab) => {
         let (line1, line2) = if notif.unread_count > 0 {
             let msg = match lang {
                 Lang::Vi => format!("{} thông báo mới", notif.unread_count),
-                Lang::Zh => format!("{} 条新通知", notif.unread_count),
                 Lang::En => {
                     if notif.unread_count == 1 {
                         "1 new notification".to_string()
@@ -6489,7 +6565,6 @@ WidgetAction::SelectSearchTab(tab) => {
             }
             let month_lbl = match lang {
                 Lang::Vi => format!("Tháng {} {}", self.cal_month, self.cal_year),
-                Lang::Zh => format!("{}年{}月", self.cal_year, self.cal_month),
                 Lang::En => {
                     const MONTHS: [&str; 12] = [
                         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
@@ -6515,7 +6590,6 @@ WidgetAction::SelectSearchTab(tab) => {
 
             let wdays: [&str; 7] = match lang {
                 Lang::Vi => ["T2", "T3", "T4", "T5", "T6", "T7", "CN"],
-                Lang::Zh => ["一", "二", "三", "四", "五", "六", "日"],
                 Lang::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
             };
             let grid_x = panel_x + cal_pad;
@@ -6619,20 +6693,10 @@ WidgetAction::SelectSearchTab(tab) => {
             } else {
                 String::new()
             };
-            let lunar_txt = match lang {
-                Lang::Zh => format!(
-                    "{} {}{}月{}日 · {}",
-                    tr.lunar_label,
-                    if lunar.is_leap { tr.lunar_leap } else { "" },
-                    lunar.month,
-                    lunar.day,
-                    can_chi
-                ),
-                _ => format!(
-                    "{}: {}/{}{} · {}",
-                    tr.lunar_label, lunar.day, lunar.month, leap_tag, can_chi
-                ),
-            };
+            let lunar_txt = format!(
+                "{}: {}/{}{} · {}",
+                tr.lunar_label, lunar.day, lunar.month, leap_tag, can_chi
+            );
             let lunar_y = panel_y + panel_h - lunar_bar_h;
             r.fill_rounded_rect(
                 panel_x + cal_pad,
@@ -8858,7 +8922,6 @@ WidgetAction::SelectSearchTab(tab) => {
                         let age_lbl = if age_secs < 60 {
                             match Lang::from_code(&self.config.language) {
                                 Lang::Vi => "vừa xong".to_string(),
-                                Lang::Zh => "刚刚".to_string(),
                                 Lang::En => "now".to_string(),
                             }
                         } else if age_secs < 3600 {
@@ -9644,8 +9707,8 @@ WidgetAction::SelectSearchTab(tab) => {
             crisp,
         );
 
-        // Compact 1-click language switcher (EN | VI | 中文) in Studio header
-        let lang_box_w = 114.0;
+        // Compact 1-click language switcher (EN | VI) in Studio header
+        let lang_box_w = 78.0;
         let lang_box_h = 24.0;
         let lang_box_x = inner_x + inner_w - 28.0 - 8.0 - lang_box_w;
         let lang_box_y = cy + 16.0;
@@ -9657,8 +9720,8 @@ WidgetAction::SelectSearchTab(tab) => {
             12.0,
             Rgba::new(1.0, 1.0, 1.0, 0.10),
         );
-        let lang_items = [("EN", "en", Lang::En), ("VI", "vi", Lang::Vi), ("中文", "zh", Lang::Zh)];
-        let seg_w = (lang_box_w - 4.0) / 3.0;
+        let lang_items = [("EN", "en", Lang::En), ("VI", "vi", Lang::Vi)];
+        let seg_w = (lang_box_w - 4.0) / 2.0;
         for (i, (lbl, code, l)) in lang_items.iter().enumerate() {
             let lr = RectF {
                 x: lang_box_x + 2.0 + i as f32 * seg_w,
@@ -9785,8 +9848,119 @@ WidgetAction::SelectSearchTab(tab) => {
             });
         }
 
+        // Row 3: Multilingual Settings Search Bar (click or Ctrl+F)
+        let search_y = nav_y + nav_h + 8.0;
+        let search_h = 28.0;
+        let search_rect = RectF {
+            x: inner_x,
+            y: search_y,
+            w: inner_w,
+            h: search_h,
+        };
+        let search_focused = self.focused_field == Some(FieldId::SettingsSearch);
+        let search_hov = search_rect.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            search_rect.x,
+            search_rect.y,
+            search_rect.w,
+            search_rect.h,
+            12.0,
+            Rgba::new(
+                1.0,
+                1.0,
+                1.0,
+                if search_focused {
+                    0.16
+                } else if search_hov {
+                    0.12
+                } else {
+                    0.08
+                },
+            ),
+        );
+        if search_focused {
+            r.draw_rounded_rect(
+                search_rect.x,
+                search_rect.y,
+                search_rect.w,
+                search_rect.h,
+                12.0,
+                1.2,
+                accent.with_alpha(0.85),
+            );
+        }
+        draw_search_icon(
+            r,
+            search_rect.x + 15.0,
+            search_rect.y + search_h * 0.5,
+            Rgba::new(1.0, 1.0, 1.0, if search_focused { 0.92 } else { 0.58 }),
+        );
+        let live_query = if search_focused {
+            self.edit_buffer.as_str()
+        } else {
+            self.settings_search_query.as_str()
+        };
+        let has_query = !live_query.is_empty();
+        let display_q = if search_focused {
+            if has_query {
+                format!("{live_query}|")
+            } else {
+                "|".to_string()
+            }
+        } else if has_query {
+            live_query.to_string()
+        } else {
+            tr.settings_search_placeholder.to_string()
+        };
+        r.draw_text(
+            &display_q,
+            search_rect.x + 28.0,
+            search_rect.y,
+            (search_rect.w - if has_query { 56.0 } else { 36.0 }).max(40.0),
+            search_h,
+            family,
+            11.0 * fscale,
+            if has_query || search_focused { 500 } else { base_w },
+            if !has_query && !search_focused {
+                Rgba::new(1.0, 1.0, 1.0, 0.48)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            },
+            TextAlign::Left,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: search_rect,
+            action: WidgetAction::FocusField(FieldId::SettingsSearch),
+        });
+        if has_query {
+            let clear_r = RectF {
+                x: search_rect.x + search_rect.w - 24.0,
+                y: search_rect.y + 4.0,
+                w: 20.0,
+                h: 20.0,
+            };
+            let chov = clear_r.contains(self.mouse_x, self.mouse_y);
+            r.fill_circle(
+                clear_r.x + 10.0,
+                clear_r.y + 10.0,
+                9.0,
+                Rgba::new(1.0, 1.0, 1.0, if chov { 0.24 } else { 0.12 }),
+            );
+            draw_close_icon(
+                r,
+                clear_r.x + 10.0,
+                clear_r.y + 10.0,
+                Rgba::new(1.0, 1.0, 1.0, 0.90),
+            );
+            self.widgets.push(HitItem {
+                rect: clear_r,
+                action: WidgetAction::ClearSettingsSearch,
+            });
+        }
+
         // Scrollable content viewport
-        let view_y = nav_y + nav_h + 10.0;
+        let view_y = search_y + search_h + 8.0;
         let view_h = (cy + ch - view_y - 12.0).max(60.0);
         r.push_rect_clip(inner_x, view_y, inner_w, view_h);
 
@@ -9794,6 +9968,114 @@ WidgetAction::SelectSearchTab(tab) => {
         let start_y = y;
         let row_w = inner_w;
 
+        let search_trimmed = self.settings_search_query.trim().to_string();
+        if !search_trimmed.is_empty() {
+            let hits = search_settings_catalog(&search_trimmed, lang);
+            if hits.is_empty() {
+                r.draw_text(
+                    tr.settings_search_no_results,
+                    inner_x,
+                    y + 24.0,
+                    row_w,
+                    24.0,
+                    family,
+                    12.0 * fscale,
+                    base_w,
+                    Rgba::new(1.0, 1.0, 1.0, 0.56),
+                    TextAlign::Center,
+                    crisp,
+                );
+                y += 56.0;
+            } else {
+                for hit in hits {
+                    let rh = 46.0;
+                    let card = RectF {
+                        x: inner_x,
+                        y,
+                        w: row_w,
+                        h: rh,
+                    };
+                    let hov = card.contains(self.mouse_x, self.mouse_y)
+                        && card.y + card.h > view_y
+                        && card.y < view_y + view_h;
+                    r.fill_rounded_rect(
+                        card.x,
+                        card.y,
+                        card.w,
+                        card.h,
+                        13.0,
+                        Rgba::new(1.0, 1.0, 1.0, if hov { 0.16 } else { 0.08 }),
+                    );
+                    let badge_lbl = match hit.tab {
+                        StudioTab::Engine => tr.tab_engine,
+                        StudioTab::Glass => tr.tab_glass,
+                        StudioTab::Island => tr.tab_island,
+                    };
+                    let badge_w = 82.0;
+                    let badge_r = RectF {
+                        x: card.x + card.w - badge_w - 10.0,
+                        y: card.y + 12.0,
+                        w: badge_w,
+                        h: 22.0,
+                    };
+                    r.fill_rounded_rect(
+                        badge_r.x,
+                        badge_r.y,
+                        badge_r.w,
+                        badge_r.h,
+                        10.0,
+                        accent.with_alpha(0.22),
+                    );
+                    r.draw_text(
+                        badge_lbl,
+                        badge_r.x + 2.0,
+                        badge_r.y,
+                        badge_r.w - 4.0,
+                        badge_r.h,
+                        family,
+                        9.8 * fscale,
+                        700,
+                        accent,
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    let text_w = (card.w - badge_w - 28.0).max(80.0);
+                    r.draw_text(
+                        hit.title,
+                        card.x + 12.0,
+                        card.y + 6.0,
+                        text_w,
+                        17.0,
+                        family,
+                        12.0 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.96),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    r.draw_text(
+                        hit.subtitle,
+                        card.x + 12.0,
+                        card.y + 23.0,
+                        text_w,
+                        16.0,
+                        family,
+                        10.5 * fscale,
+                        base_w,
+                        Rgba::new(1.0, 1.0, 1.0, 0.62),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    if card.y + card.h > view_y && card.y < view_y + view_h {
+                        self.widgets.push(HitItem {
+                            rect: card,
+                            action: WidgetAction::JumpToSetting(hit.tab, hit.scroll_y),
+                        });
+                    }
+                    y += rh + 6.0;
+                }
+            }
+        } else {
         match self.studio_tab {
             StudioTab::Engine => {
                 // Target Refresh Rate (Hz)
@@ -9996,6 +10278,36 @@ WidgetAction::SelectSearchTab(tab) => {
             }
 
             StudioTab::Glass => {
+                // Island Shape: Floating Pill vs. Top-Edge Flush Notch (top of Glass tab for instant discovery)
+                let shape = self.config.island_shape.clone();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.island_shape_title,
+                    tr.island_shape_sub,
+                    &[
+                        (
+                            tr.shape_pill,
+                            shape != "notch",
+                            WidgetAction::SetIslandShape("pill"),
+                        ),
+                        (
+                            tr.shape_notch,
+                            shape == "notch",
+                            WidgetAction::SetIslandShape("notch"),
+                        ),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 // 4 Glass Preset Cards
                 let presets = [
                     ("liquid", tr.preset_liquid),
@@ -10250,36 +10562,6 @@ WidgetAction::SelectSearchTab(tab) => {
                     }
                 }
                 y += rh + 8.0;
-
-                // Island Shape: Floating Pill vs. Top-Edge Flush Notch
-                let shape = self.config.island_shape.clone();
-                y = self.draw_pills_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.island_shape_title,
-                    tr.island_shape_sub,
-                    &[
-                        (
-                            tr.shape_pill,
-                            shape != "notch",
-                            WidgetAction::SetIslandShape("pill"),
-                        ),
-                        (
-                            tr.shape_notch,
-                            shape == "notch",
-                            WidgetAction::SetIslandShape("notch"),
-                        ),
-                    ],
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
 
                 // Audio Visualizer: Live WASAPI 5-Band Bars | Beat Pulse Orb | Classic
                 let viz = self.config.visualizer_style.clone();
@@ -11260,14 +11542,14 @@ WidgetAction::SelectSearchTab(tab) => {
                         tr.auto_hide_mode_sub,
                         &[
                             (
-                                tr.auto_hide_tab_strip,
-                                hide_mode != "always",
-                                WidgetAction::SetAutoHideEdgeMode("tab-strip"),
-                            ),
-                            (
                                 tr.auto_hide_always,
                                 hide_mode == "always",
                                 WidgetAction::SetAutoHideEdgeMode("always"),
+                            ),
+                            (
+                                tr.auto_hide_tab_strip,
+                                hide_mode != "always",
+                                WidgetAction::SetAutoHideEdgeMode("tab-strip"),
                             ),
                         ],
                         accent,
@@ -11632,6 +11914,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
                 y += rrow_h + 6.0;
             }
+        }
         }
 
         let content_h = y - start_y;
@@ -13874,6 +14157,436 @@ pub fn compute_magnetic_snap(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SettingsSearchHit {
+    pub id: &'static str,
+    pub tab: StudioTab,
+    pub scroll_y: f32,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+}
+
+struct SettingsCatalogItem {
+    id: &'static str,
+    tab: StudioTab,
+    scroll_y: f32,
+    title: fn(&i18n::Strings) -> &'static str,
+    subtitle: fn(&i18n::Strings) -> &'static str,
+    keywords: &'static str,
+}
+
+const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
+    // Engine tab
+    SettingsCatalogItem {
+        id: "target_fps",
+        tab: StudioTab::Engine,
+        scroll_y: 0.0,
+        title: |t| t.target_fps_title,
+        subtitle: |t| t.vsync_sub,
+        keywords: "fps hz refresh rate tan so quet khung hinh",
+    },
+    SettingsCatalogItem {
+        id: "ram_mode",
+        tab: StudioTab::Engine,
+        scroll_y: 60.0,
+        title: |t| t.ram_mode_title,
+        subtitle: |t| t.ram_mode_sub,
+        keywords: "ram memory trim bo nho ultra low balanced perf",
+    },
+    SettingsCatalogItem {
+        id: "anim_speed",
+        tab: StudioTab::Engine,
+        scroll_y: 120.0,
+        title: |t| t.anim_speed_title,
+        subtitle: |t| t.vsync_sub,
+        keywords: "animation speed spring toc do hoat anh lo xo",
+    },
+    SettingsCatalogItem {
+        id: "vsync",
+        tab: StudioTab::Engine,
+        scroll_y: 180.0,
+        title: |t| t.vsync_title,
+        subtitle: |t| t.vsync_sub,
+        keywords: "vsync uncap reduce motion fps overlay",
+    },
+    SettingsCatalogItem {
+        id: "font_render",
+        tab: StudioTab::Engine,
+        scroll_y: 240.0,
+        title: |t| t.font_render_title,
+        subtitle: |t| t.font_render_sub,
+        keywords: "font sharpness crisp smooth directwrite chu net",
+    },
+    SettingsCatalogItem {
+        id: "font_family",
+        tab: StudioTab::Engine,
+        scroll_y: 300.0,
+        title: |t| t.font_family_title,
+        subtitle: |t| t.font_family_sub,
+        keywords: "font family kieu chu typeface",
+    },
+    SettingsCatalogItem {
+        id: "font_scale",
+        tab: StudioTab::Engine,
+        scroll_y: 360.0,
+        title: |t| t.font_scale_title,
+        subtitle: |t| t.font_render_sub,
+        keywords: "font scale size co chu phong to",
+    },
+    SettingsCatalogItem {
+        id: "font_weight",
+        tab: StudioTab::Engine,
+        scroll_y: 420.0,
+        title: |t| t.font_weight_title,
+        subtitle: |t| t.font_render_sub,
+        keywords: "font weight bold stroke do day net chu",
+    },
+    // Glass tab
+    SettingsCatalogItem {
+        id: "island_shape",
+        tab: StudioTab::Glass,
+        scroll_y: 0.0,
+        title: |t| t.island_shape_title,
+        subtitle: |t| t.island_shape_sub,
+        keywords: "notch tai tho pill shape kieu dang dao bezel macos",
+    },
+    SettingsCatalogItem {
+        id: "glass_preset",
+        tab: StudioTab::Glass,
+        scroll_y: 48.0,
+        title: |t| t.tab_glass,
+        subtitle: |t| t.glass_opacity_title,
+        keywords: "glass liquid crystal frosted smoked kinh mo preset",
+    },
+    SettingsCatalogItem {
+        id: "glass_opacity",
+        tab: StudioTab::Glass,
+        scroll_y: 92.0,
+        title: |t| t.glass_opacity_title,
+        subtitle: |t| t.tab_glass,
+        keywords: "opacity transparency trong suot kinh",
+    },
+    SettingsCatalogItem {
+        id: "specular",
+        tab: StudioTab::Glass,
+        scroll_y: 148.0,
+        title: |t| t.specular_title,
+        subtitle: |t| t.tab_glass,
+        keywords: "specular rim border highlight vien bong",
+    },
+    SettingsCatalogItem {
+        id: "shadow",
+        tab: StudioTab::Glass,
+        scroll_y: 204.0,
+        title: |t| t.shadow_title,
+        subtitle: |t| t.tab_glass,
+        keywords: "shadow drop blur bong do",
+    },
+    SettingsCatalogItem {
+        id: "ambient_glow",
+        tab: StudioTab::Glass,
+        scroll_y: 260.0,
+        title: |t| t.ambient_title,
+        subtitle: |t| t.ambient_sub,
+        keywords: "ambient glow album art color anh nen bia nhac",
+    },
+    SettingsCatalogItem {
+        id: "title_marquee",
+        tab: StudioTab::Glass,
+        scroll_y: 312.0,
+        title: |t| t.title_marquee_title,
+        subtitle: |t| t.title_marquee_sub,
+        keywords: "marquee scroll title song chay chu ten bai hat",
+    },
+    SettingsCatalogItem {
+        id: "app_badge",
+        tab: StudioTab::Glass,
+        scroll_y: 364.0,
+        title: |t| t.show_app_badge_title,
+        subtitle: |t| t.show_app_badge_sub,
+        keywords: "app badge source chrome spotify nhan ung dung",
+    },
+    SettingsCatalogItem {
+        id: "accent_color",
+        tab: StudioTab::Glass,
+        scroll_y: 416.0,
+        title: |t| t.accent_title,
+        subtitle: |t| t.accent_sub,
+        keywords: "accent color theme mau chu dao",
+    },
+    SettingsCatalogItem {
+        id: "visualizer_style",
+        tab: StudioTab::Glass,
+        scroll_y: 472.0,
+        title: |t| t.viz_style_title,
+        subtitle: |t| t.viz_style_sub,
+        keywords: "visualizer eq bars pulse spectrum song nhac am thanh",
+    },
+    SettingsCatalogItem {
+        id: "progress_style",
+        tab: StudioTab::Glass,
+        scroll_y: 528.0,
+        title: |t| t.progress_style_title,
+        subtitle: |t| t.progress_style_sub,
+        keywords: "progress bar wavy slim thanh tien trinh gon song",
+    },
+    // Island tab
+    SettingsCatalogItem {
+        id: "dock_position",
+        tab: StudioTab::Island,
+        scroll_y: 0.0,
+        title: |t| t.align_title,
+        subtitle: |t| t.align_sub,
+        keywords: "position dock align taskbar top left right center vi tri",
+    },
+    SettingsCatalogItem {
+        id: "hover_open",
+        tab: StudioTab::Island,
+        scroll_y: 56.0,
+        title: |t| t.hover_open_title,
+        subtitle: |t| t.hover_open_sub,
+        keywords: "hover open expand re chuot tu mo",
+    },
+    SettingsCatalogItem {
+        id: "instant_collapse",
+        tab: StudioTab::Island,
+        scroll_y: 164.0,
+        title: |t| t.instant_collapse_title,
+        subtitle: |t| t.instant_collapse_sub,
+        keywords: "collapse thu gon ngay instant auto",
+    },
+    SettingsCatalogItem {
+        id: "island_scale",
+        tab: StudioTab::Island,
+        scroll_y: 268.0,
+        title: |t| t.scale_title,
+        subtitle: |t| t.tab_island,
+        keywords: "scale zoom size kich thuoc dao",
+    },
+    SettingsCatalogItem {
+        id: "lyrics",
+        tab: StudioTab::Island,
+        scroll_y: 324.0,
+        title: |t| t.lyrics_title,
+        subtitle: |t| t.lyrics_sub,
+        keywords: "lyrics loi bai hat karaoke sync offset bluetooth font",
+    },
+    SettingsCatalogItem {
+        id: "spotify_auth",
+        tab: StudioTab::Island,
+        scroll_y: 780.0,
+        title: |t| t.spotify_auth_title,
+        subtitle: |t| t.spotify_connect,
+        keywords: "spotify login auth client id premium dang nhap",
+    },
+    SettingsCatalogItem {
+        id: "web_browse",
+        tab: StudioTab::Island,
+        scroll_y: 910.0,
+        title: |t| t.web_browse_title,
+        subtitle: |t| t.web_browse_sub,
+        keywords: "web browse tiktok facebook threads shorts luot web",
+    },
+    SettingsCatalogItem {
+        id: "clock",
+        tab: StudioTab::Island,
+        scroll_y: 964.0,
+        title: |t| t.clock_title,
+        subtitle: |t| t.clock_sub,
+        keywords: "clock time 24h dong ho gio",
+    },
+    SettingsCatalogItem {
+        id: "telemetry",
+        tab: StudioTab::Island,
+        scroll_y: 1018.0,
+        title: |t| t.sys_stats_title,
+        subtitle: |t| t.sys_stats_sub,
+        keywords: "telemetry cpu ram gpu temp temperature thong so hieu nang nhiet do",
+    },
+    SettingsCatalogItem {
+        id: "control_center",
+        tab: StudioTab::Island,
+        scroll_y: 1180.0,
+        title: |t| t.control_center_toggle_title,
+        subtitle: |t| t.control_center_toggle_sub,
+        keywords: "control center brightness wifi bluetooth power saver trung tam dieu khien do sang",
+    },
+    SettingsCatalogItem {
+        id: "toolbar_buttons",
+        tab: StudioTab::Island,
+        scroll_y: 1236.0,
+        title: |t| t.toolbar_btns_title,
+        subtitle: |t| t.toolbar_btns_sub,
+        keywords: "toolbar buttons bell pin lock audio search nut cong cu",
+    },
+    SettingsCatalogItem {
+        id: "battery",
+        tab: StudioTab::Island,
+        scroll_y: 1344.0,
+        title: |t| t.battery_title,
+        subtitle: |t| t.battery_sub,
+        keywords: "battery pin laptop sac",
+    },
+    SettingsCatalogItem {
+        id: "privacy_dots",
+        tab: StudioTab::Island,
+        scroll_y: 1398.0,
+        title: |t| t.privacy_dots_title,
+        subtitle: |t| t.privacy_dots_sub,
+        keywords: "privacy dot camera mic orange green cham cam xanh rieng tu",
+    },
+    SettingsCatalogItem {
+        id: "notifications",
+        tab: StudioTab::Island,
+        scroll_y: 1452.0,
+        title: |t| t.notif_title,
+        subtitle: |t| t.notif_sub,
+        keywords: "notification popup banner thong bao messenger facebook",
+    },
+    SettingsCatalogItem {
+        id: "fullscreen_hide",
+        tab: StudioTab::Island,
+        scroll_y: 1560.0,
+        title: |t| t.fullscreen_hide_title,
+        subtitle: |t| t.fullscreen_hide_sub,
+        keywords: "fullscreen game video toan man hinh tu an",
+    },
+    SettingsCatalogItem {
+        id: "ctrl_pass",
+        tab: StudioTab::Island,
+        scroll_y: 1614.0,
+        title: |t| t.ctrl_pass_title,
+        subtitle: |t| t.ctrl_pass_sub,
+        keywords: "ctrl click through passthrough bam xuyen",
+    },
+    SettingsCatalogItem {
+        id: "auto_hide_edge",
+        tab: StudioTab::Island,
+        scroll_y: 1668.0,
+        title: |t| t.auto_hide_edge_title,
+        subtitle: |t| t.auto_hide_edge_sub,
+        keywords: "auto hide edge tuck tab strip dodge an mep sat vien ne tab",
+    },
+    SettingsCatalogItem {
+        id: "keep_expanded",
+        tab: StudioTab::Island,
+        scroll_y: 1776.0,
+        title: |t| t.keep_expanded_title,
+        subtitle: |t| t.keep_expanded_sub,
+        keywords: "keep expanded pin giu mo rong ghim",
+    },
+    SettingsCatalogItem {
+        id: "magnetic_snap",
+        tab: StudioTab::Island,
+        scroll_y: 1830.0,
+        title: |t| t.magnetic_snap_title,
+        subtitle: |t| t.magnetic_snap_sub,
+        keywords: "magnetic snap drag hut canh giua keo tha",
+    },
+    SettingsCatalogItem {
+        id: "sys_huds",
+        tab: StudioTab::Island,
+        scroll_y: 1884.0,
+        title: |t| t.sys_huds_title,
+        subtitle: |t| t.sys_huds_sub,
+        keywords: "system hud caps lock brightness bluetooth usb he thong",
+    },
+    SettingsCatalogItem {
+        id: "weather",
+        tab: StudioTab::Island,
+        scroll_y: 1938.0,
+        title: |t| t.weather_city_title,
+        subtitle: |t| t.weather_city_sub,
+        keywords: "weather city fahrenheit celsius thoi tiet thanh pho nhiet do",
+    },
+    SettingsCatalogItem {
+        id: "ghost_mode",
+        tab: StudioTab::Island,
+        scroll_y: 2046.0,
+        title: |t| t.ghost_mode_title,
+        subtitle: |t| t.ghost_mode_sub,
+        keywords: "ghost mode capture obs discord screen share an danh",
+    },
+    SettingsCatalogItem {
+        id: "startup",
+        tab: StudioTab::Island,
+        scroll_y: 2100.0,
+        title: |t| t.startup_title,
+        subtitle: |t| t.startup_sub,
+        keywords: "startup boot windows khoi dong cung",
+    },
+    SettingsCatalogItem {
+        id: "reset",
+        tab: StudioTab::Island,
+        scroll_y: 2154.0,
+        title: |t| t.reset_title,
+        subtitle: |t| t.reset_sub,
+        keywords: "reset default restore khoi phuc mac dinh dat lai",
+    },
+];
+
+/// Folds Unicode text (including full Vietnamese diacritics and đ/Đ) into lowercase ASCII
+/// for fast, zero-dependency, diacritic-insensitive multilingual search.
+pub fn fold_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ấ' | 'ầ'
+            | 'ẩ' | 'ẫ' | 'ậ' | 'Á' | 'À' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ'
+            | 'Â' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' => 'a',
+            'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' | 'É' | 'È' | 'Ẻ'
+            | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 'e',
+            'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' | 'Í' | 'Ì' | 'Ỉ' | 'Ĩ' | 'Ị' => 'i',
+            'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ' | 'ờ'
+            | 'ở' | 'ỡ' | 'ợ' | 'Ó' | 'Ò' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ'
+            | 'Ơ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => 'o',
+            'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' | 'Ú' | 'Ù' | 'Ủ'
+            | 'Ũ' | 'Ụ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 'u',
+            'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' | 'Ý' | 'Ỳ' | 'Ỷ' | 'Ỹ' | 'Ỵ' => 'y',
+            'đ' | 'Đ' => 'd',
+            c => c.to_ascii_lowercase(),
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Searches all Settings Studio entries across tabs in both English and Vietnamese
+/// (diacritic-insensitive), requiring all whitespace-separated query tokens to match.
+pub fn search_settings_catalog(query: &str, lang: Lang) -> Vec<SettingsSearchHit> {
+    let folded_q = fold_search_text(query.trim());
+    let tokens: Vec<&str> = folded_q.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let tr_cur = i18n::tr(lang);
+    let tr_en = i18n::tr(Lang::En);
+    let tr_vi = i18n::tr(Lang::Vi);
+    let mut hits = Vec::new();
+    for item in SETTINGS_CATALOG {
+        let title_cur = (item.title)(tr_cur);
+        let sub_cur = (item.subtitle)(tr_cur);
+        let haystack = fold_search_text(&format!(
+            "{} {} {} {} {}",
+            (item.title)(tr_en),
+            (item.subtitle)(tr_en),
+            (item.title)(tr_vi),
+            (item.subtitle)(tr_vi),
+            item.keywords
+        ));
+        if tokens.iter().all(|tok| haystack.contains(tok)) {
+            hits.push(SettingsSearchHit {
+                id: item.id,
+                tab: item.tab,
+                scroll_y: item.scroll_y,
+                title: title_cur,
+                subtitle: sub_cur,
+            });
+        }
+    }
+    hits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -14899,6 +15612,7 @@ mod tests {
     fn auto_hide_tab_strip_keeps_lyrics_visible_and_tucks_only_on_top_strip() {
         let cfg = AppConfig {
             auto_hide_edge: true,
+            auto_hide_edge_mode: "tab-strip".to_string(),
             show_lyrics: true,
             lyrics_idle_lines: 1,
             ..Default::default()
@@ -15031,5 +15745,355 @@ mod tests {
                 source,
             } if v == "9bZkp7q19f0" && source == "ytmusic"
         )));
+    }
+
+    fn make_test_ui(cfg: AppConfig) -> UiState {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        UiState::new(cfg, hw)
+    }
+
+    fn click_action(ui: &mut UiState, action: WidgetAction) -> Vec<UiEffect> {
+        ui.widgets.clear();
+        ui.widgets.push(HitItem {
+            rect: RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 40.0,
+                h: 24.0,
+            },
+            action,
+        });
+        let (fx, _) = ui.on_mouse_down(20.0, 12.0);
+        fx
+    }
+
+    #[test]
+    fn notch_mode_auto_anchors_and_mounts_flush_to_top() {
+        let cfg = AppConfig {
+            dock_position: "custom".to_string(),
+            island_shape: "pill".to_string(),
+            ..Default::default()
+        };
+        let mut ui = make_test_ui(cfg);
+        ui.set_anchor(true, 0);
+        assert!(!ui.is_notch_mode());
+
+        // Switching to Notch from custom/bottom auto-anchors to top-center & mounts flush at y=0
+        let fx = click_action(&mut ui, WidgetAction::SetIslandShape("notch"));
+        assert_eq!(ui.config.island_shape, "notch");
+        assert_eq!(ui.config.dock_position, "top-center");
+        assert!(!ui.expand_up);
+        assert!(ui.is_notch_mode());
+        assert!((ui.capsule_y(36.0) - 0.0).abs() < 0.01);
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::RepositionWindow)));
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+
+        // Switching back to Pill restores floating margin at y=12
+        let _ = click_action(&mut ui, WidgetAction::SetIslandShape("pill"));
+        assert!(!ui.is_notch_mode());
+        assert!((ui.capsule_y(36.0) - 12.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn edge_tuck_is_default_mode_and_handles_hover_off() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.auto_hide_edge_mode, "always");
+
+        let mut ui = make_test_ui(AppConfig {
+            auto_hide_edge: false,
+            hover_to_open: false,
+            dock_position: "taskbar-left".to_string(),
+            ..Default::default()
+        });
+        ui.set_anchor(true, 0);
+
+        // Turning on auto_hide_edge while bottom-docked auto-snaps to top-center
+        let fx = click_action(&mut ui, WidgetAction::ToggleAutoHideEdge);
+        assert!(ui.config.auto_hide_edge);
+        assert_eq!(ui.config.dock_position, "top-center");
+        assert!(!ui.expand_up);
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::RepositionWindow)));
+        assert!(ui.is_edge_tucked());
+
+        // With hover_to_open == false, hovering the slim lip reveals the compact pill so user can click it
+        ui.on_hover_enter();
+        assert!(!ui.is_edge_tucked());
+        ui.on_hover_leave();
+        assert!(ui.is_edge_tucked());
+    }
+
+    #[test]
+    fn hud_and_notification_override_edge_tuck() {
+        let mut ui = make_test_ui(AppConfig {
+            auto_hide_edge: true,
+            auto_hide_edge_mode: "always".to_string(),
+            show_volume_hud: true,
+            show_system_huds: true,
+            show_notifications: true,
+            ..Default::default()
+        });
+        ui.set_anchor(false, 1);
+        assert!(ui.is_edge_tucked());
+
+        // Volume HUD overrides Edge-Tuck
+        ui.on_volume_external(crate::audio::VolumeState {
+            level: 50,
+            muted: false,
+        });
+        assert!(!ui.is_edge_tucked());
+        ui.volume_hud_until = None;
+        assert!(ui.is_edge_tucked());
+
+        // System HUD overrides Edge-Tuck
+        ui.on_system_hud(SystemHudKind::Brightness(75));
+        assert!(!ui.is_edge_tucked());
+        ui.system_hud = None;
+        assert!(ui.is_edge_tucked());
+
+        // Notification Banner overrides Edge-Tuck
+        ui.on_notification(NotifBanner {
+            id: 101,
+            app_name: "Messenger".to_string(),
+            title: "Alice".to_string(),
+            body: "Hello!".to_string(),
+            accent_hex: "#0084FF",
+            badge_text: "M",
+            target_hwnd: 0,
+            app_match_hint: "Messenger".to_string(),
+            unread_count: 1,
+        });
+        assert!(!ui.is_edge_tucked());
+    }
+
+    #[test]
+    fn settings_search_matches_multilingual_and_diacritics() {
+        assert_eq!(fold_search_text("Tai thỏ Đảo"), "tai tho dao");
+        assert_eq!(fold_search_text("Độ sáng màn hình"), "do sang man hinh");
+
+        // Vietnamese without diacritics matches Notch in Glass tab
+        let notch_vi = search_settings_catalog("tai tho", Lang::Vi);
+        assert!(notch_vi
+            .iter()
+            .any(|h| h.id == "island_shape" && h.tab == StudioTab::Glass));
+
+        // English matches Notch in Glass tab
+        let notch_en = search_settings_catalog("notch", Lang::En);
+        assert!(notch_en
+            .iter()
+            .any(|h| h.id == "island_shape" && h.tab == StudioTab::Glass));
+
+        // Vietnamese diacritic-free multi-token matches Auto-Hide Edge & Control Center
+        let edge_hits = search_settings_catalog("an mep", Lang::Vi);
+        assert!(edge_hits
+            .iter()
+            .any(|h| h.id == "auto_hide_edge" && h.tab == StudioTab::Island));
+
+        let cc_hits = search_settings_catalog("do sang", Lang::Vi);
+        assert!(cc_hits
+            .iter()
+            .any(|h| h.id == "control_center" && h.tab == StudioTab::Island));
+
+        // Empty query returns empty
+        assert!(search_settings_catalog("   ", Lang::En).is_empty());
+    }
+
+    #[test]
+    fn settings_search_keyboard_flow_ctrl_f_enter_esc() {
+        let mut ui = make_test_ui(AppConfig {
+            language: "vi".to_string(),
+            ..Default::default()
+        });
+        ui.expanded = true;
+        ui.hovered = true;
+        ui.settings_open = true;
+        ui.studio_tab = StudioTab::Engine;
+
+        // Ctrl+F focuses Settings Search
+        let fx = ui.on_char('\x06');
+        assert_eq!(ui.focused_field, Some(FieldId::SettingsSearch));
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::SetFocusable(true))));
+
+        // Typing updates query live
+        for ch in "tai tho".chars() {
+            let _ = ui.on_char(ch);
+        }
+        assert_eq!(ui.settings_search_query, "tai tho");
+
+        // Enter jumps directly to Glass tab (where Notch lives) & clears search
+        let _ = ui.on_char('\r');
+        assert_eq!(ui.studio_tab, StudioTab::Glass);
+        assert!(ui.settings_search_query.is_empty());
+        assert_eq!(ui.focused_field, None);
+
+        // Ctrl+F -> type -> Esc clears query and unfocuses
+        let _ = ui.on_char('\x06');
+        ui.paste_into_focused_field("lyrics");
+        assert_eq!(ui.settings_search_query, "lyrics");
+        let _ = ui.on_char('\x1b');
+        assert!(ui.settings_search_query.is_empty());
+        assert_eq!(ui.focused_field, None);
+    }
+
+    #[test]
+    fn i18n_supports_en_vi_and_drops_chinese() {
+        assert_eq!(Lang::from_code("en"), Lang::En);
+        assert_eq!(Lang::from_code("vi"), Lang::Vi);
+        assert_eq!(Lang::from_code("vi-VN"), Lang::Vi);
+        // Legacy Chinese codes cleanly fall back to English
+        assert_eq!(Lang::from_code("zh"), Lang::En);
+        assert_eq!(Lang::from_code("zh-CN"), Lang::En);
+        assert_eq!(Lang::from_code("zh-Hans"), Lang::En);
+        assert_eq!(i18n::tr(Lang::Vi).shape_notch, "Tai thỏ");
+        assert_eq!(i18n::tr(Lang::En).shape_notch, "Notch");
+    }
+
+    #[test]
+    fn config_roundtrip_and_defaults() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.language, "en");
+        assert_eq!(cfg.island_shape, "pill");
+        assert_eq!(cfg.auto_hide_edge_mode, "always");
+        let json = serde_json::to_string(&cfg).expect("serialize AppConfig");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize AppConfig");
+        assert_eq!(parsed.auto_hide_edge_mode, "always");
+        assert_eq!(parsed.island_shape, "pill");
+        assert_eq!(parsed.language, "en");
+    }
+
+    #[test]
+    fn expanded_panels_and_toolbar_toggles_work() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.expanded = true;
+
+        for panel in [
+            ExpandedPanel::Media,
+            ExpandedPanel::Shelf,
+            ExpandedPanel::Focus,
+            ExpandedPanel::Widgets,
+            ExpandedPanel::Perf,
+            ExpandedPanel::ControlCenter,
+        ] {
+            let _ = click_action(&mut ui, WidgetAction::SelectExpandedPanel(panel));
+            assert_eq!(ui.expanded_panel, panel);
+        }
+
+        // Ctrl click-through off clears active passthrough
+        ui.ctrl_passthrough = true;
+        let _ = click_action(&mut ui, WidgetAction::ToggleCtrlClickThrough);
+        assert!(!ui.config.ctrl_click_through);
+        assert!(!ui.ctrl_passthrough);
+
+        // Lock position & Ghost mode & Fullscreen hide
+        let _ = click_action(&mut ui, WidgetAction::ToggleLockPosition);
+        assert!(ui.config.lock_position);
+        let fx = click_action(&mut ui, WidgetAction::ToggleGhostMode);
+        assert!(ui.config.ghost_mode);
+        assert!(fx.iter().any(|e| matches!(e, UiEffect::ApplyGhostMode(true))));
+        let _ = click_action(&mut ui, WidgetAction::ToggleFullscreenHide);
+        assert!(!ui.config.fullscreen_auto_hide);
+    }
+
+    #[test]
+    fn keep_expanded_and_settings_collapse_behavior() {
+        let mut ui = make_test_ui(AppConfig {
+            instant_collapse: true,
+            ..Default::default()
+        });
+        ui.expanded = true;
+        let _ = click_action(&mut ui, WidgetAction::ToggleKeepExpanded);
+        assert!(ui.config.keep_expanded);
+
+        // Leaving hover does NOT collapse while keep_expanded is true
+        ui.on_hover_leave();
+        assert!(ui.expanded);
+
+        // Turning off keep_expanded allows normal instant collapse on leave
+        let _ = click_action(&mut ui, WidgetAction::ToggleKeepExpanded);
+        ui.on_hover_leave();
+        assert!(!ui.expanded);
+    }
+
+    #[test]
+    fn control_center_brightness_hold_suppresses_echo() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::ControlCenter;
+        ui.control_center.brightness_supported = true;
+        ui.control_center.brightness = 50;
+
+        // Simulate slider drag -> sets brightness locally and holds against stale backend echo
+        let rect = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 20.0,
+        };
+        let mut fx = Vec::new();
+        ui.apply_slider_pos(SliderId::Brightness, rect, 0.0, 100.0, 80.0, &mut fx, true);
+        assert_eq!(ui.control_center.brightness, 80);
+
+        // Stale snapshot from worker arriving within hold window must not overwrite 80 back to 50
+        let mut stale = ui.control_center.clone();
+        stale.brightness = 50;
+        ui.on_control_center_update(stale);
+        assert_eq!(ui.control_center.brightness, 80);
+    }
+
+    #[test]
+    fn telemetry_toggles_and_visibility() {
+        let mut ui = make_test_ui(AppConfig::default());
+        let before = ui.config.show_sys_stats;
+        let _ = click_action(&mut ui, WidgetAction::ToggleSysStats);
+        assert_eq!(ui.config.show_sys_stats, !before);
+
+        let before_prefix = ui.config.telemetry_show_prefix;
+        let _ = click_action(&mut ui, WidgetAction::ToggleTelemetryPrefix);
+        assert_eq!(ui.config.telemetry_show_prefix, !before_prefix);
+
+        let before_hot = ui.config.telemetry_temp_hot_only;
+        let _ = click_action(&mut ui, WidgetAction::ToggleTelemetryTempHotOnly);
+        assert_eq!(ui.config.telemetry_temp_hot_only, !before_hot);
+    }
+
+    #[test]
+    fn focus_timer_lifecycle() {
+        let mut ui = make_test_ui(AppConfig::default());
+        let _ = click_action(&mut ui, WidgetAction::FocusSetMinutes(15));
+        assert_eq!(ui.focus_total_secs, 15 * 60);
+        assert_eq!(ui.focus_rem_secs, 15 * 60);
+
+        let _ = click_action(&mut ui, WidgetAction::FocusToggleRun);
+        assert!(ui.focus_running);
+
+        let _ = click_action(&mut ui, WidgetAction::FocusToggleRun);
+        assert!(!ui.focus_running);
+
+        let _ = click_action(&mut ui, WidgetAction::FocusReset);
+        assert_eq!(ui.focus_rem_secs, 15 * 60);
+    }
+
+    #[test]
+    fn file_shelf_pin_remove_clear() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.on_external_drag_hover();
+        assert!(ui.expanded);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
+
+        ui.on_files_dropped(vec!["C:\\tmp\\a.txt".into(), "C:\\tmp\\b.txt".into()]);
+        assert_eq!(ui.config.pinned_files.len(), 2);
+
+        // Newest dropped files are prepended, so index 0 is b.txt and removing it leaves a.txt
+        let _ = click_action(&mut ui, WidgetAction::ShelfRemoveFile(0));
+        assert_eq!(ui.config.pinned_files, vec!["C:\\tmp\\a.txt".to_string()]);
+
+        let _ = click_action(&mut ui, WidgetAction::ShelfClearAll);
+        assert!(ui.config.pinned_files.is_empty());
     }
 }
