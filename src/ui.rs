@@ -58,6 +58,7 @@ pub struct NotifEntry {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExpandedPanel {
     Media,
+    ControlCenter,
     Widgets,
     Focus,
     Shelf,
@@ -97,6 +98,7 @@ pub enum FieldId {
 pub enum SliderId {
     Seek,
     Volume,
+    Brightness,
     AnimSpeed,
     LyricsTransSpeed,
     LyricsExpandedFontScale,
@@ -167,6 +169,16 @@ pub enum WidgetAction {
     ToggleSystemHuds,
     ToggleLockPosition,
     SelectExpandedPanel(ExpandedPanel),
+    ToggleControlCenterPanel,
+    ToggleControlCenterEnabled,
+    CcToggleWifi,
+    CcToggleBluetooth,
+    CcTogglePowerSaver,
+    CcLockScreen,
+    ToggleTelemetryMetric(TelemetryMetric),
+    ToggleTelemetryPrefix,
+    ToggleTelemetryTempHotOnly,
+    ToggleToolbarButton(ToolbarButton),
     FocusToggleRun,
     FocusReset,
     FocusSetMinutes(u32),
@@ -269,6 +281,47 @@ pub enum UiEffect {
         source: String,
     },
     RefreshWeather { force: bool },
+    RefreshControlCenter,
+    SetBrightness(u8),
+    ToggleWifi,
+    ToggleBluetooth,
+    TogglePowerSaver,
+    LockScreen,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TelemetryMetric {
+    CpuPct,
+    CpuTemp,
+    RamPct,
+    GpuPct,
+    GpuTemp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToolbarButton {
+    Bell,
+    Pin,
+    Lock,
+    ControlCenter,
+    Audio,
+    Search,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TelemetryTone {
+    Normal,
+    Dim,
+    Warm,
+    Hot,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TelemetrySeg {
+    pub text: String,
+    pub measure_tmpl: &'static str,
+    pub tone: TelemetryTone,
+    pub width: f32,
 }
 
 #[derive(Default)]
@@ -280,7 +333,7 @@ struct IdleTextMetrics {
     bat_str: Option<String>,
     bat_txt_w: f32,
     bat_w: f32,
-    sys_str: Option<String>,
+    sys_segs: Vec<TelemetrySeg>,
     sys_w: f32,
     fps_str: Option<String>,
     fps_w: f32,
@@ -427,6 +480,8 @@ pub struct UiState {
     pub recent_tracks: Vec<crate::search::SearchTrack>,
     pub playlist: crate::search::PlaylistState,
     pub weather: crate::widgets::WeatherInfo,
+    pub control_center: crate::control_center::ControlCenterState,
+    cc_last_refresh: Option<Instant>,
     pub cal_year: i32,
     pub cal_month: u32,
     pub cal_selected: Option<(i32, u32, u32)>,
@@ -609,6 +664,8 @@ impl UiState {
             recent_tracks: Vec::new(),
             playlist: crate::search::PlaylistState::default(),
             weather: crate::widgets::WeatherInfo::default(),
+            control_center: crate::control_center::ControlCenterState::default(),
+            cc_last_refresh: None,
             cal_year: today.year,
             cal_month: today.month,
             cal_selected: None,
@@ -952,9 +1009,43 @@ impl UiState {
         }
     }
 
+    pub fn telemetry_sensor_mask(&self) -> u8 {
+        if self.show_now_playing() && self.expanded_panel == ExpandedPanel::Perf {
+            return crate::telemetry::MASK_ALL;
+        }
+        if !self.config.show_sys_stats {
+            return 0;
+        }
+        let mut mask = 0u8;
+        if self.config.telemetry_cpu_pct {
+            mask |= crate::telemetry::BIT_CPU_PCT;
+        }
+        if self.config.telemetry_cpu_temp {
+            mask |= crate::telemetry::BIT_CPU_TEMP;
+        }
+        if self.config.telemetry_ram_pct {
+            mask |= crate::telemetry::BIT_RAM_PCT;
+        }
+        if self.config.telemetry_gpu_pct {
+            mask |= crate::telemetry::BIT_GPU_PCT;
+        }
+        if self.config.telemetry_gpu_temp {
+            mask |= crate::telemetry::BIT_GPU_TEMP;
+        }
+        mask
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn wants_live_sys_stats(&self) -> bool {
+        self.telemetry_sensor_mask() != 0
+    }
+
+    fn show_media_telemetry_row(&self) -> bool {
         self.config.show_sys_stats
-            || (self.show_now_playing() && self.expanded_panel == ExpandedPanel::Perf)
+            && self.config.any_telemetry_metric_enabled()
+            && !self.audio_picker_open
+            && !self.notif_center_open
+            && !self.search_open
     }
 
     pub fn wants_live_spectrum(&self) -> bool {
@@ -1183,6 +1274,35 @@ impl UiState {
         self.weather = weather;
         self.dirty = true;
     }
+
+    pub fn on_control_center_update(&mut self, mut state: crate::control_center::ControlCenterState) {
+        if matches!(self.active_slider, Some((SliderId::Brightness, ..))) {
+            state.brightness = self.control_center.brightness;
+        }
+        self.control_center = state;
+        self.dirty = true;
+    }
+
+    fn expanded_panels(&self) -> Vec<ExpandedPanel> {
+        if self.config.show_control_center {
+            vec![
+                ExpandedPanel::Media,
+                ExpandedPanel::ControlCenter,
+                ExpandedPanel::Widgets,
+                ExpandedPanel::Focus,
+                ExpandedPanel::Shelf,
+                ExpandedPanel::Perf,
+            ]
+        } else {
+            vec![
+                ExpandedPanel::Media,
+                ExpandedPanel::Widgets,
+                ExpandedPanel::Focus,
+                ExpandedPanel::Shelf,
+                ExpandedPanel::Perf,
+            ]
+        }
+    }
     fn lyric_fallback_text(&self) -> String {
         let title = self.media.title.trim();
         format!("\u{266A}  {title}")
@@ -1291,9 +1411,10 @@ impl UiState {
         } else if self.show_now_playing() {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
-                ExpandedPanel::Widgets => 214.0 * scale,
+                ExpandedPanel::ControlCenter => 194.0 * scale,
+                ExpandedPanel::Widgets => 218.0 * scale,
                 ExpandedPanel::Focus => 186.0 * scale,
-                ExpandedPanel::Perf => 152.0 * scale,
+                ExpandedPanel::Perf => 182.0 * scale,
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
                         164.0 * scale
@@ -1326,6 +1447,8 @@ impl UiState {
                             self.recent_tracks.len().clamp(1, 5)
                         } as f32;
                         72.0 + rows * 26.0
+                    } else if self.show_media_telemetry_row() {
+                        34.0 * scale
                     } else {
                         0.0
                     };
@@ -1749,6 +1872,21 @@ impl UiState {
                     self.expanded = true;
                     self.dirty = true;
                 }
+            }
+        }
+        if self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::ControlCenter
+            && !matches!(self.active_slider, Some((SliderId::Brightness, ..)))
+            && !self.control_center.wifi_busy
+            && !self.control_center.bluetooth_busy
+        {
+            let stale = self
+                .cc_last_refresh
+                .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(3))
+                .unwrap_or(true);
+            if stale {
+                self.cc_last_refresh = Some(now);
+                effects.push(UiEffect::RefreshControlCenter);
             }
         }
 
@@ -2291,6 +2429,7 @@ impl UiState {
                 WidgetAction::ToggleAudioPicker => {
                     self.audio_picker_open = !self.audio_picker_open;
                     if self.audio_picker_open {
+                        self.expanded_panel = ExpandedPanel::Media;
                         self.notif_center_open = false;
                         self.search_open = false;
                     }
@@ -2644,7 +2783,104 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.expanded_panel = panel;
                     if panel == ExpandedPanel::Widgets {
                         effects.push(UiEffect::RefreshWeather { force: false });
+                    } else if panel == ExpandedPanel::ControlCenter {
+                        self.cc_last_refresh = Some(Instant::now());
+                        effects.push(UiEffect::RefreshControlCenter);
                     }
+                }
+                WidgetAction::ToggleControlCenterPanel => {
+                    self.audio_picker_open = false;
+                    self.notif_center_open = false;
+                    self.search_open = false;
+                    if self.expanded_panel == ExpandedPanel::ControlCenter {
+                        self.expanded_panel = ExpandedPanel::Media;
+                    } else {
+                        self.expanded_panel = ExpandedPanel::ControlCenter;
+                        self.cc_last_refresh = Some(Instant::now());
+                        effects.push(UiEffect::RefreshControlCenter);
+                    }
+                }
+                WidgetAction::ToggleControlCenterEnabled => {
+                    self.config.show_control_center = !self.config.show_control_center;
+                    if !self.config.show_control_center
+                        && self.expanded_panel == ExpandedPanel::ControlCenter
+                    {
+                        self.expanded_panel = ExpandedPanel::Media;
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::CcToggleWifi => {
+                    if self.control_center.wifi_available && !self.control_center.wifi_busy {
+                        self.control_center.wifi_busy = true;
+                        effects.push(UiEffect::ToggleWifi);
+                    }
+                }
+                WidgetAction::CcToggleBluetooth => {
+                    if self.control_center.bluetooth_available
+                        && !self.control_center.bluetooth_busy
+                    {
+                        self.control_center.bluetooth_busy = true;
+                        effects.push(UiEffect::ToggleBluetooth);
+                    }
+                }
+                WidgetAction::CcTogglePowerSaver => {
+                    if self.control_center.power_mode_supported {
+                        effects.push(UiEffect::TogglePowerSaver);
+                    }
+                }
+                WidgetAction::CcLockScreen => {
+                    effects.push(UiEffect::LockScreen);
+                }
+                WidgetAction::ToggleTelemetryMetric(metric) => {
+                    match metric {
+                        TelemetryMetric::CpuPct => {
+                            self.config.telemetry_cpu_pct = !self.config.telemetry_cpu_pct;
+                        }
+                        TelemetryMetric::CpuTemp => {
+                            self.config.telemetry_cpu_temp = !self.config.telemetry_cpu_temp;
+                        }
+                        TelemetryMetric::RamPct => {
+                            self.config.telemetry_ram_pct = !self.config.telemetry_ram_pct;
+                        }
+                        TelemetryMetric::GpuPct => {
+                            self.config.telemetry_gpu_pct = !self.config.telemetry_gpu_pct;
+                        }
+                        TelemetryMetric::GpuTemp => {
+                            self.config.telemetry_gpu_temp = !self.config.telemetry_gpu_temp;
+                        }
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleTelemetryPrefix => {
+                    self.config.telemetry_show_prefix = !self.config.telemetry_show_prefix;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleTelemetryTempHotOnly => {
+                    self.config.telemetry_temp_hot_only = !self.config.telemetry_temp_hot_only;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleToolbarButton(btn) => {
+                    match btn {
+                        ToolbarButton::Bell => {
+                            self.config.toolbar_show_bell = !self.config.toolbar_show_bell;
+                        }
+                        ToolbarButton::Pin => {
+                            self.config.toolbar_show_pin = !self.config.toolbar_show_pin;
+                        }
+                        ToolbarButton::Lock => {
+                            self.config.toolbar_show_lock = !self.config.toolbar_show_lock;
+                        }
+                        ToolbarButton::ControlCenter => {
+                            self.config.toolbar_show_cc = !self.config.toolbar_show_cc;
+                        }
+                        ToolbarButton::Audio => {
+                            self.config.toolbar_show_audio = !self.config.toolbar_show_audio;
+                        }
+                        ToolbarButton::Search => {
+                            self.config.toolbar_show_search = !self.config.toolbar_show_search;
+                        }
+                    }
+                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::CalendarPrevMonth => {
                     let (ny, nm) = crate::widgets::shift_month(self.cal_year, self.cal_month, -1);
@@ -2937,25 +3173,46 @@ WidgetAction::SelectSearchTab(tab) => {
                             }
                     ) && w.rect.contains(self.mouse_x, self.mouse_y)
                 });
+            let over_brightness = self.expanded_panel == ExpandedPanel::ControlCenter
+                && self.control_center.brightness_supported
+                && delta != 0
+                && self.widgets.iter().any(|w| {
+                    matches!(
+                        w.action,
+                        WidgetAction::DragSlider {
+                            id: SliderId::Brightness,
+                            ..
+                        }
+                    ) && w.rect.contains(self.mouse_x, self.mouse_y)
+                });
+            if over_brightness {
+                let step = if delta > 0 { 5 } else { -5 };
+                let next = (self.control_center.brightness as i32 + step).clamp(0, 100) as u8;
+                self.control_center.brightness = next;
+                self.dirty = true;
+                effects.push(UiEffect::SetBrightness(next));
+                return effects;
+            }
             if over_volume {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
             } else if delta != 0 {
-                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Widgets <-> Focus <-> Shelf <-> Perf!
-                self.expanded_panel = match (self.expanded_panel, delta < 0) {
-                    (ExpandedPanel::Media, true) => ExpandedPanel::Widgets,
-                    (ExpandedPanel::Widgets, true) => ExpandedPanel::Focus,
-                    (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
-                    (ExpandedPanel::Shelf, true) => ExpandedPanel::Perf,
-                    (ExpandedPanel::Perf, true) => ExpandedPanel::Media,
-                    (ExpandedPanel::Media, false) => ExpandedPanel::Perf,
-                    (ExpandedPanel::Perf, false) => ExpandedPanel::Shelf,
-                    (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
-                    (ExpandedPanel::Focus, false) => ExpandedPanel::Widgets,
-                    (ExpandedPanel::Widgets, false) => ExpandedPanel::Media,
+                let panels = self.expanded_panels();
+                let idx = panels
+                    .iter()
+                    .position(|p| *p == self.expanded_panel)
+                    .unwrap_or(0);
+                let next_idx = if delta < 0 {
+                    (idx + 1) % panels.len()
+                } else {
+                    (idx + panels.len() - 1) % panels.len()
                 };
+                self.expanded_panel = panels[next_idx];
                 if self.expanded_panel == ExpandedPanel::Widgets {
                     effects.push(UiEffect::RefreshWeather { force: false });
+                } else if self.expanded_panel == ExpandedPanel::ControlCenter {
+                    self.cc_last_refresh = Some(Instant::now());
+                    effects.push(UiEffect::RefreshControlCenter);
                 }
                 self.dirty = true;
             }
@@ -3126,6 +3383,15 @@ WidgetAction::SelectSearchTab(tab) => {
                 if !self.expanded {
                     self.volume_hud_until =
                         Some(Instant::now() + std::time::Duration::from_millis(1600));
+                }
+            }
+            SliderId::Brightness => {
+                if self.control_center.brightness_supported {
+                    let pct = val.round().clamp(0.0, 100.0) as u8;
+                    if self.control_center.brightness != pct || is_release {
+                        self.control_center.brightness = pct;
+                        effects.push(UiEffect::SetBrightness(pct));
+                    }
                 }
             }
             SliderId::AnimSpeed => {
@@ -3425,6 +3691,13 @@ WidgetAction::SelectSearchTab(tab) => {
                 self.config.show_clock.hash(&mut h);
                 self.config.clock_24h.hash(&mut h);
                 self.config.show_sys_stats.hash(&mut h);
+                self.config.telemetry_cpu_pct.hash(&mut h);
+                self.config.telemetry_cpu_temp.hash(&mut h);
+                self.config.telemetry_ram_pct.hash(&mut h);
+                self.config.telemetry_gpu_pct.hash(&mut h);
+                self.config.telemetry_gpu_temp.hash(&mut h);
+                self.config.telemetry_show_prefix.hash(&mut h);
+                self.config.telemetry_temp_hot_only.hash(&mut h);
                 self.config.show_fps_overlay.hash(&mut h);
                 self.config.show_battery.hash(&mut h);
                 self.stats.has_battery.hash(&mut h);
@@ -3434,7 +3707,10 @@ WidgetAction::SelectSearchTab(tab) => {
                 self.stats.mic_active.hash(&mut h);
                 self.stats.battery_percent.hash(&mut h);
                 self.stats.cpu_percent.hash(&mut h);
+                self.stats.cpu_temp_c.hash(&mut h);
                 self.stats.ram_percent.hash(&mut h);
+                self.stats.gpu_percent.hash(&mut h);
+                self.stats.gpu_temp_c.hash(&mut h);
                 self.live_fps.hash(&mut h);
                 self.focus_running.hash(&mut h);
                 (if self.focus_running { self.focus_rem_secs } else { 0 }).hash(&mut h);
@@ -3979,7 +4255,7 @@ WidgetAction::SelectSearchTab(tab) => {
         let has_right = has_focus
             || self.config.show_clock
             || has_bat
-            || self.config.show_sys_stats
+            || (self.config.show_sys_stats && self.config.any_telemetry_metric_enabled())
             || self.config.show_fps_overlay
             || has_priv;
 
@@ -4048,20 +4324,22 @@ WidgetAction::SelectSearchTab(tab) => {
         let bat_icon_adv = (25.0 * s).round();
         let bat_w = if has_bat { bat_icon_adv + bat_txt_w } else { 0.0 };
 
-        let sys_str = if self.config.show_sys_stats {
-            Some(format!("{}% \u{00B7} {}%", self.stats.cpu_percent, self.stats.ram_percent))
+        let mut sys_segs = if self.config.show_sys_stats {
+            build_telemetry_segments(&self.config, &self.stats)
         } else {
-            None
+            Vec::new()
         };
-        let sys_w = sys_str
-            .as_ref()
-            .map(|t| {
+        let mut sys_w = 0.0f32;
+        if !sys_segs.is_empty() {
+            for seg in &mut sys_segs {
                 let w = r
-                    .measure_text_width(t, &family, 11.5 * fscale, 600)
-                    .max(r.measure_text_width("99% \u{00B7} 99%", &family, 11.5 * fscale, 600));
-                (w + 2.0 * s).ceil()
-            })
-            .unwrap_or(0.0);
+                    .measure_text_width(&seg.text, &family, 11.5 * fscale, 600)
+                    .max(r.measure_text_width(seg.measure_tmpl, &family, 11.5 * fscale, 600));
+                seg.width = w;
+                sys_w += w;
+            }
+            sys_w = (sys_w + 2.0 * s).ceil();
+        }
 
         let fps_str = if self.config.show_fps_overlay {
             Some(format!("{}Hz", self.live_fps))
@@ -4136,7 +4414,7 @@ WidgetAction::SelectSearchTab(tab) => {
             bat_str,
             bat_txt_w,
             bat_w,
-            sys_str,
+            sys_segs,
             sys_w,
             fps_str,
             fps_w,
@@ -4158,7 +4436,7 @@ WidgetAction::SelectSearchTab(tab) => {
             self.compact_pill_h(s).round()
         };
 
-        self.idle_measured_w = total.clamp(self.compact_pill_h(s).round(), 410.0);
+        self.idle_measured_w = total.clamp(self.compact_pill_h(s).round(), 490.0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4190,7 +4468,7 @@ WidgetAction::SelectSearchTab(tab) => {
         let has_right = self.focus_running
             || self.config.show_clock
             || has_bat
-            || self.config.show_sys_stats
+            || (self.config.show_sys_stats && !self.idle_metrics.sys_segs.is_empty())
             || self.config.show_fps_overlay
             || has_priv;
 
@@ -4795,20 +5073,24 @@ WidgetAction::SelectSearchTab(tab) => {
                 );
                 rx += m.bat_w + gap_sm;
             }
-            if let Some(ref sys) = m.sys_str {
-                r.draw_text(
-                    sys,
-                    rx,
-                    text_y,
-                    m.sys_w + 4.0,
-                    pill_h,
-                    family,
-                    11.5 * eff_fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.85 * idle_alpha),
-                    TextAlign::Left,
-                    crisp,
-                );
+            if !m.sys_segs.is_empty() {
+                let mut sx = rx;
+                for seg in &m.sys_segs {
+                    r.draw_text(
+                        &seg.text,
+                        sx,
+                        text_y,
+                        seg.width + 4.0,
+                        pill_h,
+                        family,
+                        11.5 * eff_fscale,
+                        600,
+                        thermal_color(seg.tone, idle_alpha),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    sx += seg.width;
+                }
                 rx += m.sys_w + gap_sm;
             }
             if let Some(ref fps) = m.fps_str {
@@ -5322,87 +5604,151 @@ WidgetAction::SelectSearchTab(tab) => {
             1.0,
         );
 
-        // Top-right Liquid Glass utility buttons: Bell | Search | URL | Keep Expanded | Lock | Audio Output | Gear
-        let btn_step = if self.expanded_panel == ExpandedPanel::Media {
-            30.0
+        // top-right utility buttons laid out right-to-left according to visibility settings
+        let cc_btn_on = self.config.show_control_center && self.config.toolbar_show_cc;
+        let show_audio = self.config.toolbar_show_audio;
+        let show_lock = self.config.toolbar_show_lock;
+        let show_pin = self.config.toolbar_show_pin;
+        let show_bell = self.config.toolbar_show_bell;
+        let show_search =
+            self.expanded_panel == ExpandedPanel::Media && self.config.toolbar_show_search;
+        let vis_count = 1
+            + usize::from(show_audio)
+            + usize::from(cc_btn_on)
+            + usize::from(show_lock)
+            + usize::from(show_pin)
+            + usize::from(show_bell)
+            + usize::from(show_search);
+
+        let btn_sz = (25.0 * s).clamp(22.0, 28.0).round();
+        let btn_r = btn_sz * 0.5;
+        let btn_y = (cy + 11.0 * s).round();
+        let header_panel_y = (btn_y + btn_sz + 10.0 * s).round();
+        let hdr_h = (20.0 * s).clamp(18.0, 22.0);
+        let hdr_y = btn_y + (btn_sz - hdr_h) * 0.5;
+        let btn_gap = if vis_count >= 7 && self.expanded_panel == ExpandedPanel::Media {
+            3.5 * s
         } else {
-            32.0
+            5.0 * s
         };
+        let btn_step = btn_sz + btn_gap;
+
+        let mut cursor_x = cx + cw - pad_r - btn_sz;
         let gear_rect = RectF {
-            x: cx + cw - pad_r - 27.0,
-            y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+            x: cursor_x,
+            y: btn_y,
+            w: btn_sz,
+            h: btn_sz,
         };
-        let out_rect = RectF {
-            x: gear_rect.x - btn_step,
-            y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+        let out_rect = if show_audio {
+            cursor_x -= btn_step;
+            Some(RectF {
+                x: cursor_x,
+                y: btn_y,
+                w: btn_sz,
+                h: btn_sz,
+            })
+        } else {
+            None
         };
-        let lock_rect = RectF {
-            x: out_rect.x - btn_step,
-            y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+        let cc_rect = if cc_btn_on {
+            cursor_x -= btn_step;
+            Some(RectF {
+                x: cursor_x,
+                y: btn_y,
+                w: btn_sz,
+                h: btn_sz,
+            })
+        } else {
+            None
         };
-        let pin_rect = RectF {
-            x: lock_rect.x - btn_step,
-            y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+        let lock_rect = if show_lock {
+            cursor_x -= btn_step;
+            Some(RectF {
+                x: cursor_x,
+                y: btn_y,
+                w: btn_sz,
+                h: btn_sz,
+            })
+        } else {
+            None
         };
-        let bell_rect = RectF {
-            x: pin_rect.x - btn_step,
-            y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+        let pin_rect = if show_pin {
+            cursor_x -= btn_step;
+            Some(RectF {
+                x: cursor_x,
+                y: btn_y,
+                w: btn_sz,
+                h: btn_sz,
+            })
+        } else {
+            None
         };
-        let unread_notifs = self.unread_notif_count();
-        let bell_active = self.notif_center_open;
-        let bell_hov = bell_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            bell_rect.x + 13.5,
-            bell_rect.y + 13.5,
-            13.5,
-            bell_hov,
-            bell_active,
-            false,
-            accent,
-        );
-        draw_bell_icon(
-            r,
-            bell_rect.x + 13.5,
-            bell_rect.y + 13.5,
-            if bell_active {
-                accent
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.94)
-            },
-        );
-        if unread_notifs > 0 {
-            let dot_x = bell_rect.x + 21.0;
-            let dot_y = bell_rect.y + 6.0;
-            r.fill_circle(dot_x, dot_y, 4.2, Rgba::u8(239, 68, 68, 0.98));
-            r.draw_circle(dot_x, dot_y, 4.2, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.85));
+        let bell_rect = if show_bell {
+            cursor_x -= btn_step;
+            Some(RectF {
+                x: cursor_x,
+                y: btn_y,
+                w: btn_sz,
+                h: btn_sz,
+            })
+        } else {
+            None
+        };
+        let search_rect = if show_search {
+            cursor_x -= btn_step;
+            Some(RectF {
+                x: cursor_x,
+                y: btn_y,
+                w: btn_sz,
+                h: btn_sz,
+            })
+        } else {
+            None
+        };
+        let leftmost_util_x = cursor_x;
+
+        if let Some(bell_rect) = bell_rect {
+            let unread_notifs = self.unread_notif_count();
+            let bell_active = self.notif_center_open;
+            let bell_hov = bell_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                bell_rect.x + btn_r,
+                bell_rect.y + btn_r,
+                btn_r,
+                bell_hov,
+                bell_active,
+                false,
+                accent,
+            );
+            draw_bell_icon(
+                r,
+                bell_rect.x + btn_r,
+                bell_rect.y + btn_r,
+                if bell_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+            );
+            if unread_notifs > 0 {
+                let dot_x = bell_rect.x + btn_sz - 5.5;
+                let dot_y = bell_rect.y + 5.5;
+                r.fill_circle(dot_x, dot_y, 4.0, Rgba::u8(239, 68, 68, 0.98));
+                r.draw_circle(dot_x, dot_y, 4.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.85));
+            }
+            self.widgets.push(HitItem {
+                rect: bell_rect,
+                action: WidgetAction::ToggleNotifCenter,
+            });
         }
-        self.widgets.push(HitItem {
-            rect: bell_rect,
-            action: WidgetAction::ToggleNotifCenter,
-        });
-        if self.expanded_panel == ExpandedPanel::Media {
-            let search_rect = RectF {
-                x: bell_rect.x - btn_step,
-                y: art_y - 2.0,
-                w: 27.0,
-                h: 27.0,
-            };
+        if let Some(search_rect) = search_rect {
             let search_active = self.search_open || self.playlist.active;
             let search_hov = search_rect.contains(self.mouse_x, self.mouse_y);
             r.draw_glass_circle_btn(
-                search_rect.x + 13.5,
-                search_rect.y + 13.5,
-                13.5,
+                search_rect.x + btn_r,
+                search_rect.y + btn_r,
+                btn_r,
                 search_hov,
                 search_active,
                 false,
@@ -5410,8 +5756,8 @@ WidgetAction::SelectSearchTab(tab) => {
             );
             draw_search_icon(
                 r,
-                search_rect.x + 13.5,
-                search_rect.y + 13.5,
+                search_rect.x + btn_r,
+                search_rect.y + btn_r,
                 if search_active {
                     accent
                 } else {
@@ -5424,96 +5770,130 @@ WidgetAction::SelectSearchTab(tab) => {
             });
         }
 
-        let pin_active = self.config.keep_expanded;
-        let pin_hov = pin_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            pin_rect.x + 13.5,
-            pin_rect.y + 13.5,
-            13.5,
-            pin_hov,
-            pin_active,
-            false,
-            accent,
-        );
-        draw_pin_icon(
-            r,
-            pin_rect.x + 13.5,
-            pin_rect.y + 13.5,
-            pin_active,
-            if pin_active {
-                accent
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.94)
-            },
-        );
-        self.widgets.push(HitItem {
-            rect: pin_rect,
-            action: WidgetAction::ToggleKeepExpanded,
-        });
-
-        let lock_active = self.config.lock_position;
-        let lock_hov = lock_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            lock_rect.x + 13.5,
-            lock_rect.y + 13.5,
-            13.5,
-            lock_hov,
-            lock_active,
-            false,
-            accent,
-        );
-        draw_lock_icon(
-            r,
-            lock_rect.x + 13.5,
-            lock_rect.y + 13.5,
-            lock_active,
-            if lock_active {
-                accent
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.94)
-            },
-        );
-        self.widgets.push(HitItem {
-            rect: lock_rect,
-            action: WidgetAction::ToggleLockPosition,
-        });
-
-        let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
-        let active_is_hp = self
-            .audio_devices
-            .iter()
-            .find(|d| d.is_default)
-            .map(|d| d.is_headphone)
-            .unwrap_or(false);
-        r.draw_glass_circle_btn(
-            out_rect.x + 13.5,
-            out_rect.y + 13.5,
-            13.5,
-            out_hov,
-            self.audio_picker_open,
-            false,
-            accent,
-        );
-        let out_icon_col = if self.audio_picker_open {
-            accent
-        } else {
-            Rgba::new(1.0, 1.0, 1.0, 0.94)
-        };
-        if active_is_hp {
-            draw_headphone_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
-        } else {
-            draw_speaker_output_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
+        if let Some(pin_rect) = pin_rect {
+            let pin_active = self.config.keep_expanded;
+            let pin_hov = pin_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                pin_rect.x + btn_r,
+                pin_rect.y + btn_r,
+                btn_r,
+                pin_hov,
+                pin_active,
+                false,
+                accent,
+            );
+            draw_pin_icon(
+                r,
+                pin_rect.x + btn_r,
+                pin_rect.y + btn_r,
+                pin_active,
+                if pin_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: pin_rect,
+                action: WidgetAction::ToggleKeepExpanded,
+            });
         }
-        self.widgets.push(HitItem {
-            rect: out_rect,
-            action: WidgetAction::ToggleAudioPicker,
-        });
+
+        if let Some(lock_rect) = lock_rect {
+            let lock_active = self.config.lock_position;
+            let lock_hov = lock_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                lock_rect.x + btn_r,
+                lock_rect.y + btn_r,
+                btn_r,
+                lock_hov,
+                lock_active,
+                false,
+                accent,
+            );
+            draw_lock_icon(
+                r,
+                lock_rect.x + btn_r,
+                lock_rect.y + btn_r,
+                lock_active,
+                if lock_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: lock_rect,
+                action: WidgetAction::ToggleLockPosition,
+            });
+        }
+
+        if let Some(out_rect) = out_rect {
+            let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
+            let active_is_hp = self
+                .audio_devices
+                .iter()
+                .find(|d| d.is_default)
+                .map(|d| d.is_headphone)
+                .unwrap_or(false);
+            r.draw_glass_circle_btn(
+                out_rect.x + btn_r,
+                out_rect.y + btn_r,
+                btn_r,
+                out_hov,
+                self.audio_picker_open,
+                false,
+                accent,
+            );
+            let out_icon_col = if self.audio_picker_open {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            };
+            if active_is_hp {
+                draw_headphone_icon(r, out_rect.x + btn_r, out_rect.y + btn_r, out_icon_col);
+            } else {
+                draw_speaker_output_icon(r, out_rect.x + btn_r, out_rect.y + btn_r, out_icon_col);
+            }
+            self.widgets.push(HitItem {
+                rect: out_rect,
+                action: WidgetAction::ToggleAudioPicker,
+            });
+        }
+
+        if let Some(cc_rect) = cc_rect {
+            let cc_active = self.expanded_panel == ExpandedPanel::ControlCenter;
+            let cc_hov = cc_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                cc_rect.x + btn_r,
+                cc_rect.y + btn_r,
+                btn_r,
+                cc_hov,
+                cc_active,
+                false,
+                accent,
+            );
+            draw_control_center_icon(
+                r,
+                cc_rect.x + btn_r,
+                cc_rect.y + btn_r,
+                if cc_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: cc_rect,
+                action: WidgetAction::ToggleControlCenterPanel,
+            });
+        }
 
         let gear_hov = gear_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
-            gear_rect.x + 13.5,
-            gear_rect.y + 13.5,
-            13.5,
+            gear_rect.x + btn_r,
+            gear_rect.y + btn_r,
+            btn_r,
             gear_hov,
             false,
             false,
@@ -5521,8 +5901,8 @@ WidgetAction::SelectSearchTab(tab) => {
         );
         draw_gear_icon(
             r,
-            gear_rect.x + 13.5,
-            gear_rect.y + 13.5,
+            gear_rect.x + btn_r,
+            gear_rect.y + btn_r,
             Rgba::new(1.0, 1.0, 1.0, 0.94),
         );
         self.widgets.push(HitItem {
@@ -5530,19 +5910,13 @@ WidgetAction::SelectSearchTab(tab) => {
             action: WidgetAction::OpenStudio,
         });
 
-        // Vertical 4-dot page rail on the right edge (matches vertical scroll wheel direction!)
+        // Vertical page rail on the right edge matching scroll wheel cycling
+        let panels = self.expanded_panels();
         let draw_page_dots = |r: &mut NativeRenderer,
                               widgets: &mut Vec<HitItem>,
                               active_panel: ExpandedPanel| {
             let dot_x = cx + cw - 9.5 * s;
-            let panels = [
-                ExpandedPanel::Media,
-                ExpandedPanel::Widgets,
-                ExpandedPanel::Focus,
-                ExpandedPanel::Shelf,
-                ExpandedPanel::Perf,
-            ];
-            let spacing = 12.5;
+            let spacing = 12.0;
             let total_h = (panels.len() as f32 - 1.0) * spacing;
             let start_y = cy + (ch - total_h) * 0.5;
             for (i, panel) in panels.iter().enumerate() {
@@ -5565,21 +5939,368 @@ WidgetAction::SelectSearchTab(tab) => {
             }
         };
 
-        // Alternate expanded pages (scrolled vertically via mouse wheel): Focus, Shelf, System Monitor!
+        // Alternate expanded pages (scrolled vertically via mouse wheel): ControlCenter, Widgets, Focus, Shelf, Perf!
         // Drawn cleanly WITHOUT album art underneath and with neutral Liquid Glass surfaces!
+        if self.expanded_panel == ExpandedPanel::ControlCenter {
+            let hdr_txt = tr.cc_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(86.0, 178.0);
+            r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                hdr_y,
+                hdr_w,
+                hdr_h,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+
+            let panel_x = cx + pad_x;
+            let panel_y = header_panel_y;
+            let panel_w = (cw - pad_x - pad_r).max(120.0);
+            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(114.0 * s);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+
+            let inner_pad = 10.0 * s;
+            let gap = 7.0 * s;
+            let br_h = (30.0 * s).round();
+            let tile_w = ((panel_w - inner_pad * 2.0 - gap) * 0.5).max(80.0);
+            let tile_h = ((panel_h - inner_pad * 2.0 - gap * 2.0 - br_h) * 0.5).max(32.0 * s);
+            let row1_y = panel_y + inner_pad;
+            let row2_y = row1_y + tile_h + gap;
+            let col2_x = panel_x + inner_pad + tile_w + gap;
+
+            let cc = &self.control_center;
+
+            let draw_cc_tile = |r: &mut NativeRenderer,
+                                widgets: &mut Vec<HitItem>,
+                                rect: RectF,
+                                label: &str,
+                                sub: &str,
+                                active: bool,
+                                enabled: bool,
+                                tint: Rgba,
+                                draw_icon: &dyn Fn(&NativeRenderer, f32, f32, Rgba),
+                                action: WidgetAction| {
+                let hov = enabled && rect.contains(self.mouse_x, self.mouse_y);
+                let fill = if active {
+                    tint.with_alpha(if hov { 0.21 } else { 0.16 })
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.095 } else { 0.055 })
+                };
+                let stroke = if active {
+                    tint.with_alpha(0.36)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
+                };
+                let rad = 11.0 * s;
+                r.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, rad, fill);
+                r.draw_rounded_rect(rect.x, rect.y, rect.w, rect.h, rad, 1.0, stroke);
+
+                let icon_cx = rect.x + 17.0 * s;
+                let icon_cy = rect.y + rect.h * 0.5;
+                let badge_col = if active {
+                    tint
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, if enabled { 0.10 } else { 0.05 })
+                };
+                r.fill_circle(icon_cx, icon_cy, 10.0 * s, badge_col);
+                let fg = if active {
+                    Rgba::new(0.06, 0.06, 0.08, 0.95)
+                } else if enabled {
+                    Rgba::new(1.0, 1.0, 1.0, 0.88)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.34)
+                };
+                draw_icon(r, icon_cx, icon_cy, fg);
+
+                let tx = rect.x + 33.0 * s;
+                let tw = (rect.w - 40.0 * s).max(32.0);
+                let title_col = Rgba::new(1.0, 1.0, 1.0, if enabled { 0.95 } else { 0.42 });
+                if sub.is_empty() {
+                    r.draw_text(
+                        label,
+                        tx,
+                        rect.y + (rect.h - 15.0 * s) * 0.5,
+                        tw,
+                        15.0 * s,
+                        family,
+                        10.6 * fscale,
+                        600,
+                        title_col,
+                        TextAlign::Left,
+                        crisp,
+                    );
+                } else {
+                    let block_h = 24.5 * s;
+                    let text_top = rect.y + (rect.h - block_h) * 0.5;
+                    r.draw_text(
+                        label,
+                        tx,
+                        text_top,
+                        tw,
+                        13.5 * s,
+                        family,
+                        10.6 * fscale,
+                        600,
+                        title_col,
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    r.draw_text(
+                        sub,
+                        tx,
+                        text_top + 13.0 * s,
+                        tw,
+                        11.5 * s,
+                        family,
+                        9.0 * fscale,
+                        500,
+                        if !enabled {
+                            Rgba::new(1.0, 1.0, 1.0, 0.34)
+                        } else if active {
+                            Rgba::new(1.0, 1.0, 1.0, 0.78)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.55)
+                        },
+                        TextAlign::Left,
+                        crisp,
+                    );
+                }
+                if enabled {
+                    widgets.push(HitItem { rect, action });
+                }
+            };
+
+            let wifi_sub = if !cc.loaded {
+                tr.cc_busy
+            } else if !cc.wifi_available {
+                tr.cc_unavailable
+            } else if cc.wifi_busy {
+                tr.cc_busy
+            } else if cc.wifi_on {
+                tr.cc_on
+            } else {
+                tr.cc_off
+            };
+            draw_cc_tile(
+                r,
+                &mut self.widgets,
+                RectF {
+                    x: panel_x + inner_pad,
+                    y: row1_y,
+                    w: tile_w,
+                    h: tile_h,
+                },
+                tr.cc_wifi,
+                wifi_sub,
+                cc.wifi_on,
+                cc.wifi_available && !cc.wifi_busy,
+                accent,
+                &draw_wifi_icon,
+                WidgetAction::CcToggleWifi,
+            );
+
+            let bt_sub = if !cc.loaded {
+                tr.cc_busy
+            } else if !cc.bluetooth_available {
+                tr.cc_unavailable
+            } else if cc.bluetooth_busy {
+                tr.cc_busy
+            } else if cc.bluetooth_on {
+                tr.cc_on
+            } else {
+                tr.cc_off
+            };
+            draw_cc_tile(
+                r,
+                &mut self.widgets,
+                RectF {
+                    x: col2_x,
+                    y: row1_y,
+                    w: tile_w,
+                    h: tile_h,
+                },
+                tr.cc_bluetooth,
+                bt_sub,
+                cc.bluetooth_on,
+                cc.bluetooth_available && !cc.bluetooth_busy,
+                accent,
+                &draw_bluetooth_icon,
+                WidgetAction::CcToggleBluetooth,
+            );
+
+            let pwr_sub = if !cc.loaded {
+                tr.cc_busy
+            } else if !cc.power_mode_supported {
+                tr.cc_unavailable
+            } else if cc.power_saver_on {
+                tr.cc_on
+            } else {
+                tr.cc_off
+            };
+            let pwr_tint = Rgba::u8(52, 211, 153, 1.0);
+            draw_cc_tile(
+                r,
+                &mut self.widgets,
+                RectF {
+                    x: panel_x + inner_pad,
+                    y: row2_y,
+                    w: tile_w,
+                    h: tile_h,
+                },
+                tr.cc_power_saver,
+                pwr_sub,
+                cc.power_saver_on,
+                cc.power_mode_supported,
+                pwr_tint,
+                &draw_power_saver_icon,
+                WidgetAction::CcTogglePowerSaver,
+            );
+
+            draw_cc_tile(
+                r,
+                &mut self.widgets,
+                RectF {
+                    x: col2_x,
+                    y: row2_y,
+                    w: tile_w,
+                    h: tile_h,
+                },
+                tr.cc_lock_screen,
+                "",
+                false,
+                true,
+                accent,
+                &|r, cx, cy, col| draw_lock_icon(r, cx, cy + 0.5, true, col),
+                WidgetAction::CcLockScreen,
+            );
+
+            // full-width tactile brightness capsule
+            let br_y = row2_y + tile_h + gap;
+            let br_rect = RectF {
+                x: panel_x + inner_pad,
+                y: br_y,
+                w: panel_w - inner_pad * 2.0,
+                h: br_h,
+            };
+            let br_rad = br_rect.h * 0.5;
+            r.fill_rounded_rect(
+                br_rect.x,
+                br_rect.y,
+                br_rect.w,
+                br_rect.h,
+                br_rad,
+                Rgba::new(1.0, 1.0, 1.0, 0.07),
+            );
+            let ratio = if cc.brightness_supported {
+                (cc.brightness as f32 / 100.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if cc.brightness_supported && ratio > 0.005 {
+                let fill_w = (br_rect.w * ratio).max(br_rect.h).min(br_rect.w);
+                r.fill_rounded_rect(
+                    br_rect.x + 1.0,
+                    br_rect.y + 1.0,
+                    (fill_w - 2.0).max(0.0),
+                    (br_rect.h - 2.0).max(0.0),
+                    (br_rect.h - 2.0) * 0.5,
+                    accent.with_alpha(0.30),
+                );
+                let cap_x = br_rect.x + fill_w - 7.5 * s;
+                if cap_x > br_rect.x + 24.0 * s {
+                    r.fill_rounded_rect(
+                        cap_x,
+                        br_rect.y + 5.5 * s,
+                        2.5 * s,
+                        (br_rect.h - 11.0 * s).max(6.0),
+                        1.25 * s,
+                        Rgba::new(1.0, 1.0, 1.0, 0.55),
+                    );
+                }
+            }
+            r.draw_rounded_rect(
+                br_rect.x,
+                br_rect.y,
+                br_rect.w,
+                br_rect.h,
+                br_rad,
+                0.75,
+                Rgba::new(1.0, 1.0, 1.0, 0.14),
+            );
+            let sun_cx = br_rect.x + 15.0 * s;
+            let sun_cy = br_rect.y + br_rect.h * 0.5;
+            let br_fg = if cc.brightness_supported {
+                Rgba::new(1.0, 1.0, 1.0, 0.92)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.36)
+            };
+            draw_sun_icon(r, sun_cx, sun_cy, br_fg);
+
+            let pct_txt = if cc.brightness_supported {
+                format!("{}%", cc.brightness)
+            } else {
+                "--".to_string()
+            };
+            r.draw_text(
+                &pct_txt,
+                br_rect.x + br_rect.w - 46.0 * s,
+                br_rect.y,
+                34.0 * s,
+                br_rect.h,
+                family,
+                10.2 * fscale,
+                700,
+                if cc.brightness_supported {
+                    Rgba::new(1.0, 1.0, 1.0, 0.88)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.38)
+                },
+                TextAlign::Right,
+                crisp,
+            );
+            if cc.brightness_supported {
+                self.widgets.push(HitItem {
+                    rect: br_rect,
+                    action: WidgetAction::DragSlider {
+                        id: SliderId::Brightness,
+                        min: 0.0,
+                        max: 100.0,
+                    },
+                });
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::ControlCenter);
+            return;
+        }
+
         if self.expanded_panel == ExpandedPanel::Widgets {
             let lang = Lang::from_code(&self.config.language);
             let today = crate::widgets::today_local();
             let hdr_txt = tr.widgets_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(92.0, 210.0);
-            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
             r.draw_text(
                 &hdr_txt,
                 art_x,
-                art_y + 2.0,
+                hdr_y,
                 hdr_w,
-                20.0,
+                hdr_h,
                 family,
                 10.0 * fscale,
                 700,
@@ -5598,9 +6319,9 @@ WidgetAction::SelectSearchTab(tab) => {
                     .clamp(48.0, 86.0);
                 let today_rect = RectF {
                     x: art_x + hdr_w + 6.0,
-                    y: art_y + 2.0,
+                    y: hdr_y,
                     w: today_w,
-                    h: 20.0,
+                    h: hdr_h,
                 };
                 let hov = today_rect.contains(self.mouse_x, self.mouse_y);
                 r.draw_glass_pill_btn(
@@ -5608,7 +6329,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     today_rect.y,
                     today_rect.w,
                     today_rect.h,
-                    10.0,
+                    hdr_h * 0.5,
                     hov,
                     false,
                     accent,
@@ -5633,9 +6354,9 @@ WidgetAction::SelectSearchTab(tab) => {
             }
 
             let panel_x = cx + pad_x;
-            let panel_y = cy + 44.0 * s;
+            let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(160.0);
-            let panel_h = (ch - 56.0 * s).max(132.0);
+            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(132.0);
             let col_gap = 8.0 * s;
             let cal_w = ((panel_w - col_gap) * 0.56).floor();
             let wx_x = panel_x + cal_w + col_gap;
@@ -6083,13 +6804,13 @@ WidgetAction::SelectSearchTab(tab) => {
             let hdr_txt = tr.focus_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(68.0, 180.0);
-            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
             r.draw_text(
                 &hdr_txt,
                 art_x,
-                art_y + 2.0,
+                hdr_y,
                 hdr_w,
-                20.0,
+                hdr_h,
                 family,
                 10.0 * fscale,
                 700,
@@ -6099,9 +6820,9 @@ WidgetAction::SelectSearchTab(tab) => {
             );
 
             let panel_x = cx + pad_x;
-            let panel_y = cy + 48.0 * s;
+            let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - 62.0 * s).max(96.0);
+            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(96.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -6292,13 +7013,13 @@ WidgetAction::SelectSearchTab(tab) => {
             let hdr_txt = tr.shelf_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(68.0, 180.0);
-            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
             r.draw_text(
                 &hdr_txt,
                 art_x,
-                art_y + 2.0,
+                hdr_y,
                 hdr_w,
-                20.0,
+                hdr_h,
                 family,
                 10.0 * fscale,
                 700,
@@ -6309,9 +7030,9 @@ WidgetAction::SelectSearchTab(tab) => {
             if !self.config.pinned_files.is_empty() {
                 let clr_rect = RectF {
                     x: art_x + hdr_w + 8.0,
-                    y: art_y + 2.0,
+                    y: hdr_y,
                     w: 52.0,
-                    h: 20.0,
+                    h: hdr_h,
                 };
                 let clr_hov = clr_rect.contains(self.mouse_x, self.mouse_y);
                 r.draw_glass_pill_btn(
@@ -6319,7 +7040,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     clr_rect.y,
                     clr_rect.w,
                     clr_rect.h,
-                    10.0,
+                    hdr_h * 0.5,
                     clr_hov,
                     false,
                     accent,
@@ -6344,9 +7065,9 @@ WidgetAction::SelectSearchTab(tab) => {
             }
 
             let panel_x = cx + pad_x;
-            let panel_y = cy + 48.0 * s;
+            let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - 62.0 * s).max(96.0);
+            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(96.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -6492,13 +7213,13 @@ WidgetAction::SelectSearchTab(tab) => {
             let hdr_txt = tr.perf_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(80.0, 200.0);
-            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
             r.draw_text(
                 &hdr_txt,
                 art_x,
-                art_y + 2.0,
+                hdr_y,
                 hdr_w,
-                20.0,
+                hdr_h,
                 family,
                 10.0 * fscale,
                 700,
@@ -6508,9 +7229,9 @@ WidgetAction::SelectSearchTab(tab) => {
             );
 
             let panel_x = cx + pad_x;
-            let panel_y = cy + 48.0 * s;
+            let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - 62.0 * s).max(96.0);
+            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(108.0 * s);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -6521,115 +7242,235 @@ WidgetAction::SelectSearchTab(tab) => {
                 self.config.specular_intensity,
             );
 
-            let bar_x = panel_x + 14.0;
-            let bar_w = (panel_w - 28.0).max(80.0);
+            let pad_x_in = 14.0 * s;
+            let pad_y_in = 10.0 * s;
+            let bar_x = panel_x + pad_x_in;
+            let bar_w = (panel_w - pad_x_in * 2.0).max(80.0);
+            let row_step = (panel_h - pad_y_in * 2.0) / 3.0;
+            let bar_h = (4.0 * s).max(3.0);
 
-            // Row 1: CPU Load
-            let cpu = self.stats.cpu_percent.min(100);
-            let cpu_y = panel_y + 12.0;
-            r.draw_text(
-                "CPU",
-                bar_x,
-                cpu_y,
-                48.0,
-                16.0,
-                family,
-                11.0 * fscale,
-                700,
-                Rgba::new(1.0, 1.0, 1.0, 0.72),
-                TextAlign::Left,
-                crisp,
-            );
-            let cpu_detail = format!("{cpu}%  \u{00B7}  {} {}", self.hardware.cpu_cores, tr.perf_cores);
-            r.draw_text(
-                &cpu_detail,
-                bar_x + 52.0,
-                cpu_y,
-                bar_w - 52.0,
-                16.0,
-                family,
-                11.5 * fscale,
-                700,
-                if cpu >= 85 {
-                    Rgba::u8(248, 113, 113, 0.98)
+            let mut draw_perf_row = |idx: usize,
+                                 tag: &str,
+                                 spec: Option<&str>,
+                                 pct: Option<u8>,
+                                 temp_c: Option<i16>,
+                                 bar_pct: u8| {
+                let ry = panel_y + pad_y_in + idx as f32 * row_step;
+                let tag_w = r
+                    .measure_text_width(tag, family, 10.5 * fscale, 700)
+                    .ceil()
+                    .max(26.0 * s);
+                r.draw_text(
+                    tag,
+                    bar_x,
+                    ry,
+                    tag_w,
+                    16.0 * s,
+                    family,
+                    10.5 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.65),
+                    TextAlign::Left,
+                    crisp,
+                );
+
+                let right_end = bar_x + bar_w;
+                let load_col = if bar_pct >= 88 {
+                    Rgba::u8(248, 113, 113, 0.96)
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.96)
-                },
-                TextAlign::Right,
-                crisp,
-            );
-            r.fill_rounded_rect(bar_x, cpu_y + 19.0, bar_w, 5.5, 2.75, Rgba::new(1.0, 1.0, 1.0, 0.16));
-            let cpu_fill = (bar_w * (cpu as f32 / 100.0)).max(if cpu > 0 { 4.0 } else { 0.0 });
-            if cpu_fill > 0.5 {
+                    Rgba::new(1.0, 1.0, 1.0, 0.95)
+                };
+                let mut right_reserve = 48.0 * s;
+
+                match (pct, temp_c) {
+                    (Some(p), Some(t)) => {
+                        let temp_str = format!("{t}\u{00B0}C");
+                        let temp_w =
+                            r.measure_text_width(&temp_str, family, 11.0 * fscale, 700).ceil() + 2.0;
+                        let temp_col = if t < 65 {
+                            Rgba::new(1.0, 1.0, 1.0, 0.78)
+                        } else {
+                            thermal_color(thermal_tone(t), 0.98)
+                        };
+                        r.draw_text(
+                            &temp_str,
+                            right_end - temp_w,
+                            ry,
+                            temp_w,
+                            16.0 * s,
+                            family,
+                            11.0 * fscale,
+                            700,
+                            temp_col,
+                            TextAlign::Right,
+                            crisp,
+                        );
+                        let sep_w = 10.0 * s;
+                        let sep_x = right_end - temp_w - sep_w;
+                        r.draw_text(
+                            "\u{00B7}",
+                            sep_x,
+                            ry,
+                            sep_w,
+                            16.0 * s,
+                            family,
+                            11.0 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.35),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        let pct_str = format!("{p}%");
+                        let pct_w =
+                            r.measure_text_width(&pct_str, family, 11.5 * fscale, 700).ceil() + 2.0;
+                        r.draw_text(
+                            &pct_str,
+                            sep_x - pct_w,
+                            ry,
+                            pct_w,
+                            16.0 * s,
+                            family,
+                            11.5 * fscale,
+                            700,
+                            load_col,
+                            TextAlign::Right,
+                            crisp,
+                        );
+                        right_reserve = temp_w + sep_w + pct_w + 8.0 * s;
+                    }
+                    (Some(p), None) => {
+                        let pct_str = format!("{p}%");
+                        let pct_w =
+                            r.measure_text_width(&pct_str, family, 11.5 * fscale, 700).ceil() + 4.0;
+                        r.draw_text(
+                            &pct_str,
+                            right_end - pct_w,
+                            ry,
+                            pct_w,
+                            16.0 * s,
+                            family,
+                            11.5 * fscale,
+                            700,
+                            load_col,
+                            TextAlign::Right,
+                            crisp,
+                        );
+                        right_reserve = pct_w + 8.0 * s;
+                    }
+                    (None, Some(t)) => {
+                        let temp_str = format!("{t}\u{00B0}C");
+                        let temp_w =
+                            r.measure_text_width(&temp_str, family, 11.0 * fscale, 700).ceil() + 4.0;
+                        let temp_col = if t < 65 {
+                            Rgba::new(1.0, 1.0, 1.0, 0.78)
+                        } else {
+                            thermal_color(thermal_tone(t), 0.98)
+                        };
+                        r.draw_text(
+                            &temp_str,
+                            right_end - temp_w,
+                            ry,
+                            temp_w,
+                            16.0 * s,
+                            family,
+                            11.0 * fscale,
+                            700,
+                            temp_col,
+                            TextAlign::Right,
+                            crisp,
+                        );
+                        right_reserve = temp_w + 8.0 * s;
+                    }
+                    (None, None) => {
+                        let na_w = (bar_w * 0.45).max(52.0 * s);
+                        r.draw_text(
+                            tr.cc_unavailable,
+                            right_end - na_w,
+                            ry,
+                            na_w,
+                            16.0 * s,
+                            family,
+                            10.2 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.44),
+                            TextAlign::Right,
+                            crisp,
+                        );
+                    }
+                }
+
+                if let Some(spec_str) = spec {
+                    let spec_x = bar_x + tag_w + 6.0 * s;
+                    let spec_w = (right_end - right_reserve - spec_x).max(0.0);
+                    if spec_w > 24.0 * s {
+                        r.draw_text(
+                            spec_str,
+                            spec_x,
+                            ry + 0.5 * s,
+                            spec_w,
+                            15.0 * s,
+                            family,
+                            9.5 * fscale,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, 0.40),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                    }
+                }
+
+                let by = ry + (row_step - 9.0 * s).max(16.0 * s);
                 r.fill_rounded_rect(
                     bar_x,
-                    cpu_y + 19.0,
-                    cpu_fill,
-                    5.5,
-                    2.75,
-                    if cpu >= 85 {
-                        Rgba::u8(248, 113, 113, 0.95)
-                    } else {
-                        accent
-                    },
+                    by,
+                    bar_w,
+                    bar_h,
+                    bar_h * 0.5,
+                    Rgba::new(1.0, 1.0, 1.0, 0.10),
                 );
-            }
+                let fill_w = if bar_pct > 0 {
+                    (bar_w * (bar_pct as f32 / 100.0)).max(bar_h)
+                } else {
+                    0.0
+                };
+                if fill_w > 0.5 {
+                    r.fill_rounded_rect(
+                        bar_x,
+                        by,
+                        fill_w,
+                        bar_h,
+                        bar_h * 0.5,
+                        if bar_pct >= 88 {
+                            Rgba::u8(248, 113, 113, 0.95)
+                        } else {
+                            accent
+                        },
+                    );
+                }
+            };
 
-            // Row 2: System RAM
+            let cpu = self.stats.cpu_percent.min(100);
+            let cpu_spec = format!("{} {}", self.hardware.cpu_cores, tr.perf_cores);
+            draw_perf_row(0, "CPU", Some(&cpu_spec), Some(cpu), self.stats.cpu_temp_c, cpu);
+
             let ram = self.stats.ram_percent.min(100);
-            let ram_y = panel_y + 48.0;
-            r.draw_text(
-                "RAM",
-                bar_x,
-                ram_y,
-                48.0,
-                16.0,
-                family,
-                11.0 * fscale,
-                700,
-                Rgba::new(1.0, 1.0, 1.0, 0.72),
-                TextAlign::Left,
-                crisp,
-            );
             let total_gb = if self.stats.ram_total_gb > 0.1 {
                 self.stats.ram_total_gb
             } else {
                 self.hardware.total_ram_gb
             };
-            let ram_detail = format!("{ram}%  \u{00B7}  {:.1} / {:.1} GB", self.stats.ram_used_gb, total_gb);
-            r.draw_text(
-                &ram_detail,
-                bar_x + 52.0,
-                ram_y,
-                bar_w - 52.0,
-                16.0,
-                family,
-                11.5 * fscale,
-                700,
-                if ram >= 88 {
-                    Rgba::u8(248, 113, 113, 0.98)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.96)
-                },
-                TextAlign::Right,
-                crisp,
+            let ram_spec = format!("{:.1} / {:.1} GB", self.stats.ram_used_gb, total_gb);
+            draw_perf_row(1, "RAM", Some(&ram_spec), Some(ram), None, ram);
+
+            let gpu_pct = self.stats.gpu_percent.map(|g| g.min(100));
+            draw_perf_row(
+                2,
+                "GPU",
+                None,
+                gpu_pct,
+                self.stats.gpu_temp_c,
+                gpu_pct.unwrap_or(0),
             );
-            r.fill_rounded_rect(bar_x, ram_y + 19.0, bar_w, 5.5, 2.75, Rgba::new(1.0, 1.0, 1.0, 0.16));
-            let ram_fill = (bar_w * (ram as f32 / 100.0)).max(if ram > 0 { 4.0 } else { 0.0 });
-            if ram_fill > 0.5 {
-                r.fill_rounded_rect(
-                    bar_x,
-                    ram_y + 19.0,
-                    ram_fill,
-                    5.5,
-                    2.75,
-                    if ram >= 88 {
-                        Rgba::u8(248, 113, 113, 0.95)
-                    } else {
-                        accent
-                    },
-                );
-            }
 
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::Perf);
             return;
@@ -6696,7 +7537,11 @@ WidgetAction::SelectSearchTab(tab) => {
                 self.np_badge_w = w;
                 w
             };
-            let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
+            let max_badge_w = (leftmost_util_x
+                - meta_x
+                - if self.media.session_count > 1 { 42.0 } else { 8.0 })
+            .clamp(48.0, 156.0);
+            let badge_w = (badge_txt_w + 18.0).clamp(48.0, max_badge_w);
             let badge_rect = RectF {
                 x: meta_x,
                 y: art_y,
@@ -7632,6 +8477,31 @@ WidgetAction::SelectSearchTab(tab) => {
         // Inline expandable Audio Output Device Switcher (Speakers / Headphones / Bluetooth)
         let picker_top = cy + media_base_h + 2.0;
         let picker_avail = (cy + ch - 10.0) - picker_top;
+        let chip_h = (21.0 * s).round().max(18.0);
+        if self.show_media_telemetry_row() && picker_avail >= chip_h {
+            let row_w = (cw - pad_x - pad_r).max(120.0);
+            draw_telemetry_chip_row(
+                r,
+                cx + pad_x,
+                picker_top,
+                row_w,
+                chip_h,
+                &self.stats,
+                &self.config,
+                family,
+                fscale,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: RectF {
+                    x: cx + pad_x,
+                    y: picker_top,
+                    w: row_w,
+                    h: chip_h,
+                },
+                action: WidgetAction::SelectExpandedPanel(ExpandedPanel::Perf),
+            });
+        }
         if self.audio_picker_open && picker_avail > 28.0 {
             let picker_w = (cw - pad_x - pad_r).max(80.0);
             r.fill_rounded_rect(
@@ -10103,6 +10973,56 @@ WidgetAction::SelectSearchTab(tab) => {
                     base_w,
                     crisp,
                 );
+                if sys_on {
+                    let c_pct = self.config.telemetry_cpu_pct;
+                    let c_t = self.config.telemetry_cpu_temp;
+                    let r_pct = self.config.telemetry_ram_pct;
+                    let g_pct = self.config.telemetry_gpu_pct;
+                    let g_t = self.config.telemetry_gpu_temp;
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.telem_metrics_title,
+                        tr.telem_metrics_sub,
+                        &[
+                            ("CPU %", c_pct, WidgetAction::ToggleTelemetryMetric(TelemetryMetric::CpuPct)),
+                            ("CPU \u{00B0}C", c_t, WidgetAction::ToggleTelemetryMetric(TelemetryMetric::CpuTemp)),
+                            ("RAM %", r_pct, WidgetAction::ToggleTelemetryMetric(TelemetryMetric::RamPct)),
+                            ("GPU %", g_pct, WidgetAction::ToggleTelemetryMetric(TelemetryMetric::GpuPct)),
+                            ("GPU \u{00B0}C", g_t, WidgetAction::ToggleTelemetryMetric(TelemetryMetric::GpuTemp)),
+                        ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                    let pref_on = self.config.telemetry_show_prefix;
+                    let hot_on = self.config.telemetry_temp_hot_only;
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.telem_options_title,
+                        tr.telem_options_sub,
+                        &[
+                            (tr.telem_prefix_pill, pref_on, WidgetAction::ToggleTelemetryPrefix),
+                            (tr.telem_hot_only_pill, hot_on, WidgetAction::ToggleTelemetryTempHotOnly),
+                        ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
 
                 let bat_on = self.config.show_battery;
                 y = self.draw_toggle_row(
@@ -10325,6 +11245,73 @@ WidgetAction::SelectSearchTab(tab) => {
                     tr.sys_huds_sub,
                     sys_huds,
                     WidgetAction::ToggleSystemHuds,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let cc_en = self.config.show_control_center;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.control_center_toggle_title,
+                    tr.control_center_toggle_sub,
+                    cc_en,
+                    WidgetAction::ToggleControlCenterEnabled,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let tb_bell = self.config.toolbar_show_bell;
+                let tb_pin = self.config.toolbar_show_pin;
+                let tb_lock = self.config.toolbar_show_lock;
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.toolbar_btns_title,
+                    tr.toolbar_btns_sub,
+                    &[
+                        (tr.tb_bell, tb_bell, WidgetAction::ToggleToolbarButton(ToolbarButton::Bell)),
+                        (tr.tb_pin, tb_pin, WidgetAction::ToggleToolbarButton(ToolbarButton::Pin)),
+                        (tr.tb_lock, tb_lock, WidgetAction::ToggleToolbarButton(ToolbarButton::Lock)),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let tb_cc = self.config.toolbar_show_cc;
+                let tb_audio = self.config.toolbar_show_audio;
+                let tb_search = self.config.toolbar_show_search;
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.toolbar_more_title,
+                    tr.toolbar_more_sub,
+                    &[
+                        (tr.tb_cc, tb_cc, WidgetAction::ToggleToolbarButton(ToolbarButton::ControlCenter)),
+                        (tr.tb_audio, tb_audio, WidgetAction::ToggleToolbarButton(ToolbarButton::Audio)),
+                        (tr.tb_search, tb_search, WidgetAction::ToggleToolbarButton(ToolbarButton::Search)),
+                    ],
                     accent,
                     family,
                     fscale,
@@ -11668,6 +12655,266 @@ fn draw_check_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_line(cx - 1.2, cy + 3.2, cx + 4.4, cy - 3.0, 1.8, color);
 }
 
+fn draw_control_center_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_line(cx - 5.2, cy - 2.8, cx + 5.2, cy - 2.8, 1.5, color);
+    r.fill_circle(cx - 2.0, cy - 2.8, 2.0, color);
+    r.draw_line(cx - 5.2, cy + 2.8, cx + 5.2, cy + 2.8, 1.5, color);
+    r.fill_circle(cx + 2.0, cy + 2.8, 2.0, color);
+}
+
+fn draw_wifi_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.fill_circle(cx, cy + 4.2, 1.4, color);
+    r.draw_line(cx - 2.8, cy + 1.5, cx, cy - 0.5, 1.4, color);
+    r.draw_line(cx, cy - 0.5, cx + 2.8, cy + 1.5, 1.4, color);
+    r.draw_line(cx - 5.2, cy - 1.2, cx, cy - 4.2, 1.4, color);
+    r.draw_line(cx, cy - 4.2, cx + 5.2, cy - 1.2, 1.4, color);
+}
+
+fn draw_bluetooth_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_line(cx, cy - 5.5, cx, cy + 5.5, 1.45, color);
+    r.draw_line(cx, cy - 5.5, cx + 3.4, cy - 2.5, 1.45, color);
+    r.draw_line(cx + 3.4, cy - 2.5, cx - 3.2, cy + 2.6, 1.45, color);
+    r.draw_line(cx, cy + 5.5, cx + 3.4, cy + 2.5, 1.45, color);
+    r.draw_line(cx + 3.4, cy + 2.5, cx - 3.2, cy - 2.6, 1.45, color);
+}
+
+fn draw_power_saver_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_line(cx + 1.2, cy - 5.5, cx - 2.6, cy + 0.5, 1.6, color);
+    r.draw_line(cx - 2.6, cy + 0.5, cx + 1.8, cy + 0.5, 1.6, color);
+    r.draw_line(cx + 1.8, cy + 0.5, cx - 1.2, cy + 5.5, 1.6, color);
+}
+
+fn draw_sun_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.fill_circle(cx, cy, 3.2, color);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        r.draw_line(
+            cx + a.cos() * 4.7,
+            cy + a.sin() * 4.7,
+            cx + a.cos() * 6.4,
+            cy + a.sin() * 6.4,
+            1.35,
+            color,
+        );
+    }
+}
+
+pub(crate) fn thermal_tone(temp_c: i16) -> TelemetryTone {
+    if temp_c > 80 {
+        TelemetryTone::Hot
+    } else if temp_c >= 65 {
+        TelemetryTone::Warm
+    } else {
+        TelemetryTone::Normal
+    }
+}
+
+pub(crate) fn thermal_color(tone: TelemetryTone, alpha: f32) -> Rgba {
+    match tone {
+        TelemetryTone::Normal => Rgba::new(1.0, 1.0, 1.0, 0.88 * alpha),
+        TelemetryTone::Dim => Rgba::new(1.0, 1.0, 1.0, 0.52 * alpha),
+        TelemetryTone::Warm => Rgba::u8(251, 191, 36, 0.96 * alpha),
+        TelemetryTone::Hot => Rgba::u8(248, 113, 113, 0.98 * alpha),
+    }
+}
+
+pub(crate) fn build_telemetry_segments(cfg: &AppConfig, stats: &SystemStats) -> Vec<TelemetrySeg> {
+    let mut out = Vec::with_capacity(12);
+    let mut push_comp = |prefix: &'static str, pct: Option<u8>, temp: Option<i16>| {
+        let temp_vis = temp.filter(|&t| !cfg.telemetry_temp_hot_only || t > 70);
+        if pct.is_none() && temp_vis.is_none() {
+            return;
+        }
+        if !out.is_empty() {
+            out.push(TelemetrySeg {
+                text: " \u{00B7} ".to_string(),
+                measure_tmpl: " \u{00B7} ",
+                tone: TelemetryTone::Dim,
+                width: 0.0,
+            });
+        }
+        if cfg.telemetry_show_prefix {
+            out.push(TelemetrySeg {
+                text: prefix.to_string(),
+                measure_tmpl: prefix,
+                tone: TelemetryTone::Dim,
+                width: 0.0,
+            });
+        }
+        if let Some(p) = pct {
+            out.push(TelemetrySeg {
+                text: format!("{p}%"),
+                measure_tmpl: "99%",
+                tone: TelemetryTone::Normal,
+                width: 0.0,
+            });
+        }
+        if pct.is_some() && temp_vis.is_some() {
+            out.push(TelemetrySeg {
+                text: "/".to_string(),
+                measure_tmpl: "/",
+                tone: TelemetryTone::Dim,
+                width: 0.0,
+            });
+        }
+        if let Some(t) = temp_vis {
+            out.push(TelemetrySeg {
+                text: format!("{t}\u{00B0}"),
+                measure_tmpl: "99\u{00B0}",
+                tone: thermal_tone(t),
+                width: 0.0,
+            });
+        }
+    };
+
+    push_comp(
+        "C ",
+        cfg.telemetry_cpu_pct.then_some(stats.cpu_percent),
+        if cfg.telemetry_cpu_temp {
+            stats.cpu_temp_c
+        } else {
+            None
+        },
+    );
+    push_comp(
+        "R ",
+        cfg.telemetry_ram_pct.then_some(stats.ram_percent),
+        None,
+    );
+    push_comp(
+        "G ",
+        if cfg.telemetry_gpu_pct {
+            stats.gpu_percent
+        } else {
+            None
+        },
+        if cfg.telemetry_gpu_temp {
+            stats.gpu_temp_c
+        } else {
+            None
+        },
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_telemetry_chip_row(
+    r: &mut NativeRenderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    stats: &SystemStats,
+    cfg: &AppConfig,
+    family: &str,
+    fscale: f32,
+    crisp: bool,
+) {
+    let mut cols: Vec<(String, Rgba)> = Vec::with_capacity(3);
+    let show_cpu = cfg.telemetry_cpu_pct || cfg.telemetry_cpu_temp;
+    if show_cpu {
+        let temp = if cfg.telemetry_cpu_temp {
+            stats
+                .cpu_temp_c
+                .filter(|&t| !cfg.telemetry_temp_hot_only || t >= 70)
+        } else {
+            None
+        };
+        let cpu_txt = match (cfg.telemetry_cpu_pct, temp) {
+            (true, Some(t)) => format!("CPU {}% \u{00B7} {t}\u{00B0}C", stats.cpu_percent),
+            (true, None) => format!("CPU {}%", stats.cpu_percent),
+            (false, Some(t)) => format!("CPU {t}\u{00B0}C"),
+            (false, None) => "CPU --".to_string(),
+        };
+        let cpu_col = if let Some(t) = temp {
+            if t >= 65 {
+                thermal_color(thermal_tone(t), 1.0)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.88)
+            }
+        } else if cfg.telemetry_cpu_pct {
+            Rgba::new(1.0, 1.0, 1.0, 0.88)
+        } else {
+            Rgba::new(1.0, 1.0, 1.0, 0.42)
+        };
+        cols.push((cpu_txt, cpu_col));
+    }
+    if cfg.telemetry_ram_pct {
+        let ram_txt = format!("RAM {}%", stats.ram_percent);
+        let ram_col = if stats.ram_percent >= 88 {
+            Rgba::u8(248, 113, 113, 0.96)
+        } else {
+            Rgba::new(1.0, 1.0, 1.0, 0.88)
+        };
+        cols.push((ram_txt, ram_col));
+    }
+    if cfg.telemetry_gpu_pct || cfg.telemetry_gpu_temp {
+        let pct = if cfg.telemetry_gpu_pct {
+            stats.gpu_percent
+        } else {
+            None
+        };
+        let temp = if cfg.telemetry_gpu_temp {
+            stats
+                .gpu_temp_c
+                .filter(|&t| !cfg.telemetry_temp_hot_only || t >= 70)
+        } else {
+            None
+        };
+        let (gpu_txt, gpu_col) = match (pct, temp) {
+            (Some(g), Some(t)) => (
+                format!("GPU {g}% \u{00B7} {t}\u{00B0}C"),
+                if t >= 65 {
+                    thermal_color(thermal_tone(t), 1.0)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.88)
+                },
+            ),
+            (Some(g), None) => (format!("GPU {g}%"), Rgba::new(1.0, 1.0, 1.0, 0.88)),
+            (None, Some(t)) => (
+                format!("GPU {t}\u{00B0}C"),
+                thermal_color(thermal_tone(t), 1.0),
+            ),
+            (None, None) => ("GPU --".to_string(), Rgba::new(1.0, 1.0, 1.0, 0.42)),
+        };
+        cols.push((gpu_txt, gpu_col));
+    }
+    if cols.is_empty() {
+        return;
+    }
+
+    r.fill_rounded_rect(x, y, w, h, h * 0.5, Rgba::new(1.0, 1.0, 1.0, 0.05));
+    r.draw_rounded_rect(x, y, w, h, h * 0.5, 0.6, Rgba::new(1.0, 1.0, 1.0, 0.10));
+
+    let col_w = (w / cols.len() as f32).max(40.0);
+    for (i, (label, col)) in cols.iter().enumerate() {
+        let cx = x + i as f32 * col_w;
+        if i > 0 {
+            r.fill_rounded_rect(
+                cx,
+                y + 5.0,
+                1.0,
+                (h - 10.0).max(6.0),
+                0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.10),
+            );
+        }
+        r.draw_text(
+            label,
+            cx + 4.0,
+            y,
+            col_w - 8.0,
+            h,
+            family,
+            9.6 * fscale,
+            600,
+            *col,
+            TextAlign::Center,
+            crisp,
+        );
+    }
+}
+
 pub fn battery_tier_color(percent: u8, charging: bool, alpha: f32) -> Rgba {
     if charging {
         Rgba::u8(52, 211, 153, alpha)
@@ -12721,10 +13968,13 @@ mod tests {
             Some(UiEffect::AdjustVolume(4))
         ));
 
-        // Expanded Island -> wheel down cycles Media -> Widgets -> Focus -> Shelf -> Perf -> Media
+        // Expanded Island -> wheel down cycles Media -> ControlCenter -> Widgets -> Focus -> Shelf -> Perf -> Media
         ui.expanded = true;
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
         assert!(!ui.wants_live_sys_stats());
+        let fx_cc = ui.on_wheel(-120);
+        assert!(matches!(fx_cc.first(), Some(UiEffect::RefreshControlCenter)));
+        assert_eq!(ui.expanded_panel, ExpandedPanel::ControlCenter);
         let fx_wx = ui.on_wheel(-120);
         assert!(matches!(fx_wx.first(), Some(UiEffect::RefreshWeather { force: false })));
         assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
@@ -12741,6 +13991,194 @@ mod tests {
         // Wheel up cycles backwards
         assert!(ui.on_wheel(120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Perf);
+
+        // Disabling Control Center skips it in page cycling
+        ui.config.show_control_center = false;
+        ui.expanded_panel = ExpandedPanel::Media;
+        let fx_wx2 = ui.on_wheel(-120);
+        assert!(matches!(fx_wx2.first(), Some(UiEffect::RefreshWeather { force: false })));
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
+    }
+
+    #[test]
+    fn telemetry_segments_format_paired_and_omit_unavailable_temps() {
+        let mut cfg = AppConfig {
+            show_sys_stats: true,
+            telemetry_cpu_pct: true,
+            telemetry_cpu_temp: true,
+            telemetry_ram_pct: true,
+            telemetry_gpu_pct: true,
+            telemetry_gpu_temp: true,
+            telemetry_show_prefix: false,
+            telemetry_temp_hot_only: false,
+            ..Default::default()
+        };
+        let stats = SystemStats {
+            cpu_percent: 61,
+            cpu_temp_c: Some(58),
+            ram_percent: 76,
+            gpu_percent: Some(34),
+            gpu_temp_c: Some(52),
+            ..Default::default()
+        };
+        let joined = |segs: &[TelemetrySeg]| -> String {
+            segs.iter().map(|s| s.text.as_str()).collect::<String>()
+        };
+        let segs = build_telemetry_segments(&cfg, &stats);
+        assert_eq!(joined(&segs), "61%/58\u{00B0} \u{00B7} 76% \u{00B7} 34%/52\u{00B0}");
+
+        // Prefix mode
+        cfg.telemetry_show_prefix = true;
+        assert_eq!(
+            joined(&build_telemetry_segments(&cfg, &stats)),
+            "C 61%/58\u{00B0} \u{00B7} R 76% \u{00B7} G 34%/52\u{00B0}"
+        );
+
+        // Hot-only filter hides temps <= 70 and shows warm/hot tones above 70
+        cfg.telemetry_show_prefix = false;
+        cfg.telemetry_temp_hot_only = true;
+        assert_eq!(
+            joined(&build_telemetry_segments(&cfg, &stats)),
+            "61% \u{00B7} 76% \u{00B7} 34%"
+        );
+        let hot_stats = SystemStats {
+            cpu_percent: 90,
+            cpu_temp_c: Some(84),
+            ram_percent: 50,
+            gpu_percent: Some(70),
+            gpu_temp_c: Some(72),
+            ..Default::default()
+        };
+        let hot_segs = build_telemetry_segments(&cfg, &hot_stats);
+        assert_eq!(
+            joined(&hot_segs),
+            "90%/84\u{00B0} \u{00B7} 50% \u{00B7} 70%/72\u{00B0}"
+        );
+        assert_eq!(hot_segs[2].tone, TelemetryTone::Hot);
+        assert_eq!(hot_segs[8].tone, TelemetryTone::Warm);
+
+        // Unavailable CPU temp is omitted cleanly instead of rendering 0 or N/A
+        cfg.telemetry_temp_hot_only = false;
+        let no_cpu_temp = SystemStats {
+            cpu_percent: 42,
+            cpu_temp_c: None,
+            ram_percent: 60,
+            gpu_percent: None,
+            gpu_temp_c: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            joined(&build_telemetry_segments(&cfg, &no_cpu_temp)),
+            "42% \u{00B7} 60%"
+        );
+    }
+
+    #[test]
+    fn telemetry_sensor_mask_suspends_when_off_and_queries_all_in_perf() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        assert_eq!(ui.telemetry_sensor_mask(), 0);
+        ui.config.show_sys_stats = true;
+        assert_eq!(
+            ui.telemetry_sensor_mask(),
+            crate::telemetry::BIT_CPU_PCT | crate::telemetry::BIT_RAM_PCT
+        );
+        ui.config.telemetry_cpu_pct = false;
+        ui.config.telemetry_ram_pct = false;
+        assert_eq!(ui.telemetry_sensor_mask(), 0);
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Perf;
+        assert_eq!(ui.telemetry_sensor_mask(), crate::telemetry::MASK_ALL);
+    }
+
+    #[test]
+    fn control_center_brightness_slider_and_toggles_emit_effects() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.on_control_center_update(crate::control_center::ControlCenterState {
+            brightness: 40,
+            brightness_supported: true,
+            wifi_available: true,
+            wifi_on: true,
+            wifi_busy: false,
+            bluetooth_available: true,
+            bluetooth_on: false,
+            bluetooth_busy: false,
+            power_saver_on: false,
+            power_mode_supported: true,
+            loaded: true,
+        });
+        let mut fx = Vec::new();
+        ui.apply_slider_pos(
+            SliderId::Brightness,
+            RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 100.0,
+                h: 16.0,
+            },
+            0.0,
+            100.0,
+            75.0,
+            &mut fx,
+            true,
+        );
+        assert_eq!(ui.control_center.brightness, 75);
+        assert!(matches!(fx.as_slice(), [UiEffect::SetBrightness(75)]));
+    }
+
+    #[test]
+    fn toolbar_button_toggles_flip_config_and_save() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let btns = [
+            ToolbarButton::Bell,
+            ToolbarButton::Pin,
+            ToolbarButton::Lock,
+            ToolbarButton::ControlCenter,
+            ToolbarButton::Audio,
+            ToolbarButton::Search,
+        ];
+        for (i, btn) in btns.iter().enumerate() {
+            ui.widgets.push(HitItem {
+                rect: RectF {
+                    x: i as f32 * 30.0,
+                    y: 0.0,
+                    w: 24.0,
+                    h: 24.0,
+                },
+                action: WidgetAction::ToggleToolbarButton(*btn),
+            });
+            let (fx, _) = ui.on_mouse_down(i as f32 * 30.0 + 10.0, 10.0);
+            assert!(fx.iter().any(|e| matches!(e, UiEffect::SaveConfig)));
+        }
+        assert!(!ui.config.toolbar_show_bell);
+        assert!(!ui.config.toolbar_show_pin);
+        assert!(!ui.config.toolbar_show_lock);
+        assert!(!ui.config.toolbar_show_cc);
+        assert!(!ui.config.toolbar_show_audio);
+        assert!(!ui.config.toolbar_show_search);
     }
 
     #[test]

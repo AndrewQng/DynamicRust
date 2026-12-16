@@ -50,6 +50,7 @@ fn main() {
 
     let escaped = icon_path.to_string_lossy().replace('\\', "\\\\");
     let rc_content = format!("1 ICON \"{escaped}\"\n");
+
     if fs::write(&rc_file, rc_content).is_err() {
         return;
     }
