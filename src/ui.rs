@@ -3960,7 +3960,11 @@ WidgetAction::SelectSearchTab(tab) => {
         } else if self.show_studio() && ch > 230.0 {
             self.render_studio(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         } else if self.show_now_playing() && ch > (90.0 * scale_now) {
-            let media_accent = if self.config.ambient_glow && self.media.has_session {
+            // A picked zodiac sign owns the accent; album-art tint would override it.
+            let media_accent = if self.config.ambient_glow
+                && self.media.has_session
+                && self.config.zodiac.is_none()
+            {
                 self.art
                     .as_ref()
                     .map(|a| vibrant_art_accent(a.tint))
