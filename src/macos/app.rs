@@ -36,6 +36,8 @@ use std::time::{Duration, Instant};
 enum AppEvent {
     MediaUpdated,
     LyricsUpdated,
+    SearchUpdated,
+    WeatherUpdated,
     VolumeUpdated(bool),
     AudioDevicesUpdated,
     StatsUpdated,
@@ -84,6 +86,8 @@ struct MacApp {
     perf: PerfState,
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
+    search_ctrl: crate::search::MusicSearchController,
+    weather_ctrl: crate::widgets::WeatherController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
@@ -557,12 +561,36 @@ impl MacApp {
                 .map(|h| h.tab_title.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.ui.media.app_name);
+            let bridge_vid = if self
+                .ui
+                .media
+                .browser_tab_hint
+                .as_ref()
+                .and_then(|h| h.video_id.as_deref())
+                .is_none()
+            {
+                let app_low = self.ui.media.app_name.to_ascii_lowercase();
+                let is_web_or_yt = app_low.contains("youtube")
+                    || ["chrome", "safari", "edge", "brave", "firefox", "opera", "vivaldi", "arc", "zen"]
+                        .iter()
+                        .any(|b| app_low.contains(b));
+                if is_web_or_yt {
+                    crate::browser_bridge::live_state()
+                        .filter(|st| st.source == "youtube" || st.source == "ytmusic")
+                        .and_then(|st| st.video_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let video_id = self
                 .ui
                 .media
                 .browser_tab_hint
                 .as_ref()
-                .and_then(|h| h.video_id.as_deref());
+                .and_then(|h| h.video_id.as_deref())
+                .or(bridge_vid.as_deref());
             self.lyrics_ctrl.request(
                 &self.ui.media.title,
                 &self.ui.media.artist,
@@ -584,11 +612,32 @@ impl MacApp {
                     if let Ok(info) = self.media_ctrl.latest.lock() {
                         self.ui.on_media_update(info.clone());
                     }
+                    if let Some(bs) = crate::browser_bridge::live_state() {
+                        self.ui.on_bridge_queue_update(bs.source, bs.queue);
+                    } else {
+                        self.ui.on_bridge_queue_update(String::new(), Vec::new());
+                    }
                     self.sync_lyrics_request();
                 }
                 AppEvent::LyricsUpdated => {
                     if let Ok(lyr) = self.lyrics_ctrl.latest.lock() {
                         self.ui.on_lyrics_update(lyr.clone());
+                    }
+                }
+                AppEvent::SearchUpdated => {
+                    let snap = self.search_ctrl.latest.lock().ok().map(|g| g.clone());
+                    if let Some(snap) = snap {
+                        if crate::search::should_apply_search_result(
+                            self.search_ctrl.generation.load(Ordering::Acquire),
+                            snap.generation,
+                        ) {
+                            self.ui.on_search_update(snap);
+                        }
+                    }
+                }
+                AppEvent::WeatherUpdated => {
+                    if let Ok(wx) = self.weather_ctrl.latest.lock() {
+                        self.ui.on_weather_update(wx.clone());
                     }
                 }
                 AppEvent::VolumeUpdated(silent) => {
@@ -819,6 +868,50 @@ impl MacApp {
                     }
                     crate::audio::play_focus_complete_chime();
                 }
+                UiEffect::SearchMusic { query, target } => {
+                    if query.trim().is_empty() {
+                        self.search_ctrl.clear();
+                        self.ui.search_loading = false;
+                        self.ui.search_results.clear();
+                    } else {
+                        self.search_ctrl.search(&query, target);
+                    }
+                }
+                UiEffect::LaunchTrack { track, target } => {
+                    let act = crate::search::build_launch_action(&track, target);
+                    crate::search::launch_action_os(&act);
+                }
+                UiEffect::SavePlaylist => {
+                    crate::search::save_playlist(&self.ui.playlist);
+                }
+                UiEffect::PlayBridgeQueueItem {
+                    index,
+                    video_id,
+                    source,
+                } => {
+                    let sent =
+                        crate::browser_bridge::send_play_queue_item(index, video_id.as_deref());
+                    if !sent {
+                        if let Some(vid) = video_id
+                            .as_deref()
+                            .filter(|v| crate::browser_bridge::is_valid_yt_video_id(v))
+                        {
+                            let is_ytm = source == "ytmusic";
+                            let url = if is_ytm {
+                                format!("https://music.youtube.com/watch?v={vid}")
+                            } else {
+                                format!("https://www.youtube.com/watch?v={vid}")
+                            };
+                            crate::search::launch_action_os(
+                                &crate::search::LaunchAction::BrowserUrl { url, is_ytm },
+                            );
+                        }
+                    }
+                }
+                UiEffect::RefreshWeather { force } => {
+                    self.weather_ctrl
+                        .request_refresh(&self.ui.config.weather_city, force);
+                }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)
                 | UiEffect::SpotifyConnect
@@ -855,9 +948,29 @@ impl MacApp {
 
         let lx = (pt.x - self.win_origin.0) as f32;
         let ly = CANVAS_H - (pt.y - self.win_origin.1) as f32;
-        let cap = self.ui.hover_hit_rect();
         let pad = 3.0;
-        let inside = lx >= cap.x - pad
+        let cap_rect = self.ui.capsule_rect;
+        let in_capsule = lx >= cap_rect.x - pad
+            && lx <= cap_rect.x + cap_rect.w + pad
+            && ly >= cap_rect.y - pad
+            && ly <= cap_rect.y + cap_rect.h + pad;
+        let (on_same_mon, y_from_top_dip) = if let Some(mtm) = MainThreadMarker::new() {
+            let (sf, _) = screen_geometry(mtm);
+            let same = pt.x >= sf.origin.x
+                && pt.x <= sf.origin.x + sf.size.width
+                && pt.y >= sf.origin.y
+                && pt.y <= sf.origin.y + sf.size.height;
+            let y_top = ((sf.origin.y + sf.size.height) - pt.y) as f32;
+            (same, y_top)
+        } else {
+            (ly >= 0.0, ly)
+        };
+        self.ui
+            .update_top_strip_cursor(on_same_mon, y_from_top_dip, in_capsule);
+        let cap = self.ui.hover_hit_rect();
+        let inside = cap.w > 0.0
+            && cap.h > 0.0
+            && lx >= cap.x - pad
             && lx <= cap.x + cap.w + pad
             && ly >= cap.y - pad
             && ly <= cap.y + cap.h + pad;
@@ -1119,6 +1232,12 @@ pub fn run() {
     let lyrics_ctrl = lyrics::start_lyrics_service(make_wake(ev_tx.clone(), || {
         AppEvent::LyricsUpdated
     }));
+    let search_ctrl = crate::search::start_search_service(make_wake(ev_tx.clone(), || {
+        AppEvent::SearchUpdated
+    }));
+    let weather_ctrl = crate::widgets::start_weather_service(make_wake(ev_tx.clone(), || {
+        AppEvent::WeatherUpdated
+    }));
     let notif_ctrl = notifications::start_notification_service(
         make_wake(ev_tx.clone(), || AppEvent::NotifUpdated),
         cfg.show_notifications,
@@ -1148,6 +1267,7 @@ pub fn run() {
     let status_item = build_status_item(mtm, &menu_target, lang);
 
     let mut ui = UiState::new(cfg, hw);
+    ui.playlist = crate::search::load_playlist();
     ui.set_anchor(init_expand_up, init_align);
 
     let mut app = MacApp {
@@ -1160,6 +1280,8 @@ pub fn run() {
         perf,
         media_ctrl,
         lyrics_ctrl,
+        search_ctrl,
+        weather_ctrl,
         notif_ctrl,
         sys_ctrl,
         volume_latest,

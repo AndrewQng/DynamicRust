@@ -24,6 +24,22 @@ impl Drop for ConnGuard {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BridgeQueueItem {
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub duration: String,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserMediaState {
     #[serde(default)]
     pub source: String,
@@ -39,6 +55,10 @@ pub struct BrowserMediaState {
     pub can_repeat: bool,
     #[serde(default)]
     pub can_like: bool,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub queue: Vec<BridgeQueueItem>,
 }
 
 struct BridgeState {
@@ -68,6 +88,17 @@ struct BridgeHub {
 
 static HUB: OnceLock<Arc<BridgeHub>> = OnceLock::new();
 static STARTED: OnceLock<()> = OnceLock::new();
+static SESSION_ID: OnceLock<String> = OnceLock::new();
+
+pub fn session_id() -> &'static str {
+    SESSION_ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{}-{:x}", std::process::id(), nanos)
+    })
+}
 
 fn hub() -> &'static Arc<BridgeHub> {
     HUB.get_or_init(|| {
@@ -123,6 +154,41 @@ pub fn send_command(cmd: &str) -> bool {
     connected
 }
 
+pub fn send_navigate(url: &str) -> bool {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://music.youtube.com/")
+        || trimmed.starts_with("https://www.youtube.com/"))
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    send_command(&format!("navigate:{trimmed}"))
+}
+
+pub fn send_pause_bg() -> bool {
+    send_command("pause_bg")
+}
+
+pub fn is_valid_yt_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn format_play_queue_cmd(index: usize, video_id: Option<&str>) -> String {
+    match video_id.map(str::trim).filter(|v| is_valid_yt_video_id(v)) {
+        Some(vid) => format!("play_queue:{index}|{vid}"),
+        None => format!("play_queue:{index}"),
+    }
+}
+
+pub fn send_play_queue_item(index: usize, video_id: Option<&str>) -> bool {
+    let cmd = format_play_queue_cmd(index, video_id);
+    send_command(&cmd)
+}
+
 fn is_origin_allowed(origin_header: Option<&str>) -> bool {
     let Some(raw) = origin_header else {
         return true;
@@ -144,18 +210,32 @@ fn is_host_allowed(host_header: Option<&str>) -> bool {
     h == "127.0.0.1:27184" || h == "127.0.0.1"
 }
 
-fn parse_poll_after(path: &str) -> u64 {
+fn parse_poll_params(path: &str) -> (u64, Option<String>) {
     let Some(q) = path.split('?').nth(1) else {
-        return 0;
+        return (0, None);
     };
+    let mut after = 0u64;
+    let mut session = None;
     for pair in q.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             if k == "after" {
-                return v.trim().parse::<u64>().unwrap_or(0);
+                after = v.trim().parse::<u64>().unwrap_or(0);
+            } else if k == "session" {
+                let s = v.trim();
+                if !s.is_empty() {
+                    session = Some(s.to_string());
+                }
             }
         }
     }
-    0
+    (after, session)
+}
+
+fn effective_poll_after(after: u64, client_session: Option<&str>, current_session: &str) -> u64 {
+    match client_session {
+        Some(s) if s != current_session => 0,
+        _ => after,
+    }
 }
 
 fn write_http_response(
@@ -206,7 +286,7 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
             } else if k.eq_ignore_ascii_case("Host") {
                 host = Some(v.trim());
             } else if k.eq_ignore_ascii_case("Content-Length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0).min(16_384);
+                content_len = v.trim().parse::<usize>().unwrap_or(0).min(32_768);
             }
         }
     }
@@ -222,12 +302,16 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
     }
 
     if method.eq_ignore_ascii_case("GET") && path.starts_with("/status") {
-        write_http_response(&mut stream, "200 OK", r#"{"ok":true,"app":"rustamic"}"#, origin);
+        let sid = session_id();
+        let body = format!(r#"{{"ok":true,"app":"rustamic","sessionId":"{sid}"}}"#);
+        write_http_response(&mut stream, "200 OK", &body, origin);
         return;
     }
 
     if method.eq_ignore_ascii_case("GET") && path.starts_with("/poll") {
-        let after = parse_poll_after(path);
+        let (raw_after, client_sid) = parse_poll_params(path);
+        let sid = session_id();
+        let after = effective_poll_after(raw_after, client_sid.as_deref(), sid);
         let h = hub();
         let mut g = match h.mu.lock() {
             Ok(g) => g,
@@ -244,12 +328,15 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
         g.last_poll_at = Some(Instant::now());
         let next_cmd = g.cmds.iter().find(|(s, _)| *s > after).cloned();
         let (resp_seq, cmd_json) = if let Some((s, c)) = next_cmd {
-            (s, format!("\"{c}\""))
+            (
+                s,
+                serde_json::to_string(&c).unwrap_or_else(|_| "null".to_string()),
+            )
         } else {
             (g.seq, "null".to_string())
         };
         drop(g);
-        let json = format!(r#"{{"seq":{resp_seq},"cmd":{cmd_json}}}"#);
+        let json = format!(r#"{{"sessionId":"{sid}","seq":{resp_seq},"cmd":{cmd_json}}}"#);
         write_http_response(&mut stream, "200 OK", &json, origin);
         return;
     }
@@ -266,7 +353,8 @@ fn handle_client(mut stream: TcpStream, on_state_change: Arc<dyn Fn() + Send + S
             }
             body_bytes.extend_from_slice(&extra[..m]);
         }
-        if let Ok(parsed) = serde_json::from_slice::<BrowserMediaState>(&body_bytes) {
+        if let Ok(mut parsed) = serde_json::from_slice::<BrowserMediaState>(&body_bytes) {
+            parsed.queue.truncate(25);
             let h = hub();
             if let Ok(mut g) = h.mu.lock() {
                 let changed = g.media.as_ref() != Some(&parsed);
@@ -322,9 +410,14 @@ mod tests {
 
     #[test]
     fn parse_poll_after_extracts_seq() {
-        assert_eq!(parse_poll_after("/poll?after=42"), 42);
-        assert_eq!(parse_poll_after("/poll?foo=1&after=19&bar=2"), 19);
-        assert_eq!(parse_poll_after("/poll"), 0);
+        assert_eq!(parse_poll_params("/poll?after=42"), (42, None));
+        assert_eq!(
+            parse_poll_params("/poll?foo=1&after=19&session=abc-123&bar=2"),
+            (19, Some("abc-123".to_string()))
+        );
+        assert_eq!(parse_poll_params("/poll"), (0, None));
+        assert_eq!(effective_poll_after(42, Some("old-sid"), "new-sid"), 0);
+        assert_eq!(effective_poll_after(42, Some("same-sid"), "same-sid"), 42);
     }
 
     #[test]
@@ -347,5 +440,33 @@ mod tests {
         assert!(is_host_allowed(None));
         assert!(!is_host_allowed(Some("evil.attacker.com:27184")));
         assert!(!is_host_allowed(Some("localhost:27184")));
+    }
+
+    #[test]
+    fn queue_state_deserializes_and_play_queue_cmd_validates_video_id() {
+        let json = r#"{
+            "source":"ytmusic",
+            "video_id":"dQw4w9WgXcQ",
+            "queue":[
+                {"index":3,"title":"Track A","artist":"Artist 1","duration":"3:45","video_id":"dQw4w9WgXcQ","active":true},
+                {"index":4,"title":"Track B","artist":"Artist 2","duration":"4:10","video_id":"9bZkp7q19f0","active":false}
+            ]
+        }"#;
+        let parsed: BrowserMediaState = serde_json::from_str(json).expect("valid state json");
+        assert_eq!(parsed.source, "ytmusic");
+        assert_eq!(parsed.queue.len(), 2);
+        assert!(parsed.queue[0].active);
+        assert_eq!(parsed.queue[1].index, 4);
+        assert_eq!(parsed.queue[1].title, "Track B");
+
+        assert_eq!(
+            format_play_queue_cmd(4, Some("9bZkp7q19f0")),
+            "play_queue:4|9bZkp7q19f0"
+        );
+        assert_eq!(
+            format_play_queue_cmd(4, Some("bad;id")),
+            "play_queue:4"
+        );
+        assert_eq!(format_play_queue_cmd(2, None), "play_queue:2");
     }
 }

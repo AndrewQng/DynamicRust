@@ -45,6 +45,8 @@ pub struct AppConfig {
     pub show_battery: bool,
     pub show_sys_stats: bool,
     pub show_media_in_idle: bool,
+    pub title_marquee: bool,        // auto-scroll overflowing song titles/artists
+    pub show_app_badge: bool,       // show source app name badge (e.g. SPOTIFY) on player
     pub web_browsing_mode: bool,    // auto-ignore short social/feed video sounds (TikTok, Reels, Threads, Shorts)
     pub show_lyrics: bool,          // show live synced lyrics in collapsed pill (hides EQ & right widgets)
     pub lyrics_show_icon: bool,     // show album art circle on left of lyric pill (false = pure centered lyrics)
@@ -53,6 +55,7 @@ pub struct AppConfig {
     pub lyrics_align: String,         // "left" | "center" | "right"
     pub lyrics_transition: String,    // "fade" | "slide" | "wipe" | "karaoke" | "none" (1-line compact mode)
     pub lyrics_transition_speed: f32, // 0.3..2.5 (1.0 = normal ~320ms, <1 slower, >1 snappier)
+    pub lyrics_expanded_font_scale: f32, // 0.80..1.80 independent font scale for expanded/hovered lyrics
     pub lyrics_offset_secs: f32,      // -60.0..60.0s wired/default sync offset (+delays lyrics, -advances)
     pub lyrics_bt_offset_secs: f32,   // -60.0..60.0s automatic Bluetooth output sync offset
     pub auto_bt_lyrics_offset: bool,  // switch offset automatically when default output is Bluetooth
@@ -65,6 +68,7 @@ pub struct AppConfig {
     pub lock_position: bool,          // lock Island position in place (prevent accidental drag-move)
     pub keep_expanded: bool,          // keep Dynamic Island pinned in expanded view until toggled off
     pub auto_hide_edge: bool,         // auto-tuck pill into top screen edge when idle, reveal on hover
+    pub auto_hide_edge_mode: String,  // "tab-strip" | "always"
     pub magnetic_snap: bool,          // magnetically snap pill to top-center/corners/edges while dragging
     pub pinned_files: Vec<String>,    // persisted File Drop Shelf references (never copied/moved)
     pub show_volume_hud: bool,
@@ -98,6 +102,8 @@ pub struct AppConfig {
     pub language: String,           // "en" | "vi" | "zh"
     pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
     pub focus_default_mins: u32,   // 1..=180 custom Pomodoro focus duration (minutes)
+    pub weather_city: String,      // optional city name for Weather widget (empty = Auto by IP)
+    pub weather_fahrenheit: bool,  // display temperatures in °F instead of °C
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
 }
@@ -131,6 +137,8 @@ impl Default for AppConfig {
             show_battery: true,
             show_sys_stats: false,
             show_media_in_idle: true,
+            title_marquee: true,
+            show_app_badge: true,
             web_browsing_mode: true,
             show_lyrics: true,
             lyrics_show_icon: false,
@@ -139,6 +147,7 @@ impl Default for AppConfig {
             lyrics_align: "center".to_string(),
             lyrics_transition: "fade".to_string(),
             lyrics_transition_speed: 1.0,
+            lyrics_expanded_font_scale: 1.0,
             lyrics_offset_secs: 0.0,
             lyrics_bt_offset_secs: 0.22,
             auto_bt_lyrics_offset: true,
@@ -151,6 +160,7 @@ impl Default for AppConfig {
             lock_position: false,
             keep_expanded: false,
             auto_hide_edge: false,
+            auto_hide_edge_mode: "tab-strip".to_string(),
             magnetic_snap: true,
             pinned_files: Vec::new(),
             show_volume_hud: true,
@@ -183,6 +193,8 @@ impl Default for AppConfig {
             language: "en".to_string(),
             spotify_client_id: String::new(),
             focus_default_mins: 25,
+            weather_city: String::new(),
+            weather_fahrenheit: false,
             enabled_tabs: vec![
                 "media".to_string(),
                 "timer".to_string(),

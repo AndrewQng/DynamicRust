@@ -165,6 +165,8 @@ struct LrcLibRecord {
     #[serde(default)]
     artist_name: Option<String>,
     #[serde(default)]
+    album_name: Option<String>,
+    #[serde(default)]
     synced_lyrics: Option<String>,
     #[serde(default)]
     duration: Option<f64>,
@@ -306,11 +308,20 @@ fn segment_is_artist_credit(seg: &str, artist_norm: &str) -> bool {
 /// for high hit-rate matching on LRCLIB and NetEase.
 pub fn clean_track_query(raw_title: &str, raw_artist: &str) -> (String, String) {
     let mut title = strip_invisible_chars(raw_title).trim().to_string();
+    // Strip leading browser notification count like "(1) " or "(23) "
+    if title.starts_with('(') {
+        if let Some(end) = title.find(')') {
+            let inner = &title[1..end];
+            if !inner.is_empty() && inner.len() <= 4 && inner.bytes().all(|b| b.is_ascii_digit()) {
+                title = title[end + 1..].trim().to_string();
+            }
+        }
+    }
     let mut artist = strip_invisible_chars(raw_artist).trim().to_string();
 
     // Clean artist early so pipe-segment disambiguation knows the primary artist name!
-    // Strip Apple Music "Artist — Album" / "Artist – Album" suffix
-    for dash in [" \u{2014} ", " \u{2013} "] {
+    // Strip Apple Music "Artist — Album" / "Artist – Album" and YouTube Music "Artist • Album • 2024" suffixes
+    for dash in [" \u{2014} ", " \u{2013} ", " \u{2022} ", " \u{00B7} "] {
         if let Some((first, _)) = artist.split_once(dash) {
             let f = first.trim();
             if !f.is_empty() {
@@ -328,12 +339,13 @@ pub fn clean_track_query(raw_title: &str, raw_artist: &str) -> (String, String) 
             }
         }
     }
-    artist = artist
-        .trim_end_matches(" - Topic")
-        .trim_end_matches("VEVO")
-        .trim_end_matches(" Official")
-        .trim()
-        .to_string();
+    for suffix in [" - topic", " official channel", " official", " vevo", "vevo"] {
+        let low = artist.to_ascii_lowercase();
+        if low.ends_with(suffix) && artist.len() > suffix.len() + 1 {
+            artist.truncate(artist.len() - suffix.len());
+            artist = artist.trim().to_string();
+        }
+    }
     if let Some(pos) = artist.find([',', ';']) {
         let first = artist[..pos].trim();
         if !first.is_empty() {
@@ -353,7 +365,8 @@ pub fn clean_track_query(raw_title: &str, raw_artist: &str) -> (String, String) 
     // Handle YouTube "Artist - Title" format when artist is missing or generic channel
     let artist_generic = artist.is_empty()
         || artist.eq_ignore_ascii_case("YouTube Browser Tab")
-        || artist.eq_ignore_ascii_case("YouTube");
+        || artist.eq_ignore_ascii_case("YouTube")
+        || artist.eq_ignore_ascii_case("YouTube Music");
     if artist_generic {
         if let Some((left, right)) = title.split_once(" - ") {
             let l = left.trim();
@@ -836,8 +849,9 @@ pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLi
             continue;
         }
         for line in split_inline_lrc_segments(trimmed_raw) {
-            // Check [offset:±ms]
-            if let Some(rest) = line.strip_prefix("[offset:") {
+            // Check [offset:±ms] (case-insensitive)
+            if line.len() > 8 && line[..8].eq_ignore_ascii_case("[offset:") {
+                let rest = &line[8..];
                 if let Some(end) = rest.find(']') {
                     if let Ok(ms) = rest[..end].trim().parse::<f64>() {
                         offset_secs = ms / 1000.0;
@@ -915,13 +929,27 @@ fn parse_lrc_timestamp(tag: &str) -> Option<f64> {
     let mut parts = trimmed.split(':');
     let first = parts.next()?.trim();
     let second = parts.next()?.trim();
-    if let Some(third) = parts.next() {
+    if let Some(third_raw) = parts.next() {
         if parts.next().is_some() {
             return None;
         }
+        let third = third_raw.trim();
+        if !third.contains('.')
+            && (2..=3).contains(&third.len())
+            && third.bytes().all(|b| b.is_ascii_digit())
+        {
+            let mins: f64 = first.parse().ok()?;
+            let secs: f64 = second.parse().ok()?;
+            let frac_int: f64 = third.parse().ok()?;
+            if mins < 0.0 || !(0.0..60.0).contains(&secs) {
+                return None;
+            }
+            let denom = if third.len() == 2 { 100.0 } else { 1000.0 };
+            return Some(mins * 60.0 + secs + frac_int / denom);
+        }
         let hours: f64 = first.parse().ok()?;
         let mins: f64 = second.parse().ok()?;
-        let secs: f64 = third.trim().parse().ok()?;
+        let secs: f64 = third.parse().ok()?;
         if hours < 0.0 || !(0.0..60.0).contains(&mins) || !(0.0..60.0).contains(&secs) {
             return None;
         }
@@ -1359,7 +1387,7 @@ fn extract_netease_lyrics(value: &Value, song_secs: f64) -> Vec<LyricLine> {
 // ------------------------------------------------------------------- Persistent Disk Cache
 // Atomic writes, separate found/not-found TTLs, and LRU cap eviction by mtime (~2-4 KB per song JSON).
 
-const DISK_CACHE_VERSION: u32 = 9;
+const DISK_CACHE_VERSION: u32 = 11;
 const DISK_CACHE_TTL_FOUND_SECS: u64 = 14 * 24 * 3600;
 const DISK_CACHE_TTL_NONE_SECS: u64 = 3 * 24 * 3600;
 const DISK_CACHE_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MB cap (~1500+ songs!)
@@ -1582,14 +1610,14 @@ impl LyricsDiskCache {
 // (eliminates redundant TCP/TLS handshakes while keeping ZERO third-party HTTP/TLS crates!).
 
 #[cfg(target_os = "windows")]
-struct WinHttpClient {
+pub(crate) struct WinHttpClient {
     session: *mut c_void,
     conns: HashMap<&'static str, *mut c_void>,
 }
 
 #[cfg(target_os = "windows")]
 impl WinHttpClient {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let session = unsafe {
             let s = WinHttpOpen(
                 w!("Rustamic/1.1.0 (https://github.com/vietthai104/DynamicRustFork)"),
@@ -1638,7 +1666,7 @@ impl WinHttpClient {
     /// Performs a pooled native Win32 WinHTTP HTTPS GET with bounded retry on `429` (`Retry-After`)
     /// and `502..=504` transient upstream overloads.
     /// Returns `Ok((status_code, body))` on a clean HTTP response, or `Err(())` on network/timeout failure.
-    fn get(
+    pub(crate) fn get(
         &mut self,
         host: &'static str,
         path_and_query: &str,
@@ -1647,7 +1675,7 @@ impl WinHttpClient {
         self.request_method(host, false, path_and_query, extra_headers, &[], 512 * 1024)
     }
 
-    fn post(
+    pub(crate) fn post(
         &mut self,
         host: &'static str,
         path_and_query: &str,
@@ -1830,15 +1858,15 @@ impl Drop for WinHttpClient {
 }
 
 #[cfg(not(target_os = "windows"))]
-struct WinHttpClient;
+pub(crate) struct WinHttpClient;
 
 #[cfg(not(target_os = "windows"))]
 impl WinHttpClient {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self
     }
 
-    fn get(
+    pub(crate) fn get(
         &mut self,
         host: &'static str,
         path_and_query: &str,
@@ -1847,7 +1875,7 @@ impl WinHttpClient {
         self.request_method(host, false, path_and_query, extra_headers, &[])
     }
 
-    fn post(
+    pub(crate) fn post(
         &mut self,
         host: &'static str,
         path_and_query: &str,
@@ -2564,6 +2592,59 @@ pub fn apply_sponsorblock_mv_shift(
     true
 }
 
+pub fn should_attempt_mv_alignment(
+    raw_title: &str,
+    source_hint: &str,
+    video_id: Option<&str>,
+    matched_dur: Option<f64>,
+    duration_secs: f64,
+    last_sung_ts: f64,
+) -> bool {
+    if duration_secs < 45.0 {
+        return false;
+    }
+    let hint_low = source_hint.to_ascii_lowercase();
+    if video_id.is_none()
+        && [
+            "spotify",
+            "soundcloud",
+            "apple music",
+            "music.apple",
+            "deezer",
+            "tidal",
+            "zingmp3",
+            "nhaccuatui",
+            "music.163",
+            "netease",
+            "bilibili",
+        ]
+        .iter()
+        .any(|s| hint_low.contains(s))
+    {
+        return false;
+    }
+    if video_id.is_some() {
+        return true;
+    }
+    let has_dur_gap = matched_dur.is_some_and(|d| d + 4.0 < duration_secs);
+    let has_tail_gap = last_sung_ts + 10.0 < duration_secs;
+    let is_mv_title = title_looks_like_mv(raw_title);
+    if hint_low.contains("youtube") || is_mv_title {
+        return is_mv_title || has_dur_gap || has_tail_gap;
+    }
+    let is_browser_source = hint_low.contains("chrome")
+        || hint_low.contains("edge")
+        || hint_low.contains("brave")
+        || hint_low.contains("firefox")
+        || hint_low.contains("opera")
+        || hint_low.contains("vivaldi")
+        || hint_low.contains("cốc cốc")
+        || hint_low.contains("coccoc")
+        || hint_low.contains("zen")
+        || hint_low.contains("arc");
+    is_browser_source && has_dur_gap
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_align_mv_lyrics(
     http: &mut WinHttpClient,
@@ -2579,34 +2660,20 @@ fn maybe_align_mv_lyrics(
     if lines.is_empty() || duration_secs < 45.0 {
         return;
     }
-    let hint_low = source_hint.to_ascii_lowercase();
-    let is_browser_source = hint_low.contains("chrome")
-        || hint_low.contains("edge")
-        || hint_low.contains("brave")
-        || hint_low.contains("firefox")
-        || hint_low.contains("opera")
-        || hint_low.contains("vivaldi")
-        || hint_low.contains("cốc cốc")
-        || hint_low.contains("coccoc")
-        || hint_low.contains("zen")
-        || hint_low.contains("arc");
-    let looks_youtube = video_id.is_some()
-        || hint_low.contains("youtube")
-        || title_looks_like_mv(raw_title)
-        || is_browser_source;
-    if !looks_youtube {
-        return;
-    }
-
     let last_sung_ts = lines
         .iter()
         .filter(|l| !l.text.is_empty())
         .map(|l| l.time_secs)
         .reduce(f64::max)
         .unwrap_or(0.0);
-    let has_gap_clue = matched_dur.is_some_and(|d| d + 4.0 < duration_secs)
-        || last_sung_ts + 10.0 < duration_secs;
-    if video_id.is_none() && !title_looks_like_mv(raw_title) && !has_gap_clue {
+    if !should_attempt_mv_alignment(
+        raw_title,
+        source_hint,
+        video_id,
+        matched_dur,
+        duration_secs,
+        last_sung_ts,
+    ) {
         return;
     }
 
@@ -2895,6 +2962,61 @@ fn fetch_synced_lyrics(
 
     let mut outcome =
         fetch_synced_lyrics_raw(http, raw_title, raw_artist, raw_album, duration_secs, cancelled);
+    if outcome.lines.is_empty() && !cancelled() && video_id.is_none() {
+        let hint_low = source_hint.to_ascii_lowercase();
+        let non_yt = [
+            "spotify",
+            "soundcloud",
+            "apple music",
+            "music.apple",
+            "deezer",
+            "tidal",
+            "zingmp3",
+            "nhaccuatui",
+            "music.163",
+            "netease",
+            "bilibili",
+        ]
+        .iter()
+        .any(|s| hint_low.contains(s));
+        let looks_yt = !non_yt
+            && (hint_low.contains("youtube")
+                || title_looks_like_mv(raw_title)
+                || [
+                    "chrome", "edge", "brave", "firefox", "opera", "vivaldi", "cốc cốc", "coccoc",
+                    "zen", "arc",
+                ]
+                .iter()
+                .any(|b| hint_low.contains(b)));
+        if looks_yt {
+            if let Some(vid) =
+                resolve_youtube_video_id(http, raw_title, &clean_title, &clean_artist, duration_secs)
+            {
+                let (mut u_lines, exact_vid, _u_clean) =
+                    fetch_unison_by_video_id(http, &vid, &clean_title, &clean_artist, duration_secs);
+                if !u_lines.is_empty() {
+                    if !exact_vid && !cancelled() {
+                        maybe_align_mv_lyrics(
+                            http,
+                            &mut u_lines,
+                            None,
+                            raw_title,
+                            &clean_title,
+                            &clean_artist,
+                            duration_secs,
+                            source_hint,
+                            Some(&vid),
+                        );
+                    }
+                    return FetchOutcome {
+                        lines: u_lines,
+                        duration_secs: (duration_secs >= 15.0).then_some(duration_secs),
+                        clean: true,
+                    };
+                }
+            }
+        }
+    }
     if !outcome.lines.is_empty() && !cancelled() {
         maybe_align_mv_lyrics(
             http,
@@ -2996,6 +3118,37 @@ fn fetch_synced_lyrics_raw(
         return FetchOutcome { lines: Vec::new(), duration_secs: None, clean: false };
     }
 
+    let is_speed_edit =
+        duration_secs >= 15.0 && extract_speed_edit_original(&clean_title).is_some();
+    let cap_diff = |d: f64| if is_speed_edit { d.min(3.0) } else { d };
+    let mut loose_fallback: Option<(Vec<LyricLine>, Option<f64>)> = None;
+    let mut accept_or_stash = |lines: Vec<LyricLine>, dur: Option<f64>| -> Option<FetchOutcome> {
+        if lines.is_empty() {
+            return None;
+        }
+        let is_loose = duration_secs >= 15.0
+            && !clean_artist.is_empty()
+            && dur.is_some_and(|d| (d - duration_secs).abs() > 6.0);
+        if is_loose {
+            let new_diff = dur.map(|d| (d - duration_secs).abs()).unwrap_or(999.0);
+            let old_diff = loose_fallback
+                .as_ref()
+                .and_then(|(_, d)| *d)
+                .map(|d| (d - duration_secs).abs())
+                .unwrap_or(f64::INFINITY);
+            if new_diff < old_diff {
+                loose_fallback = Some((lines, dur));
+            }
+            None
+        } else {
+            Some(FetchOutcome {
+                lines,
+                duration_secs: dur,
+                clean: true,
+            })
+        }
+    };
+
     // 2. Smart LRCLIB search fallback (handles Spotify, Apple Music, and YouTube Music live/MV performances!)
     // Always verify `track_title_matches` so an unavailable song NEVER grabs a different song by the same artist!
     if !clean_artist.is_empty() {
@@ -3004,15 +3157,19 @@ fn fetch_synced_lyrics_raw(
             url_encode_component(&clean_title),
             url_encode_component(&clean_artist)
         );
-        let (lines, dur, ok) =
-            pick_best_from_search(http, &search_q, duration_secs, &clean_title, 25.0, true);
+        let (lines, dur, ok) = pick_best_from_search(
+            http,
+            &search_q,
+            duration_secs,
+            &clean_title,
+            &clean_artist,
+            &clean_album,
+            cap_diff(25.0),
+            true,
+        );
         all_ok &= ok;
-        if !lines.is_empty() {
-            return FetchOutcome {
-                lines,
-                duration_secs: dur,
-                clean: true,
-            };
+        if let Some(out) = accept_or_stash(lines, dur) {
+            return out;
         }
     }
 
@@ -3023,15 +3180,19 @@ fn fetch_synced_lyrics_raw(
             url_encode_component(&left),
             url_encode_component(&right)
         );
-        let (lines, dur, ok) =
-            pick_best_from_search(http, &q_song_artist, duration_secs, &left, 22.0, true);
+        let (lines, dur, ok) = pick_best_from_search(
+            http,
+            &q_song_artist,
+            duration_secs,
+            &left,
+            &right,
+            &clean_album,
+            cap_diff(22.0),
+            true,
+        );
         all_ok &= ok;
-        if !lines.is_empty() {
-            return FetchOutcome {
-                lines,
-                duration_secs: dur,
-                clean: true,
-            };
+        if let Some(out) = accept_or_stash(lines, dur) {
+            return out;
         }
 
         let q_artist_song = format!(
@@ -3039,15 +3200,19 @@ fn fetch_synced_lyrics_raw(
             url_encode_component(&right),
             url_encode_component(&left)
         );
-        let (lines, dur, ok) =
-            pick_best_from_search(http, &q_artist_song, duration_secs, &right, 22.0, true);
+        let (lines, dur, ok) = pick_best_from_search(
+            http,
+            &q_artist_song,
+            duration_secs,
+            &right,
+            &left,
+            &clean_album,
+            cap_diff(22.0),
+            true,
+        );
         all_ok &= ok;
-        if !lines.is_empty() {
-            return FetchOutcome {
-                lines,
-                duration_secs: dur,
-                clean: true,
-            };
+        if let Some(out) = accept_or_stash(lines, dur) {
+            return out;
         }
 
         if cancelled() {
@@ -3060,22 +3225,29 @@ fn fetch_synced_lyrics_raw(
         let (records, ok) = fetch_search_records(http, &q_pair);
         all_ok &= ok;
         if let Some(recs) = records {
-            let (lines, dur) = pick_best_from_records(&recs, duration_secs, &left, 16.0, true);
-            if !lines.is_empty() {
-                return FetchOutcome {
-                    lines,
-                    duration_secs: dur,
-                    clean: true,
-                };
+            let (lines, dur) = pick_best_from_records(
+                &recs,
+                duration_secs,
+                &left,
+                &right,
+                &clean_album,
+                cap_diff(16.0),
+                true,
+            );
+            if let Some(out) = accept_or_stash(lines, dur) {
+                return out;
             }
-            let (lines_r, dur_r) =
-                pick_best_from_records(&recs, duration_secs, &right, 16.0, true);
-            if !lines_r.is_empty() {
-                return FetchOutcome {
-                    lines: lines_r,
-                    duration_secs: dur_r,
-                    clean: true,
-                };
+            let (lines_r, dur_r) = pick_best_from_records(
+                &recs,
+                duration_secs,
+                &right,
+                &left,
+                &clean_album,
+                cap_diff(16.0),
+                true,
+            );
+            if let Some(out) = accept_or_stash(lines_r, dur_r) {
+                return out;
             }
         }
     }
@@ -3090,15 +3262,19 @@ fn fetch_synced_lyrics_raw(
             "/api/search?q={}",
             url_encode_component(&format!("{clean_title} {clean_artist}"))
         );
-        let (lines, dur, ok) =
-            pick_best_from_search(http, &broad_q, duration_secs, &clean_title, 18.0, true);
+        let (lines, dur, ok) = pick_best_from_search(
+            http,
+            &broad_q,
+            duration_secs,
+            &clean_title,
+            &clean_artist,
+            &clean_album,
+            cap_diff(18.0),
+            true,
+        );
         all_ok &= ok;
-        if !lines.is_empty() {
-            return FetchOutcome {
-                lines,
-                duration_secs: dur,
-                clean: true,
-            };
+        if let Some(out) = accept_or_stash(lines, dur) {
+            return out;
         }
     }
 
@@ -3106,15 +3282,19 @@ fn fetch_synced_lyrics_raw(
     // and 90-second Apple Music previews NEVER false-match!)
     if duration_secs >= 45.0 {
         let title_q = format!("/api/search?q={}", url_encode_component(&clean_title));
-        let (lines, dur, ok) =
-            pick_best_from_search(http, &title_q, duration_secs, &clean_title, 12.0, true);
+        let (lines, dur, ok) = pick_best_from_search(
+            http,
+            &title_q,
+            duration_secs,
+            &clean_title,
+            &clean_artist,
+            &clean_album,
+            cap_diff(12.0),
+            true,
+        );
         all_ok &= ok;
-        if !lines.is_empty() {
-            return FetchOutcome {
-                lines,
-                duration_secs: dur,
-                clean: true,
-            };
+        if let Some(out) = accept_or_stash(lines, dur) {
+            return out;
         }
     }
 
@@ -3166,6 +3346,14 @@ fn fetch_synced_lyrics_raw(
                 clean: true,
             };
         }
+    }
+
+    if let Some((lines, dur)) = loose_fallback {
+        return FetchOutcome {
+            lines,
+            duration_secs: dur,
+            clean: true,
+        };
     }
 
     FetchOutcome {
@@ -3237,17 +3425,68 @@ fn fetch_search_records(
     }
 }
 
+fn lrc_has_valid_timing(lines: &[LyricLine], duration_secs: f64) -> bool {
+    let mut sung_count = 0usize;
+    let mut min_t = f64::INFINITY;
+    let mut max_t = f64::NEG_INFINITY;
+    for l in lines {
+        if !l.text.is_empty() {
+            sung_count += 1;
+            min_t = min_t.min(l.time_secs);
+            max_t = max_t.max(l.time_secs);
+        }
+    }
+    if sung_count == 0 {
+        return false;
+    }
+    if duration_secs >= 45.0 && sung_count < 2 {
+        return false;
+    }
+    if sung_count >= 2 && (max_t - min_t) < 0.01 {
+        return false;
+    }
+    true
+}
+
+fn artist_name_matches(rec_artist: &str, expected_artist: &str) -> bool {
+    let rw_s = norm_words(rec_artist);
+    let ew_s = norm_words(expected_artist);
+    let rw: Vec<&str> = rw_s.split_whitespace().collect();
+    let ew: Vec<&str> = ew_s.split_whitespace().collect();
+    if rw.is_empty() || ew.is_empty() {
+        return false;
+    }
+    if rw == ew {
+        return true;
+    }
+    let overlap = ew.iter().filter(|w| rw.contains(w)).count();
+    let min_len = rw.len().min(ew.len());
+    overlap == min_len || overlap * 2 >= min_len.max(1)
+}
+
+fn album_name_matches(rec_album: &str, expected_album: &str) -> bool {
+    let ra = lrclib_norm(rec_album);
+    let ea = lrclib_norm(expected_album);
+    if ra.len() < 4 || ea.len() < 4 {
+        return false;
+    }
+    ra == ea || ra.contains(&ea) || ea.contains(&ra)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pick_best_from_records(
     records: &[LrcLibRecord],
     duration_secs: f64,
     expected_title: &str,
+    expected_artist: &str,
+    expected_album: &str,
     max_dur_diff: f64,
     require_title_match: bool,
 ) -> (Vec<LyricLine>, Option<f64>) {
     let song_dur_opt = (duration_secs >= 15.0).then_some(duration_secs);
     let mut best_lines: Vec<LyricLine> = Vec::new();
     let mut best_dur: Option<f64> = None;
-    let mut best_diff = f64::INFINITY;
+    let mut best_score = f64::INFINITY;
     for rec in records {
         if rec.instrumental {
             continue;
@@ -3255,39 +3494,54 @@ fn pick_best_from_records(
         let Some(ref lrc) = rec.synced_lyrics else {
             continue;
         };
-        if require_title_match {
-            let rec_title = rec.track_name.as_deref().unwrap_or("");
-            let rec_artist = rec.artist_name.as_deref().unwrap_or("");
-            if !track_title_matches(rec_title, expected_title, rec_artist) {
-                continue;
-            }
-        }
-        let parsed = parse_lrc_with_duration(lrc, rec.duration.or(song_dur_opt));
-        if parsed.is_empty() {
+        let rec_title = rec.track_name.as_deref().unwrap_or("");
+        let rec_artist = rec.artist_name.as_deref().unwrap_or("");
+        let rec_album = rec.album_name.as_deref().unwrap_or("");
+        if require_title_match && !track_title_matches(rec_title, expected_title, rec_artist) {
             continue;
         }
-        if duration_secs >= 15.0 {
-            let diff = rec
+        let parsed = parse_lrc_with_duration(lrc, rec.duration.or(song_dur_opt));
+        if !lrc_has_valid_timing(&parsed, duration_secs) {
+            continue;
+        }
+        let diff = if duration_secs >= 15.0 {
+            let d = rec
                 .duration
                 .map(|d| (d - duration_secs).abs())
                 .unwrap_or(999.0);
-            if diff <= max_dur_diff && diff < best_diff {
-                best_diff = diff;
-                best_lines = parsed;
-                best_dur = rec.duration;
+            if d > max_dur_diff {
+                continue;
             }
+            d
         } else {
-            return (parsed, rec.duration);
+            0.0
+        };
+        let mut score = diff;
+        if !expected_artist.is_empty() && !artist_name_matches(rec_artist, expected_artist) {
+            score += 8.0;
+        }
+        if !expected_album.is_empty() && album_name_matches(rec_album, expected_album) {
+            score -= 1.2;
+        }
+        let sung_count = parsed.iter().filter(|l| !l.text.is_empty()).count();
+        score -= (sung_count.min(60) as f64) * 0.005;
+        if score < best_score {
+            best_score = score;
+            best_lines = parsed;
+            best_dur = rec.duration;
         }
     }
     (best_lines, best_dur)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_best_from_search(
     http: &mut WinHttpClient,
     path_and_query: &str,
     duration_secs: f64,
     expected_title: &str,
+    expected_artist: &str,
+    expected_album: &str,
     max_dur_diff: f64,
     require_title_match: bool,
 ) -> (Vec<LyricLine>, Option<f64>, bool) {
@@ -3299,6 +3553,8 @@ fn pick_best_from_search(
         &records,
         duration_secs,
         expected_title,
+        expected_artist,
+        expected_album,
         max_dur_diff,
         require_title_match,
     );
@@ -3685,6 +3941,7 @@ mod tests {
             LrcLibRecord {
                 track_name: Some("After Dark".into()),
                 artist_name: Some("Mr.Kitty".into()),
+                album_name: None,
                 synced_lyrics: Some("[00:10.00]I see you\n[00:20.00]You see me".into()),
                 duration: Some(259.0),
                 instrumental: false,
@@ -3692,6 +3949,7 @@ mod tests {
             LrcLibRecord {
                 track_name: Some("After Dark".into()),
                 artist_name: Some("Mr.Kitty".into()),
+                album_name: None,
                 synced_lyrics: Some("[00:10.00]I see you\n[00:20.00]You see me".into()),
                 duration: Some(259.5),
                 instrumental: false,
@@ -3699,6 +3957,7 @@ mod tests {
             LrcLibRecord {
                 track_name: Some("After Dark".into()),
                 artist_name: Some("Mr.Kitty".into()),
+                album_name: None,
                 synced_lyrics: Some("[00:05.00]Wrong cut".into()),
                 duration: Some(180.0),
                 instrumental: false,
@@ -4149,5 +4408,78 @@ mod tests {
             "expected ~29.55s, got {:.3}s",
             out2.lines[0].time_secs
         );
+    }
+
+    #[test]
+    fn test_sync_drift_fixes_colon_ts_artist_album_ranking_and_mv_guard() {
+        let lrc = "[OFFSET:500]\n[01:23:45]Line one\n[01:23:75]Line two";
+        let lines = parse_lrc(lrc);
+        let sung: Vec<&LyricLine> = lines.iter().filter(|l| !l.text.is_empty()).collect();
+        assert_eq!(sung.len(), 2);
+        assert!((sung[0].time_secs - 82.95).abs() < 0.01);
+        assert!((sung[1].time_secs - 83.25).abs() < 0.01);
+
+        let recs = vec![
+            LrcLibRecord {
+                track_name: Some("Blue".into()),
+                artist_name: Some("Random Cover".into()),
+                album_name: Some("Covers".into()),
+                synced_lyrics: Some("[00:10.00]Cover\n[00:20.00]Cover2".into()),
+                duration: Some(210.0),
+                instrumental: false,
+            },
+            LrcLibRecord {
+                track_name: Some("Blue".into()),
+                artist_name: Some("Yung Kai".into()),
+                album_name: Some("Blue".into()),
+                synced_lyrics: Some("[00:00.00]Broken\n[00:00.00]Same ts".into()),
+                duration: Some(210.0),
+                instrumental: false,
+            },
+            LrcLibRecord {
+                track_name: Some("Blue".into()),
+                artist_name: Some("Yung Kai".into()),
+                album_name: Some("Blue (Single)".into()),
+                synced_lyrics: Some("[00:12.00]Your morning eyes\n[00:18.00]I could stare".into()),
+                duration: Some(211.0),
+                instrumental: false,
+            },
+        ];
+        let (picked, dur) = pick_best_from_records(&recs, 210.0, "Blue", "Yung Kai", "Blue", 10.0, true);
+        assert_eq!(dur, Some(211.0));
+        assert!(picked.iter().any(|l| l.text == "Your morning eyes"));
+
+        assert!(!should_attempt_mv_alignment(
+            "Blue",
+            "Blue - Yung Kai - Spotify",
+            None,
+            Some(210.0),
+            210.0,
+            190.0
+        ));
+        assert!(!should_attempt_mv_alignment(
+            "Blue",
+            "Google Chrome",
+            None,
+            Some(210.0),
+            210.0,
+            190.0
+        ));
+        assert!(should_attempt_mv_alignment(
+            "Blue (Official Music Video)",
+            "Google Chrome",
+            None,
+            Some(210.0),
+            230.0,
+            190.0
+        ));
+        assert!(should_attempt_mv_alignment(
+            "Blue",
+            "YouTube",
+            Some("dQw4w9WgXcQ"),
+            Some(210.0),
+            210.0,
+            190.0
+        ));
     }
 }

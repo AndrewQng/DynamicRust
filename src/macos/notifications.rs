@@ -39,7 +39,12 @@ pub struct BrowserTabHint {
 }
 
 pub fn activate_notification_target(_target_hwnd: isize, app_match_hint: &str) {
-    focus_macos_app(app_match_hint);
+    let primary = app_match_hint
+        .split('|')
+        .next()
+        .unwrap_or(app_match_hint)
+        .trim();
+    focus_macos_app(primary);
 }
 
 pub fn activate_media_target(

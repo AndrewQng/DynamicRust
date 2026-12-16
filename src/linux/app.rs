@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 enum AppEvent {
     MediaUpdated,
     LyricsUpdated,
+    SearchUpdated,
+    WeatherUpdated,
     VolumeUpdated(bool),
     AudioDevicesUpdated,
     StatsUpdated,
@@ -155,6 +157,8 @@ struct CoreRuntime {
     perf: PerfState,
     media_ctrl: MediaController,
     lyrics_ctrl: LyricsController,
+    search_ctrl: crate::search::MusicSearchController,
+    weather_ctrl: crate::widgets::WeatherController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     audio_cmd: AudioCommander,
@@ -207,6 +211,12 @@ impl CoreRuntime {
         let lyrics_ctrl = lyrics::start_lyrics_service(make_wake(ev_tx.clone(), || {
             AppEvent::LyricsUpdated
         }));
+        let search_ctrl = crate::search::start_search_service(make_wake(ev_tx.clone(), || {
+            AppEvent::SearchUpdated
+        }));
+        let weather_ctrl = crate::widgets::start_weather_service(make_wake(ev_tx.clone(), || {
+            AppEvent::WeatherUpdated
+        }));
         let notif_ctrl = notifications::start_notification_service(
             make_wake(ev_tx.clone(), || AppEvent::NotifUpdated),
             cfg.show_notifications,
@@ -251,6 +261,7 @@ impl CoreRuntime {
         }));
 
         let mut ui = UiState::new(cfg.clone(), hw);
+        ui.playlist = crate::search::load_playlist();
         let (expand_up, align) = anchor_for_config(&cfg);
         ui.set_anchor(expand_up, align);
 
@@ -259,6 +270,8 @@ impl CoreRuntime {
             perf,
             media_ctrl,
             lyrics_ctrl,
+            search_ctrl,
+            weather_ctrl,
             notif_ctrl,
             sys_ctrl,
             audio_cmd,
@@ -295,6 +308,11 @@ impl CoreRuntime {
                             self.ui.art_id = 0;
                         }
                         self.ui.on_media_update(info);
+                        if let Some(bs) = crate::browser_bridge::live_state() {
+                            self.ui.on_bridge_queue_update(bs.source, bs.queue);
+                        } else {
+                            self.ui.on_bridge_queue_update(String::new(), Vec::new());
+                        }
                         self.sync_lyrics_request();
                     }
                 }
@@ -303,6 +321,24 @@ impl CoreRuntime {
                         let data = lyr.clone();
                         drop(lyr);
                         self.ui.on_lyrics_update(data);
+                    }
+                }
+                AppEvent::SearchUpdated => {
+                    let snap = self.search_ctrl.latest.lock().ok().map(|g| g.clone());
+                    if let Some(snap) = snap {
+                        if crate::search::should_apply_search_result(
+                            self.search_ctrl.generation.load(Ordering::Acquire),
+                            snap.generation,
+                        ) {
+                            self.ui.on_search_update(snap);
+                        }
+                    }
+                }
+                AppEvent::WeatherUpdated => {
+                    if let Ok(wx) = self.weather_ctrl.latest.lock() {
+                        let data = wx.clone();
+                        drop(wx);
+                        self.ui.on_weather_update(data);
                     }
                 }
                 AppEvent::VolumeUpdated(silent) => {
@@ -401,12 +437,36 @@ impl CoreRuntime {
                 .map(|h| h.tab_title.as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&self.ui.media.app_name);
+            let bridge_vid = if self
+                .ui
+                .media
+                .browser_tab_hint
+                .as_ref()
+                .and_then(|h| h.video_id.as_deref())
+                .is_none()
+            {
+                let app_low = self.ui.media.app_name.to_ascii_lowercase();
+                let is_web_or_yt = app_low.contains("youtube")
+                    || ["chrome", "chromium", "edge", "brave", "firefox", "opera", "vivaldi", "zen"]
+                        .iter()
+                        .any(|b| app_low.contains(b));
+                if is_web_or_yt {
+                    crate::browser_bridge::live_state()
+                        .filter(|st| st.source == "youtube" || st.source == "ytmusic")
+                        .and_then(|st| st.video_id)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let video_id = self
                 .ui
                 .media
                 .browser_tab_hint
                 .as_ref()
-                .and_then(|h| h.video_id.as_deref());
+                .and_then(|h| h.video_id.as_deref())
+                .or(bridge_vid.as_deref());
             self.lyrics_ctrl.request(
                 &self.ui.media.title,
                 &self.ui.media.artist,
@@ -555,6 +615,50 @@ impl CoreRuntime {
                         self.media_ctrl.send(MediaCommand::Pause);
                     }
                     crate::audio::play_focus_complete_chime();
+                }
+                UiEffect::SearchMusic { query, target } => {
+                    if query.trim().is_empty() {
+                        self.search_ctrl.clear();
+                        self.ui.search_loading = false;
+                        self.ui.search_results.clear();
+                    } else {
+                        self.search_ctrl.search(&query, target);
+                    }
+                }
+                UiEffect::LaunchTrack { track, target } => {
+                    let act = crate::search::build_launch_action(&track, target);
+                    crate::search::launch_action_os(&act);
+                }
+                UiEffect::SavePlaylist => {
+                    crate::search::save_playlist(&self.ui.playlist);
+                }
+                UiEffect::PlayBridgeQueueItem {
+                    index,
+                    video_id,
+                    source,
+                } => {
+                    let sent =
+                        crate::browser_bridge::send_play_queue_item(index, video_id.as_deref());
+                    if !sent {
+                        if let Some(vid) = video_id
+                            .as_deref()
+                            .filter(|v| crate::browser_bridge::is_valid_yt_video_id(v))
+                        {
+                            let is_ytm = source == "ytmusic";
+                            let url = if is_ytm {
+                                format!("https://music.youtube.com/watch?v={vid}")
+                            } else {
+                                format!("https://www.youtube.com/watch?v={vid}")
+                            };
+                            crate::search::launch_action_os(
+                                &crate::search::LaunchAction::BrowserUrl { url, is_ytm },
+                            );
+                        }
+                    }
+                }
+                UiEffect::RefreshWeather { force } => {
+                    self.weather_ctrl
+                        .request_refresh(&self.ui.config.weather_city, force);
                 }
                 UiEffect::PasteFocusedField
                 | UiEffect::CopyText(_)
@@ -1967,6 +2071,8 @@ mod x11_backend {
 
         let mut last_frame = Instant::now();
         let mut last_cap = core.ui.capsule_rect;
+        let mut last_hit_cap = core.ui.hover_hit_rect();
+        let mut last_strip_poll = Instant::now();
         let mut was_visible = true;
         let mut was_input_enabled = true;
         let mut drag_armed = false;
@@ -2095,9 +2201,39 @@ mod x11_backend {
                 }
             }
 
+            let strip_poll_ms = if core.ui.ctrl_passthrough { 50 } else { 150 };
+            if core.ui.is_auto_hide_tab_strip_mode()
+                && !core.ui.expand_up
+                && !drag_active
+                && last_strip_poll.elapsed().as_millis() >= strip_poll_ms as u128
+            {
+                last_strip_poll = Instant::now();
+                if let Ok(cookie) = conn.query_pointer(root) {
+                    if let Ok(rep) = cookie.reply() {
+                        let rx = rep.root_x as i32;
+                        let ry = rep.root_y as i32;
+                        let on_mon = rx >= 0
+                            && rx < screen.width_in_pixels as i32
+                            && ry >= 0
+                            && ry < screen.height_in_pixels as i32;
+                        let lx = (rx - win_x) as f32;
+                        let ly = (ry - win_y) as f32;
+                        let cap_rect = core.ui.capsule_rect;
+                        let in_capsule = lx >= cap_rect.x - 2.0
+                            && lx <= cap_rect.x + cap_rect.w + 2.0
+                            && ly >= cap_rect.y - 2.0
+                            && ly <= cap_rect.y + cap_rect.h + 2.0;
+                        core.ui.update_top_strip_cursor(on_mon, ry as f32, in_capsule);
+                    }
+                }
+            }
+
             let (rendered, mut timeout_ms) = core.step(&mut renderer, &mut last_frame);
-            if core.ui.ctrl_passthrough {
-                timeout_ms = if timeout_ms < 0 { 50 } else { timeout_ms.min(50) };
+            if core.ui.ctrl_passthrough
+                || (core.ui.is_auto_hide_tab_strip_mode() && !core.ui.expand_up)
+            {
+                let cap_ms = if core.ui.ctrl_passthrough { 50 } else { 150 };
+                timeout_ms = if timeout_ms < 0 { cap_ms } else { timeout_ms.min(cap_ms) };
             }
             if core.idle_trim_triggered {
                 core.idle_trim_triggered = false;
@@ -2106,13 +2242,18 @@ mod x11_backend {
             }
 
             let cap = core.ui.capsule_rect;
+            let hit_cap = core.ui.hover_hit_rect();
             let input_enabled = !core.ui.ctrl_passthrough;
             let cap_changed = was_visible != core.visible
                 || was_input_enabled != input_enabled
                 || (cap.x - last_cap.x).abs() > 0.5
                 || (cap.y - last_cap.y).abs() > 0.5
                 || (cap.w - last_cap.w).abs() > 0.5
-                || (cap.h - last_cap.h).abs() > 0.5;
+                || (cap.h - last_cap.h).abs() > 0.5
+                || (hit_cap.x - last_hit_cap.x).abs() > 0.5
+                || (hit_cap.y - last_hit_cap.y).abs() > 0.5
+                || (hit_cap.w - last_hit_cap.w).abs() > 0.5
+                || (hit_cap.h - last_hit_cap.h).abs() > 0.5;
 
             if rendered || cap_changed {
                 if !core.visible {
@@ -2153,10 +2294,11 @@ mod x11_backend {
                     update_xshape_input(
                         &conn,
                         win,
-                        core.ui.hover_hit_rect(),
+                        hit_cap,
                         core.visible && input_enabled,
                     );
                     last_cap = cap;
+                    last_hit_cap = hit_cap;
                     was_visible = core.visible;
                     was_input_enabled = input_enabled;
                 }

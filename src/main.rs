@@ -27,6 +27,7 @@ mod notifications;
 mod perf;
 #[cfg_attr(any(target_os = "linux", target_os = "macos"), path = "linux/renderer.rs")]
 mod renderer;
+mod search;
 mod spotify_auth;
 #[cfg_attr(target_os = "linux", path = "linux/system.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/system.rs")]
@@ -36,6 +37,7 @@ mod system;
 mod tray;
 mod ui;
 mod zodiac;
+mod widgets;
 
 #[cfg(target_os = "windows")]
 mod win_app;

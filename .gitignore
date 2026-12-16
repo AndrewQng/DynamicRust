@@ -20,3 +20,4 @@ Thumbs.db
 .idea/
 node_modules/
 /docs/zodiac
+browser-extension/bridge_token.txt

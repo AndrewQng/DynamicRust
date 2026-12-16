@@ -10,7 +10,10 @@ use crate::system::SystemStats;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const CANVAS_W: f32 = 640.0;
-pub const CANVAS_H: f32 = 460.0;
+#[cfg(target_os = "windows")]
+pub const CANVAS_H: f32 = 640.0;
+#[cfg(not(target_os = "windows"))]
+pub const CANVAS_H: f32 = 520.0;
 pub const BOTTOM_PAD: f32 = 5.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -45,12 +48,27 @@ pub enum SystemHudKind {
     FocusComplete,
 }
 
+#[derive(Clone, Debug)]
+pub struct NotifEntry {
+    pub banner: NotifBanner,
+    pub received_at: Instant,
+    pub read: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExpandedPanel {
     Media,
+    Widgets,
     Focus,
     Shelf,
     Perf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchTab {
+    Recent,
+    Playlist,
+    UpNext,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,6 +76,7 @@ pub enum FieldId {
     TargetFps,
     AnimSpeed,
     LyricsTransSpeed,
+    LyricsExpandedFontScale,
     LyricsOffset,
     LyricsBtOffset,
     FontScale,
@@ -70,6 +89,8 @@ pub enum FieldId {
     NotifDuration,
     IslandScale,
     SpotifyClientId,
+    MusicSearch,
+    WeatherCity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,6 +99,7 @@ pub enum SliderId {
     Volume,
     AnimSpeed,
     LyricsTransSpeed,
+    LyricsExpandedFontScale,
     LyricsOffset,
     LyricsBtOffset,
     FontScale,
@@ -122,6 +144,8 @@ pub enum WidgetAction {
     SetGlassPreset(&'static str),
     SetZodiac(&'static str),
     ToggleAmbientGlow,
+    ToggleTitleMarquee,
+    ToggleShowAppBadge,
     SetAccent(&'static str),
     SetDockPosition(&'static str),
     ToggleHoverOpen,
@@ -141,6 +165,7 @@ pub enum WidgetAction {
     SetIslandShape(&'static str),
     ToggleCtrlClickThrough,
     ToggleAutoHideEdge,
+    SetAutoHideEdgeMode(&'static str),
     ToggleKeepExpanded,
     ToggleMagneticSnap,
     ToggleSystemHuds,
@@ -150,7 +175,26 @@ pub enum WidgetAction {
     FocusReset,
     FocusSetMinutes(u32),
     FocusAdjustMinutes(i32),
-    ShelfOpenFile(usize),
+    CalendarPrevMonth,
+    CalendarNextMonth,
+    CalendarToday,
+    CalendarSelectDay(u32),
+    RefreshWeather,
+    ToggleWeatherFahrenheit,
+    ShelfPressFile(usize),
+    ToggleSearchPanel,
+    SelectSearchTab(SearchTab),
+    SetSearchTarget(crate::search::SearchTarget),
+    PlaySearchResult(usize),
+    QueueSearchResult(usize),
+    PlayRecentTrack(usize),
+    PlayPlaylistTrack(usize),
+    PlayBridgeQueueItem(usize),
+    RemovePlaylistTrack(usize),
+    MovePlaylistTrack(usize, i8),
+    TogglePlaylistShuffle,
+    TogglePlaylistLoop,
+    ClearPlaylist,
     ShelfDragFile(usize),
     ShelfRemoveFile(usize),
     ShelfClearAll,
@@ -162,6 +206,10 @@ pub enum WidgetAction {
     ToggleNotifications,
     OpenNotif,
     DismissNotif,
+    ToggleNotifCenter,
+    OpenNotifHistory(usize),
+    DismissNotifHistory(usize),
+    ClearNotifHistory,
     ToggleFullscreenHide,
     ToggleGhostMode,
     ToggleStartWithWindows,
@@ -210,6 +258,21 @@ pub enum UiEffect {
     SpotifyConnect,
     SpotifyDisconnect,
     FocusTimerCompleted,
+    SearchMusic {
+        query: String,
+        target: crate::search::SearchTarget,
+    },
+    LaunchTrack {
+        track: crate::search::SearchTrack,
+        target: crate::search::SearchTarget,
+    },
+    SavePlaylist,
+    PlayBridgeQueueItem {
+        index: usize,
+        video_id: Option<String>,
+        source: String,
+    },
+    RefreshWeather { force: bool },
 }
 
 #[derive(Default)]
@@ -263,6 +326,10 @@ pub struct UiState {
     pub volume_hud_until: Option<Instant>,
     pub active_notif: Option<NotifBanner>,
     pub notif_until: Option<Instant>,
+    pub notif_history: Vec<NotifEntry>,
+    pub notif_center_open: bool,
+    pub notif_scroll_y: f32,
+    pub notif_max_scroll: f32,
     pub idle_trim_at: Option<Instant>,
 
     // Animated spring values (logical px)
@@ -345,6 +412,7 @@ pub struct UiState {
     pub mouse_x: f32,
     pub mouse_y: f32,
     pub active_slider: Option<(SliderId, RectF, f32, f32)>,
+    pending_shelf_row: Option<(usize, f32, f32)>,
     pub focused_field: Option<FieldId>,
     pub edit_buffer: String,
     pub scroll_y: f32,
@@ -352,6 +420,26 @@ pub struct UiState {
     pub spotify_connected: bool,
     spotify_uri_copied_until: Option<Instant>,
     edge_reveal_until: Option<Instant>,
+    lyrics_stage_hold_until: Option<Instant>,
+    track_switch_hold_until: Option<Instant>,
+    pub top_strip_hovered: bool,
+    pub search_open: bool,
+    pub search_tab: SearchTab,
+    pub search_target: crate::search::SearchTarget,
+    pub search_query: String,
+    pub search_loading: bool,
+    search_debounce_at: Option<Instant>,
+    pub search_results: Vec<crate::search::SearchTrack>,
+    pub bridge_queue: Vec<crate::browser_bridge::BridgeQueueItem>,
+    pub bridge_queue_source: String,
+    pub queue_scroll_y: f32,
+    pub queue_max_scroll: f32,
+    pub recent_tracks: Vec<crate::search::SearchTrack>,
+    pub playlist: crate::search::PlaylistState,
+    pub weather: crate::widgets::WeatherInfo,
+    pub cal_year: i32,
+    pub cal_month: u32,
+    pub cal_selected: Option<(i32, u32, u32)>,
     pub spotify_liked_local: Option<bool>,
     was_spotify_track: bool,
     shuffle_local: Option<bool>,
@@ -407,6 +495,7 @@ impl UiState {
     pub fn new(config: AppConfig, hardware: HardwareProfile) -> Self {
         let init_expanded = config.keep_expanded;
         let focus_secs = config.focus_default_mins.clamp(1, 180) * 60;
+        let today = crate::widgets::today_local();
         let mut s = Self {
             config,
             hardware,
@@ -429,6 +518,10 @@ impl UiState {
             volume_hud_until: None,
             active_notif: None,
             notif_until: None,
+            notif_history: Vec::new(),
+            notif_center_open: false,
+            notif_scroll_y: 0.0,
+            notif_max_scroll: 0.0,
             idle_trim_at: None,
             cur_w: 170.0,
             cur_h: 38.0,
@@ -503,6 +596,7 @@ impl UiState {
             mouse_x: -100.0,
             mouse_y: -100.0,
             active_slider: None,
+            pending_shelf_row: None,
             focused_field: None,
             edit_buffer: String::new(),
             scroll_y: 0.0,
@@ -510,6 +604,26 @@ impl UiState {
             spotify_connected: crate::spotify_auth::is_connected(),
             spotify_uri_copied_until: None,
             edge_reveal_until: None,
+            lyrics_stage_hold_until: None,
+            track_switch_hold_until: None,
+            top_strip_hovered: false,
+            search_open: false,
+            search_tab: SearchTab::Recent,
+            search_target: crate::search::SearchTarget::Auto,
+            search_query: String::new(),
+            search_loading: false,
+            search_debounce_at: None,
+            search_results: Vec::new(),
+            bridge_queue: Vec::new(),
+            bridge_queue_source: String::new(),
+            queue_scroll_y: 0.0,
+            queue_max_scroll: 0.0,
+            recent_tracks: Vec::new(),
+            playlist: crate::search::PlaylistState::default(),
+            weather: crate::widgets::WeatherInfo::default(),
+            cal_year: today.year,
+            cal_month: today.month,
+            cal_selected: None,
             spotify_liked_local: None,
             was_spotify_track: false,
             shuffle_local: None,
@@ -559,6 +673,40 @@ impl UiState {
                     .is_some_and(|h| h.is_spotify_web))
     }
 
+    pub fn is_auto_hide_tab_strip_mode(&self) -> bool {
+        self.config.auto_hide_edge && self.config.auto_hide_edge_mode != "always"
+    }
+
+    pub fn update_top_strip_cursor(
+        &mut self,
+        on_same_monitor: bool,
+        y_from_top_dip: f32,
+        in_capsule: bool,
+    ) {
+        if !self.is_auto_hide_tab_strip_mode() || self.expand_up {
+            if self.top_strip_hovered {
+                self.top_strip_hovered = false;
+                self.dirty = true;
+            }
+            return;
+        }
+        const ENTER_DIP: f32 = 48.0;
+        const EXIT_DIP: f32 = 58.0;
+        let next = if !on_same_monitor || y_from_top_dip < 0.0 {
+            false
+        } else if self.top_strip_hovered {
+            y_from_top_dip <= EXIT_DIP
+        } else if self.expanded || self.settings_open || in_capsule {
+            false
+        } else {
+            y_from_top_dip <= ENTER_DIP
+        };
+        if self.top_strip_hovered != next {
+            self.top_strip_hovered = next;
+            self.dirty = true;
+        }
+    }
+
     /// True when "Auto-Hide at Top Edge" is active and the Island should tuck into a slim edge lip
     /// directly, skipping the compact pill until expanded or woken by a HUD/notification.
     pub fn is_edge_tucked(&self) -> bool {
@@ -569,6 +717,7 @@ impl UiState {
             && !self.show_vol_hud()
             && !self.show_system_hud()
             && !self.show_notif_banner()
+            && (self.config.auto_hide_edge_mode == "always" || self.top_strip_hovered)
     }
 
     /// Interactive hover hit-box: widens along the top monitor edge while tucked AND bridges the
@@ -576,6 +725,17 @@ impl UiState {
     /// into a dead zone and oscillates open/closed!
     pub fn hover_hit_rect(&self) -> RectF {
         if self.config.auto_hide_edge && !self.expand_up {
+            if self.config.auto_hide_edge_mode != "always" {
+                if self.top_strip_hovered && !self.expanded && !self.settings_open {
+                    return RectF {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.0,
+                        h: 0.0,
+                    };
+                }
+                return self.capsule_rect;
+            }
             let s = self.config.scale.clamp(0.85, 1.25);
             let edge_min_w = (160.0 * s).min(CANVAS_W);
             let cap = self.capsule_rect;
@@ -742,6 +902,23 @@ impl UiState {
     }
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn on_external_drag_hover(&mut self) {
+        if self.settings_open
+            || self.pending_shelf_row.is_some()
+            || (self.expanded && self.expanded_panel == ExpandedPanel::Shelf)
+        {
+            return;
+        }
+        self.hover_open_at = None;
+        self.collapse_at = None;
+        self.volume_hud_until = None;
+        self.expanded = true;
+        self.audio_picker_open = false;
+        self.expanded_panel = ExpandedPanel::Shelf;
+        self.dirty = true;
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn on_files_dropped(&mut self, paths: Vec<String>) -> Vec<UiEffect> {
         let mut valid_count = 0usize;
         let mut changed = false;
@@ -843,6 +1020,9 @@ impl UiState {
 
     pub fn set_anchor(&mut self, expand_up: bool, anchor_align: u8) {
         self.expand_up = expand_up;
+        if expand_up {
+            self.top_strip_hovered = false;
+        }
         self.anchor_align = anchor_align;
         self.cur_x = self.target_x(self.cur_w);
         self.capsule_rect = RectF {
@@ -881,13 +1061,49 @@ impl UiState {
                 .unwrap_or(false)
     }
 
+    pub fn unread_notif_count(&self) -> usize {
+        self.notif_history.iter().filter(|e| !e.read).count()
+    }
+
+    pub fn on_bridge_queue_update(
+        &mut self,
+        source: String,
+        queue: Vec<crate::browser_bridge::BridgeQueueItem>,
+    ) {
+        if self.bridge_queue == queue && self.bridge_queue_source == source {
+            return;
+        }
+        self.bridge_queue_source = source;
+        self.bridge_queue = queue;
+        if self.bridge_queue.is_empty() {
+            self.queue_scroll_y = 0.0;
+            self.queue_max_scroll = 0.0;
+        }
+        self.dirty = true;
+    }
+
     pub fn on_notification(&mut self, banner: NotifBanner) {
         if !self.config.show_notifications {
             return;
         }
+        let now = Instant::now();
+        self.notif_history.retain(|e| {
+            !(e.banner.app_name == banner.app_name
+                && e.banner.title == banner.title
+                && e.banner.body == banner.body)
+        });
+        self.notif_history.insert(
+            0,
+            NotifEntry {
+                banner: banner.clone(),
+                received_at: now,
+                read: self.notif_center_open,
+            },
+        );
+        self.notif_history.truncate(20);
         let dur_ms = self.config.notif_duration_ms.clamp(2000, 15000) as u64;
         self.active_notif = Some(banner);
-        self.notif_until = Some(Instant::now() + std::time::Duration::from_millis(dur_ms));
+        self.notif_until = Some(now + std::time::Duration::from_millis(dur_ms));
         self.dirty = true;
     }
 
@@ -932,6 +1148,16 @@ impl UiState {
             && !self.lyrics.lines.is_empty()
     }
 
+    pub fn should_show_expanded_lyrics_stage(&self) -> bool {
+        self.has_expanded_lyrics()
+            || (self.config.show_lyrics
+                && self.media.has_session
+                && !self.media.title.trim().is_empty()
+                && self
+                    .lyrics_stage_hold_until
+                    .is_some_and(|t| Instant::now() < t))
+    }
+
     pub fn on_lyrics_update(&mut self, lyrics: TrackLyrics) {
         if self.media.duration_secs <= 0.0 {
             if let Some(dur) = lyrics.duration_secs {
@@ -940,11 +1166,36 @@ impl UiState {
                 }
             }
         }
+        if lyrics.status != LyricStatus::Loading {
+            self.lyrics_stage_hold_until = None;
+        }
         self.lyrics = lyrics;
         self.sync_active_lyric(Instant::now(), 0.0);
         self.dirty = true;
     }
 
+    pub fn on_search_update(&mut self, snap: crate::search::SearchSnapshot) {
+        self.search_loading = snap.loading;
+        self.search_results = snap.results;
+        self.dirty = true;
+    }
+
+    fn record_recent_track(&mut self, track: crate::search::SearchTrack) {
+        if track.title.trim().is_empty() {
+            return;
+        }
+        let key = track.dedup_key();
+        self.recent_tracks.retain(|t| t.dedup_key() != key);
+        self.recent_tracks.insert(0, track);
+        if self.recent_tracks.len() > 8 {
+            self.recent_tracks.truncate(8);
+        }
+    }
+
+    pub fn on_weather_update(&mut self, weather: crate::widgets::WeatherInfo) {
+        self.weather = weather;
+        self.dirty = true;
+    }
     fn lyric_fallback_text(&self) -> String {
         let title = self.media.title.trim();
         format!("\u{266A}  {title}")
@@ -1036,6 +1287,15 @@ impl UiState {
         }
     }
 
+    fn expanded_lyrics_stage_h(&self, scale: f32) -> f32 {
+        let mul = self.config.lyrics_expanded_font_scale.clamp(0.80, 1.80);
+        (124.0 * scale * (1.0 + (mul - 1.0).max(0.0) * 0.55)).round()
+    }
+
+    fn expanded_lyrics_extra_h(&self, scale: f32) -> f32 {
+        self.expanded_lyrics_stage_h(scale) + 8.0 * scale
+    }
+
     pub fn target_size(&self) -> (f32, f32, f32) {
         let scale = self.config.scale.clamp(0.85, 1.25);
         let (w, h, r) = if self.show_studio() {
@@ -1044,6 +1304,7 @@ impl UiState {
         } else if self.show_now_playing() {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
+                ExpandedPanel::Widgets => 214.0 * scale,
                 ExpandedPanel::Focus => 186.0 * scale,
                 ExpandedPanel::Perf => 152.0 * scale,
                 ExpandedPanel::Shelf => {
@@ -1055,8 +1316,8 @@ impl UiState {
                     }
                 }
                 ExpandedPanel::Media => {
-                    let lyrics_extra = if self.has_expanded_lyrics() {
-                        132.0 * scale
+                    let lyrics_extra = if self.should_show_expanded_lyrics_stage() {
+                        self.expanded_lyrics_extra_h(scale)
                     } else {
                         0.0
                     };
@@ -1064,6 +1325,20 @@ impl UiState {
                     let picker_extra = if self.audio_picker_open {
                         let count = self.audio_devices.len().clamp(1, 5) as f32;
                         34.0 + count * 34.0 + 10.0
+                    } else if self.notif_center_open {
+                        let rows = self.notif_history.len().clamp(1, 5) as f32;
+                        34.0 + rows * 40.0 + 8.0
+                    } else if self.search_open {
+                        let rows = if !self.search_query.trim().is_empty() {
+                            self.search_results.len().clamp(1, 5)
+                        } else if self.search_tab == SearchTab::UpNext {
+                            self.bridge_queue.len().clamp(1, 6)
+                        } else if self.search_tab == SearchTab::Playlist {
+                            self.playlist.items.len().clamp(1, 5)
+                        } else {
+                            self.recent_tracks.len().clamp(1, 5)
+                        } as f32;
+                        72.0 + rows * 26.0
                     } else {
                         0.0
                     };
@@ -1198,10 +1473,10 @@ impl UiState {
     pub fn is_spring_moving(&self) -> bool {
         let (tw, th, tr) = self.target_size();
         let tx = self.target_x(tw);
-        (self.cur_w - tw).abs() > 0.35
-            || (self.cur_h - th).abs() > 0.35
-            || (self.cur_r - tr).abs() > 0.25
-            || (self.cur_x - tx).abs() > 0.35
+        (self.cur_w - tw).abs() > 0.15
+            || (self.cur_h - th).abs() > 0.15
+            || (self.cur_r - tr).abs() > 0.12
+            || (self.cur_x - tx).abs() > 0.15
             || self.vel_w.abs() > 4.0
             || self.vel_h.abs() > 4.0
             || self.vel_r.abs() > 4.0
@@ -1249,11 +1524,12 @@ impl UiState {
                 && self.has_expanded_lyrics()
                 && self.lyric_anim < 0.999);
 
-        let title_marquee_active = (self.show_now_playing()
-            && self.expanded_panel == ExpandedPanel::Media
-            && self.media.is_playing
-            && self.title_has_overflow)
-            || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5);
+        let title_marquee_active = self.config.title_marquee
+            && ((self.show_now_playing()
+                && self.expanded_panel == ExpandedPanel::Media
+                && self.media.is_playing
+                && self.title_has_overflow)
+                || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5));
 
         self.is_spring_moving()
             || eq_active
@@ -1280,6 +1556,8 @@ impl UiState {
         consider(self.hover_open_at);
         consider(self.collapse_at);
         consider(self.edge_reveal_until);
+        consider(self.lyrics_stage_hold_until);
+        consider(self.track_switch_hold_until);
         consider(self.volume_hud_until);
         consider(self.system_hud.as_ref().map(|(_, t)| *t));
         if self.focus_running {
@@ -1289,6 +1567,7 @@ impl UiState {
             consider(self.notif_until);
         }
         consider(self.idle_trim_at);
+        consider(self.search_debounce_at);
 
         // Schedule exact zero-CPU wakeup for the next synced lyric sentence (or marquee start)!
         if !self.expanded && self.is_lyric_pill_active() {
@@ -1461,6 +1740,20 @@ impl UiState {
         }
 
         // Hover-to-open timer
+        if let Some(deb_at) = self.search_debounce_at {
+            if now >= deb_at {
+                self.search_debounce_at = None;
+                let q = self.search_query.trim().to_string();
+                if !q.is_empty() {
+                    self.search_loading = true;
+                    effects.push(UiEffect::SearchMusic {
+                        query: q,
+                        target: self.search_target,
+                    });
+                    self.dirty = true;
+                }
+            }
+        }
         if let Some(open_at) = self.hover_open_at {
             if now >= open_at {
                 self.hover_open_at = None;
@@ -1477,12 +1770,15 @@ impl UiState {
             if now >= col_at {
                 self.collapse_at = None;
                 if !self.hovered
-                    && !self.settings_open
                     && !self.config.keep_expanded
                     && self.active_slider.is_none()
+                    && self.focused_field.is_none()
                 {
                     self.expanded = false;
+                    self.settings_open = false;
                     self.audio_picker_open = false;
+                    self.notif_center_open = false;
+                    self.search_open = false;
                     self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
                     self.dirty = true;
                 }
@@ -1568,7 +1864,9 @@ impl UiState {
         self.sync_active_lyric(now, dt);
 
         // Ping-pong marquee clock for long song titles/artists (Now Playing or fallback lyric pill)
-        if self.show_now_playing() || (self.is_lyric_pill_active() && !self.lyric_is_real) {
+        if self.config.title_marquee
+            && (self.show_now_playing() || (self.is_lyric_pill_active() && !self.lyric_is_real))
+        {
             self.title_marquee_secs = (self.title_marquee_secs + dt) % 3600.0;
         } else {
             self.title_marquee_secs = 0.0;
@@ -1625,15 +1923,18 @@ impl UiState {
         } else {
             let speed_mul = self.config.animation_speed.clamp(0.3, 2.0);
             let expanding = tw > self.cur_w + 1.0 || th > self.cur_h + 1.0;
-            let (omega, zeta) = if expanding {
+            let (omega, zeta) = if self.expanded && self.cur_h > 90.0 {
+                // Smooth critically-damped morph while already expanded (lyrics / drawer transitions)
+                (14.0 * speed_mul, 0.96)
+            } else if expanding {
                 (14.5 * speed_mul, 0.86)
             } else {
                 (16.5 * speed_mul, 0.96)
             };
-            step_spring(&mut self.cur_w, &mut self.vel_w, tw, omega, zeta, dt, 0.35);
-            step_spring(&mut self.cur_h, &mut self.vel_h, th, omega, zeta, dt, 0.35);
-            step_spring(&mut self.cur_r, &mut self.vel_r, tr, omega, zeta, dt, 0.25);
-            step_spring(&mut self.cur_x, &mut self.vel_x, tx, omega, zeta, dt, 0.35);
+            step_spring(&mut self.cur_w, &mut self.vel_w, tw, omega, zeta, dt, 0.15);
+            step_spring(&mut self.cur_h, &mut self.vel_h, th, omega, zeta, dt, 0.15);
+            step_spring(&mut self.cur_r, &mut self.vel_r, tr, omega, zeta, dt, 0.12);
+            step_spring(&mut self.cur_x, &mut self.vel_x, tx, omega, zeta, dt, 0.15);
             self.cur_w = self.cur_w.max(1.0);
             self.cur_h = self.cur_h.max(1.0);
             self.cur_r = self.cur_r.max(0.0);
@@ -1672,12 +1973,48 @@ impl UiState {
         self.dirty = true;
     }
 
+    fn maybe_auto_collapse_on_leave(&mut self, now: Instant) {
+        if self.hovered
+            || !self.expanded
+            || self.config.keep_expanded
+            || self.active_slider.is_some()
+            || self.focused_field.is_some()
+        {
+            return;
+        }
+        let hold_until = self.track_switch_hold_until.filter(|&u| now < u);
+        if hold_until.is_none() {
+            self.track_switch_hold_until = None;
+        }
+        if self.config.instant_collapse {
+            if let Some(until) = hold_until {
+                self.collapse_at = Some(until);
+            } else {
+                self.expanded = false;
+                self.settings_open = false;
+                self.audio_picker_open = false;
+                self.notif_center_open = false;
+                self.collapse_at = None;
+                self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
+            }
+            self.dirty = true;
+        } else if self.config.auto_collapse_ms > 0 {
+            let normal =
+                now + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64);
+            self.collapse_at = Some(match hold_until {
+                Some(until) => normal.max(until),
+                None => normal,
+            });
+            self.dirty = true;
+        }
+    }
+
     pub fn on_hover_leave(&mut self) {
         self.hovered = false;
         self.hover_open_at = None;
+        self.pending_shelf_row = None;
 
-        // While Settings Studio is open, NEVER auto-collapse on cursor leave!
-        if self.settings_open || self.active_slider.is_some() {
+        if self.active_slider.is_some() || self.focused_field.is_some() {
             return;
         }
 
@@ -1687,20 +2024,7 @@ impl UiState {
             self.dirty = true;
         }
 
-        if self.expanded && !self.config.keep_expanded {
-            if self.config.instant_collapse {
-                // Instant 0ms collapse the exact moment cursor exits Dynamic Island border!
-                self.expanded = false;
-                self.audio_picker_open = false;
-                self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
-            } else if self.config.auto_collapse_ms > 0 {
-                self.collapse_at = Some(
-                    Instant::now()
-                        + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64),
-                );
-            }
-            self.dirty = true;
-        }
+        self.maybe_auto_collapse_on_leave(Instant::now());
         if self.config.auto_hide_edge && !self.expand_up {
             // Tuck straight back to the top-edge lip without lingering on any compact pill
             self.edge_reveal_until = None;
@@ -1779,6 +2103,37 @@ impl UiState {
             self.smtc_anchor = None;
         }
         if track_changed {
+            if self.expanded
+                && self.config.show_lyrics
+                && (self.has_expanded_lyrics() || self.lyrics_stage_hold_until.is_some())
+            {
+                self.lyrics_stage_hold_until =
+                    Some(now + std::time::Duration::from_millis(2400));
+            }
+            if self.media.has_session && !self.media.title.trim().is_empty() {
+                let prev_src = if self.media.app_name.eq_ignore_ascii_case("Spotify")
+                    || self.media.browser_tab_hint.as_ref().is_some_and(|h| h.is_spotify_web)
+                {
+                    crate::search::SearchTarget::Spotify
+                } else if self.media.browser_tab_hint.as_ref().and_then(|h| h.video_id.as_ref()).is_some() {
+                    crate::search::SearchTarget::YouTubeMusic
+                } else {
+                    crate::search::SearchTarget::Auto
+                };
+                let prev_track = crate::search::SearchTrack {
+                    title: self.media.title.trim().to_string(),
+                    artist: self.media.artist.trim().to_string(),
+                    duration_secs: self.media.duration_secs.max(0.0).round() as u32,
+                    source: prev_src,
+                    spotify_id: None,
+                    yt_video_id: self
+                        .media
+                        .browser_tab_hint
+                        .as_ref()
+                        .and_then(|h| h.video_id.clone()),
+                };
+                self.record_recent_track(prev_track);
+            }
             self.spotify_liked_local = None;
             self.was_spotify_track = false;
             self.shuffle_local = None;
@@ -1833,6 +2188,13 @@ impl UiState {
         if let Some((sid, rect, min, max)) = self.active_slider {
             self.apply_slider_pos(sid, rect, min, max, x, &mut effects, false);
             self.dirty = true;
+        } else if let Some((idx, sx, sy)) = self.pending_shelf_row {
+            if (x - sx).hypot(y - sy) >= 5.0 {
+                self.pending_shelf_row = None;
+                if let Some(p) = self.config.pinned_files.get(idx).cloned() {
+                    effects.push(UiEffect::StartFileDragOut(p));
+                }
+            }
         } else if self.expanded {
             let next_hov = self
                 .widgets
@@ -1876,11 +2238,39 @@ impl UiState {
 
         if let Some((rect, action)) = clicked_widget {
             match action {
-                WidgetAction::MediaPrev => effects.push(UiEffect::MediaCmd(MediaCommand::Previous)),
-                WidgetAction::MediaToggle => {
-                    effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay))
+                WidgetAction::MediaPrev => {
+                    self.track_switch_hold_until =
+                        Some(Instant::now() + std::time::Duration::from_millis(900));
+                    if self.should_show_expanded_lyrics_stage() {
+                        self.lyrics_stage_hold_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(2400));
+                    }
+                    effects.push(UiEffect::MediaCmd(MediaCommand::Previous));
                 }
-                WidgetAction::MediaNext => effects.push(UiEffect::MediaCmd(MediaCommand::Next)),
+                WidgetAction::MediaToggle => {
+                    effects.push(UiEffect::MediaCmd(MediaCommand::TogglePlay));
+                }
+                WidgetAction::MediaNext => {
+                    self.track_switch_hold_until =
+                        Some(Instant::now() + std::time::Duration::from_millis(900));
+                    if self.should_show_expanded_lyrics_stage() {
+                        self.lyrics_stage_hold_until =
+                            Some(Instant::now() + std::time::Duration::from_millis(2400));
+                    }
+                    if self.playlist.active && !self.playlist.items.is_empty() {
+                        if let Some(track) = self.playlist.advance_next() {
+                            effects.push(UiEffect::LaunchTrack {
+                                track,
+                                target: self.search_target,
+                            });
+                            effects.push(UiEffect::SavePlaylist);
+                        } else {
+                            effects.push(UiEffect::MediaCmd(MediaCommand::Next));
+                        }
+                    } else {
+                        effects.push(UiEffect::MediaCmd(MediaCommand::Next));
+                    }
+                }
                 WidgetAction::MediaShuffle => {
                     let cur = self.shuffle_local.unwrap_or(self.media.shuffle_active);
                     self.shuffle_local = Some(!cur);
@@ -1913,10 +2303,129 @@ impl UiState {
                 WidgetAction::ToggleMute => effects.push(UiEffect::ToggleMute),
                 WidgetAction::ToggleAudioPicker => {
                     self.audio_picker_open = !self.audio_picker_open;
+                    if self.audio_picker_open {
+                        self.notif_center_open = false;
+                        self.search_open = false;
+                    }
                     self.picker_scroll_y = 0.0;
                     if self.audio_picker_open {
                         effects.push(UiEffect::RefreshAudioDevices);
                     }
+                }
+                WidgetAction::ToggleNotifCenter => {
+                    self.notif_center_open = !self.notif_center_open;
+                    if self.notif_center_open {
+                        self.expanded_panel = ExpandedPanel::Media;
+                        self.audio_picker_open = false;
+                        self.search_open = false;
+                        self.notif_scroll_y = 0.0;
+                        for entry in &mut self.notif_history {
+                            entry.read = true;
+                        }
+                    }
+                }
+                WidgetAction::ToggleSearchPanel => {
+                    self.search_open = !self.search_open;
+                    if self.search_open {
+                        self.audio_picker_open = false;
+                        self.notif_center_open = false;
+                        self.queue_scroll_y = 0.0;
+                        if !self.bridge_queue.is_empty()
+                            && self.search_query.trim().is_empty()
+                            && self.search_tab == SearchTab::Recent
+                        {
+                            self.search_tab = SearchTab::UpNext;
+                        }
+                    }
+                }
+WidgetAction::SelectSearchTab(tab) => {
+                    self.search_tab = tab;
+                    self.queue_scroll_y = 0.0;
+                }
+                WidgetAction::SetSearchTarget(target) => {
+                    self.search_target = target;
+                    let q = self.search_query.trim().to_string();
+                    if !q.is_empty() {
+                        self.search_loading = true;
+                        effects.push(UiEffect::SearchMusic { query: q, target });
+                    }
+                }
+                WidgetAction::PlaySearchResult(idx) => {
+                    if let Some(track) = self.search_results.get(idx).cloned() {
+                        self.record_recent_track(track.clone());
+                        effects.push(UiEffect::LaunchTrack {
+                            track,
+                            target: self.search_target,
+                        });
+                    }
+                }
+                WidgetAction::QueueSearchResult(idx) => {
+                    if let Some(track) = self.search_results.get(idx).cloned() {
+                        if self.playlist.add_unique(track) {
+                            effects.push(UiEffect::SavePlaylist);
+                        }
+                    }
+                }
+                WidgetAction::PlayRecentTrack(idx) => {
+                    let cur_key = format!(
+                        "{}|{}",
+                        self.media.title.trim().to_ascii_lowercase(),
+                        self.media.artist.trim().to_ascii_lowercase()
+                    );
+                    let picked = self
+                        .recent_tracks
+                        .iter()
+                        .filter(|t| t.dedup_key() != cur_key)
+                        .nth(idx)
+                        .cloned();
+                    if let Some(track) = picked {
+                        effects.push(UiEffect::LaunchTrack {
+                            track,
+                            target: self.search_target,
+                        });
+                    }
+                }
+                WidgetAction::PlayPlaylistTrack(idx) => {
+                    if let Some(track) = self.playlist.select(idx) {
+                        effects.push(UiEffect::LaunchTrack {
+                            track,
+                            target: self.search_target,
+                        });
+                        effects.push(UiEffect::SavePlaylist);
+                    }
+                }
+                WidgetAction::PlayBridgeQueueItem(idx) => {
+                    if let Some(item) = self.bridge_queue.get(idx) {
+                        effects.push(UiEffect::PlayBridgeQueueItem {
+                            index: item.index,
+                            video_id: item.video_id.clone(),
+                            source: self.bridge_queue_source.clone(),
+                        });
+                    }
+                }
+                WidgetAction::RemovePlaylistTrack(idx) => {
+                    self.playlist.remove(idx);
+                    effects.push(UiEffect::SavePlaylist);
+                }
+                WidgetAction::MovePlaylistTrack(idx, dir) => {
+                    if dir < 0 {
+                        self.playlist.move_up(idx);
+                    } else {
+                        self.playlist.move_down(idx);
+                    }
+                    effects.push(UiEffect::SavePlaylist);
+                }
+                WidgetAction::TogglePlaylistShuffle => {
+                    self.playlist.shuffle = !self.playlist.shuffle;
+                    effects.push(UiEffect::SavePlaylist);
+                }
+                WidgetAction::TogglePlaylistLoop => {
+                    self.playlist.loop_all = !self.playlist.loop_all;
+                    effects.push(UiEffect::SavePlaylist);
+                }
+                WidgetAction::ClearPlaylist => {
+                    self.playlist.clear();
+                    effects.push(UiEffect::SavePlaylist);
                 }
                 WidgetAction::SelectAudioDevice(id) => {
                     for d in &mut self.audio_devices {
@@ -2005,6 +2514,15 @@ impl UiState {
                 }
                 WidgetAction::ToggleAmbientGlow => {
                     self.config.ambient_glow = !self.config.ambient_glow;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleTitleMarquee => {
+                    self.config.title_marquee = !self.config.title_marquee;
+                    self.title_marquee_secs = 0.0;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleShowAppBadge => {
+                    self.config.show_app_badge = !self.config.show_app_badge;
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SetAccent(hex) => {
@@ -2125,6 +2643,13 @@ impl UiState {
                 }
                 WidgetAction::ToggleAutoHideEdge => {
                     self.config.auto_hide_edge = !self.config.auto_hide_edge;
+                    self.top_strip_hovered = false;
+                    self.edge_reveal_until = None;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetAutoHideEdgeMode(mode) => {
+                    self.config.auto_hide_edge_mode = mode.to_string();
+                    self.top_strip_hovered = false;
                     self.edge_reveal_until = None;
                     effects.push(UiEffect::SaveConfig);
                 }
@@ -2150,7 +2675,38 @@ impl UiState {
                 }
                 WidgetAction::SelectExpandedPanel(panel) => {
                     self.audio_picker_open = false;
+                    self.notif_center_open = false;
+                    self.search_open = false;
                     self.expanded_panel = panel;
+                    if panel == ExpandedPanel::Widgets {
+                        effects.push(UiEffect::RefreshWeather { force: false });
+                    }
+                }
+                WidgetAction::CalendarPrevMonth => {
+                    let (ny, nm) = crate::widgets::shift_month(self.cal_year, self.cal_month, -1);
+                    self.cal_year = ny;
+                    self.cal_month = nm;
+                }
+                WidgetAction::CalendarNextMonth => {
+                    let (ny, nm) = crate::widgets::shift_month(self.cal_year, self.cal_month, 1);
+                    self.cal_year = ny;
+                    self.cal_month = nm;
+                }
+                WidgetAction::CalendarToday => {
+                    let today = crate::widgets::today_local();
+                    self.cal_year = today.year;
+                    self.cal_month = today.month;
+                    self.cal_selected = None;
+                }
+                WidgetAction::CalendarSelectDay(day) => {
+                    self.cal_selected = Some((self.cal_year, self.cal_month, day));
+                }
+                WidgetAction::RefreshWeather => {
+                    effects.push(UiEffect::RefreshWeather { force: true });
+                }
+                WidgetAction::ToggleWeatherFahrenheit => {
+                    self.config.weather_fahrenheit = !self.config.weather_fahrenheit;
+                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::FocusToggleRun => {
                     self.focus_running = !self.focus_running;
@@ -2182,10 +2738,8 @@ impl UiState {
                     self.config.focus_default_mins = next;
                     effects.push(UiEffect::SaveConfig);
                 }
-                WidgetAction::ShelfOpenFile(idx) => {
-                    if let Some(p) = self.config.pinned_files.get(idx).cloned() {
-                        effects.push(UiEffect::OpenFilePath(p));
-                    }
+                WidgetAction::ShelfPressFile(idx) => {
+                    self.pending_shelf_row = Some((idx, x, y));
                 }
                 WidgetAction::ShelfDragFile(idx) => {
                     if let Some(p) = self.config.pinned_files.get(idx).cloned() {
@@ -2231,6 +2785,11 @@ impl UiState {
                 WidgetAction::OpenNotif => {
                     if let Some(n) = self.active_notif.take() {
                         self.notif_until = None;
+                        for entry in &mut self.notif_history {
+                            if entry.banner.id == n.id {
+                                entry.read = true;
+                            }
+                        }
                         effects.push(UiEffect::ActivateNotification {
                             target_hwnd: n.target_hwnd,
                             app_match_hint: n.app_match_hint,
@@ -2240,6 +2799,27 @@ impl UiState {
                 WidgetAction::DismissNotif => {
                     self.active_notif = None;
                     self.notif_until = None;
+                }
+                WidgetAction::OpenNotifHistory(idx) => {
+                    if let Some(entry) = self.notif_history.get_mut(idx) {
+                        entry.read = true;
+                        let target_hwnd = entry.banner.target_hwnd;
+                        let app_match_hint = entry.banner.app_match_hint.clone();
+                        self.notif_center_open = false;
+                        effects.push(UiEffect::ActivateNotification {
+                            target_hwnd,
+                            app_match_hint,
+                        });
+                    }
+                }
+                WidgetAction::DismissNotifHistory(idx) => {
+                    if idx < self.notif_history.len() {
+                        self.notif_history.remove(idx);
+                    }
+                }
+                WidgetAction::ClearNotifHistory => {
+                    self.notif_history.clear();
+                    self.notif_scroll_y = 0.0;
                 }
                 WidgetAction::ToggleFullscreenHide => {
                     self.config.fullscreen_auto_hide = !self.config.fullscreen_auto_hide;
@@ -2298,12 +2878,19 @@ impl UiState {
 
     pub fn on_mouse_up(&mut self, x: f32) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        if let Some((idx, _, _)) = self.pending_shelf_row.take() {
+            if let Some(p) = self.config.pinned_files.get(idx).cloned() {
+                effects.push(UiEffect::OpenFilePath(p));
+            }
+            self.dirty = true;
+        }
         if let Some((sid, rect, min, max)) = self.active_slider.take() {
             self.apply_slider_pos(sid, rect, min, max, x, &mut effects, true);
             if matches!(
                 sid,
                 SliderId::AnimSpeed
                     | SliderId::LyricsTransSpeed
+                    | SliderId::LyricsExpandedFontScale
                     | SliderId::LyricsOffset
                     | SliderId::LyricsBtOffset
                     | SliderId::FontScale
@@ -2318,11 +2905,7 @@ impl UiState {
             ) {
                 effects.push(UiEffect::SaveConfig);
             }
-            if !self.hovered && !self.settings_open && self.config.instant_collapse {
-                self.expanded = false;
-                self.audio_picker_open = false;
-                self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
-            }
+            self.maybe_auto_collapse_on_leave(Instant::now());
             self.dirty = true;
         }
         effects
@@ -2338,7 +2921,22 @@ impl UiState {
             self.picker_scroll_y =
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
-        } else if self.show_now_playing() && !self.audio_picker_open {
+        } else if self.show_now_playing()
+            && self.notif_center_open
+            && self.notif_max_scroll > 0.0
+        {
+            self.notif_scroll_y =
+                (self.notif_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.notif_max_scroll);
+            self.dirty = true;
+        } else if self.show_now_playing()
+            && self.search_open
+            && matches!(self.search_tab, SearchTab::UpNext | SearchTab::Playlist)
+            && self.queue_max_scroll > 0.0
+        {
+            self.queue_scroll_y =
+                (self.queue_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.queue_max_scroll);
+            self.dirty = true;
+        } else if self.show_now_playing() && !self.audio_picker_open && !self.notif_center_open {
             let over_focus_controls = self.expanded_panel == ExpandedPanel::Focus
                 && !self.focus_running
                 && delta != 0
@@ -2379,17 +2977,22 @@ impl UiState {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
             } else if delta != 0 {
-                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf <-> Perf!
+                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Widgets <-> Focus <-> Shelf <-> Perf!
                 self.expanded_panel = match (self.expanded_panel, delta < 0) {
-                    (ExpandedPanel::Media, true) => ExpandedPanel::Focus,
+                    (ExpandedPanel::Media, true) => ExpandedPanel::Widgets,
+                    (ExpandedPanel::Widgets, true) => ExpandedPanel::Focus,
                     (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
                     (ExpandedPanel::Shelf, true) => ExpandedPanel::Perf,
                     (ExpandedPanel::Perf, true) => ExpandedPanel::Media,
                     (ExpandedPanel::Media, false) => ExpandedPanel::Perf,
                     (ExpandedPanel::Perf, false) => ExpandedPanel::Shelf,
                     (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
-                    (ExpandedPanel::Focus, false) => ExpandedPanel::Media,
+                    (ExpandedPanel::Focus, false) => ExpandedPanel::Widgets,
+                    (ExpandedPanel::Widgets, false) => ExpandedPanel::Media,
                 };
+                if self.expanded_panel == ExpandedPanel::Widgets {
+                    effects.push(UiEffect::RefreshWeather { force: false });
+                }
                 self.dirty = true;
             }
         } else {
@@ -2407,17 +3010,35 @@ impl UiState {
         if ch == '\r' || ch == '\n' {
             self.commit_focused_field(&mut effects);
             effects.push(UiEffect::SetFocusable(false));
+            self.maybe_auto_collapse_on_leave(Instant::now());
             self.dirty = true;
             return effects;
         }
         if ch == '\x1b' {
             self.focused_field = None;
             effects.push(UiEffect::SetFocusable(false));
+            self.maybe_auto_collapse_on_leave(Instant::now());
             self.dirty = true;
             return effects;
         }
         if ch == '\x08' {
             self.edit_buffer.pop();
+            if field == FieldId::MusicSearch {
+                self.search_query = self.edit_buffer.clone();
+                let q = self.search_query.trim().to_string();
+                if q.is_empty() {
+                    self.search_debounce_at = None;
+                    self.search_loading = false;
+                    effects.push(UiEffect::SearchMusic {
+                        query: q,
+                        target: self.search_target,
+                    });
+                } else {
+                    self.search_loading = true;
+                    self.search_debounce_at =
+                        Some(Instant::now() + std::time::Duration::from_millis(320));
+                }
+            }
             self.dirty = true;
             return effects;
         }
@@ -2430,6 +3051,11 @@ impl UiState {
         }
         let allowed = match field {
             FieldId::SpotifyClientId => ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64,
+            FieldId::MusicSearch => !ch.is_control() && self.edit_buffer.chars().count() < 120,
+            FieldId::WeatherCity => {
+                (ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '.' | '\''))
+                    && self.edit_buffer.chars().count() < 40
+            }
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -2441,6 +3067,22 @@ impl UiState {
         };
         if allowed {
             self.edit_buffer.push(ch);
+            if field == FieldId::MusicSearch {
+                self.search_query = self.edit_buffer.clone();
+                let q = self.search_query.trim().to_string();
+                if q.is_empty() {
+                    self.search_debounce_at = None;
+                    self.search_loading = false;
+                    effects.push(UiEffect::SearchMusic {
+                        query: q,
+                        target: self.search_target,
+                    });
+                } else {
+                    self.search_loading = true;
+                    self.search_debounce_at =
+                        Some(Instant::now() + std::time::Duration::from_millis(320));
+                }
+            }
             self.dirty = true;
         }
         effects
@@ -2456,6 +3098,7 @@ impl UiState {
                 FieldId::SpotifyClientId => {
                     ch.is_ascii_alphanumeric() && self.edit_buffer.len() < 64
                 }
+                FieldId::MusicSearch => !ch.is_control() && self.edit_buffer.chars().count() < 120,
                 FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                     (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
                 }
@@ -2527,6 +3170,9 @@ impl UiState {
             SliderId::LyricsTransSpeed => {
                 self.config.lyrics_transition_speed = ((val * 20.0).round() / 20.0).clamp(0.3, 2.5);
             }
+            SliderId::LyricsExpandedFontScale => {
+                self.config.lyrics_expanded_font_scale = (val / 100.0).clamp(0.80, 1.80);
+            }
             SliderId::LyricsOffset => {
                 self.config.lyrics_offset_secs = ((val * 10.0).round() / 10.0).clamp(-5.0, 5.0);
                 self.sync_active_lyric(Instant::now(), 0.0);
@@ -2580,6 +3226,9 @@ impl UiState {
             }
             FieldId::AnimSpeed => format!("{:.2}", self.config.animation_speed),
             FieldId::LyricsTransSpeed => format!("{:.2}", self.config.lyrics_transition_speed),
+            FieldId::LyricsExpandedFontScale => {
+                format!("{}", (self.config.lyrics_expanded_font_scale * 100.0).round() as u32)
+            }
             FieldId::LyricsOffset => format!("{:.1}", self.config.lyrics_offset_secs),
             FieldId::LyricsBtOffset => format!("{:.1}", self.config.lyrics_bt_offset_secs),
             FieldId::FontScale => format!("{}", (self.config.font_scale * 100.0).round() as u32),
@@ -2600,6 +3249,8 @@ impl UiState {
                 .to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
             FieldId::SpotifyClientId => self.config.spotify_client_id.clone(),
+            FieldId::MusicSearch => self.search_query.clone(),
+            FieldId::WeatherCity => self.config.weather_city.clone(),
         }
     }
 
@@ -2628,6 +3279,13 @@ impl UiState {
             FieldId::LyricsTransSpeed => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.lyrics_transition_speed = v.clamp(0.3, 2.5);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::LyricsExpandedFontScale => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.lyrics_expanded_font_scale = (v / 100.0).clamp(0.80, 1.80);
                 } else {
                     changed = false;
                 }
@@ -2715,6 +3373,38 @@ impl UiState {
             }
             FieldId::SpotifyClientId => {
                 self.config.spotify_client_id = raw;
+            }
+            FieldId::MusicSearch => {
+                self.search_query = raw.clone();
+                changed = false;
+                let had_pending = self.search_debounce_at.take().is_some();
+                if !raw.is_empty() {
+                    if !had_pending {
+                        if let Some(top) = self.search_results.first().cloned() {
+                            self.record_recent_track(top.clone());
+                            effects.push(UiEffect::LaunchTrack {
+                                track: top,
+                                target: self.search_target,
+                            });
+                        } else {
+                            self.search_loading = true;
+                            effects.push(UiEffect::SearchMusic {
+                                query: raw,
+                                target: self.search_target,
+                            });
+                        }
+                    } else {
+                        self.search_loading = true;
+                        effects.push(UiEffect::SearchMusic {
+                            query: raw,
+                            target: self.search_target,
+                        });
+                    }
+                }
+            }
+            FieldId::WeatherCity => {
+                self.config.weather_city = raw;
+                effects.push(UiEffect::RefreshWeather { force: true });
             }
         }
         if changed {
@@ -2914,7 +3604,15 @@ impl UiState {
         } else if self.show_studio() && ch > 230.0 {
             self.render_studio(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         } else if self.show_now_playing() && ch > (90.0 * scale_now) {
-            self.render_now_playing(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
+            let media_accent = if self.config.ambient_glow && self.media.has_session {
+                self.art
+                    .as_ref()
+                    .map(|a| vibrant_art_accent(a.tint))
+                    .unwrap_or(accent)
+            } else {
+                accent
+            };
+            self.render_now_playing(r, cx, cy, cw, ch, media_accent, &family, fscale, base_w, crisp);
         } else if self.show_vol_hud() && cw > 210.0 {
             self.render_volume_hud(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
         } else if self.show_system_hud() && cw > 180.0 {
@@ -3510,7 +4208,7 @@ impl UiState {
         _base_w: u16,
         crisp: bool,
     ) {
-        if self.config.auto_hide_edge && !self.expand_up {
+        if self.is_edge_tucked() {
             return;
         }
         let s = self.config.scale.clamp(0.85, 1.25);
@@ -4110,13 +4808,11 @@ impl UiState {
                         self.stats.is_charging,
                     );
                 }
-                let bat_col = if self.stats.is_charging {
-                    Rgba::u8(52, 211, 153, 0.96 * idle_alpha)
-                } else if self.stats.battery_percent <= 20 {
-                    Rgba::u8(248, 113, 113, 0.96 * idle_alpha)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.90 * idle_alpha)
-                };
+                let bat_col = battery_tier_color(
+                    self.stats.battery_percent,
+                    self.stats.is_charging,
+                    0.96 * idle_alpha,
+                );
                 r.draw_text(
                     bat,
                     rx + bat_icon_adv,
@@ -4677,7 +5373,12 @@ impl UiState {
             1.0,
         );
 
-        // Top-right Liquid Glass utility buttons: Keep Expanded | Lock Position | Audio Output | Studio Gear
+        // Top-right Liquid Glass utility buttons: Bell | Search | URL | Keep Expanded | Lock | Audio Output | Gear
+        let btn_step = if self.expanded_panel == ExpandedPanel::Media {
+            30.0
+        } else {
+            32.0
+        };
         let gear_rect = RectF {
             x: cx + cw - pad_r - 27.0,
             y: art_y - 2.0,
@@ -4685,23 +5386,94 @@ impl UiState {
             h: 27.0,
         };
         let out_rect = RectF {
-            x: gear_rect.x - 32.0,
+            x: gear_rect.x - btn_step,
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
         };
         let lock_rect = RectF {
-            x: out_rect.x - 32.0,
+            x: out_rect.x - btn_step,
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
         };
         let pin_rect = RectF {
-            x: lock_rect.x - 32.0,
+            x: lock_rect.x - btn_step,
             y: art_y - 2.0,
             w: 27.0,
             h: 27.0,
         };
+        let bell_rect = RectF {
+            x: pin_rect.x - btn_step,
+            y: art_y - 2.0,
+            w: 27.0,
+            h: 27.0,
+        };
+        let unread_notifs = self.unread_notif_count();
+        let bell_active = self.notif_center_open;
+        let bell_hov = bell_rect.contains(self.mouse_x, self.mouse_y);
+        r.draw_glass_circle_btn(
+            bell_rect.x + 13.5,
+            bell_rect.y + 13.5,
+            13.5,
+            bell_hov,
+            bell_active,
+            false,
+            accent,
+        );
+        draw_bell_icon(
+            r,
+            bell_rect.x + 13.5,
+            bell_rect.y + 13.5,
+            if bell_active {
+                accent
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            },
+        );
+        if unread_notifs > 0 {
+            let dot_x = bell_rect.x + 21.0;
+            let dot_y = bell_rect.y + 6.0;
+            r.fill_circle(dot_x, dot_y, 4.2, Rgba::u8(239, 68, 68, 0.98));
+            r.draw_circle(dot_x, dot_y, 4.2, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.85));
+        }
+        self.widgets.push(HitItem {
+            rect: bell_rect,
+            action: WidgetAction::ToggleNotifCenter,
+        });
+        if self.expanded_panel == ExpandedPanel::Media {
+            let search_rect = RectF {
+                x: bell_rect.x - btn_step,
+                y: art_y - 2.0,
+                w: 27.0,
+                h: 27.0,
+            };
+            let search_active = self.search_open || self.playlist.active;
+            let search_hov = search_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                search_rect.x + 13.5,
+                search_rect.y + 13.5,
+                13.5,
+                search_hov,
+                search_active,
+                false,
+                accent,
+            );
+            draw_search_icon(
+                r,
+                search_rect.x + 13.5,
+                search_rect.y + 13.5,
+                if search_active {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+            );
+            self.widgets.push(HitItem {
+                rect: search_rect,
+                action: WidgetAction::ToggleSearchPanel,
+            });
+        }
 
         let pin_active = self.config.keep_expanded;
         let pin_hov = pin_rect.contains(self.mouse_x, self.mouse_y);
@@ -4816,6 +5588,7 @@ impl UiState {
             let dot_x = cx + cw - 9.5 * s;
             let panels = [
                 ExpandedPanel::Media,
+                ExpandedPanel::Widgets,
                 ExpandedPanel::Focus,
                 ExpandedPanel::Shelf,
                 ExpandedPanel::Perf,
@@ -4845,6 +5618,518 @@ impl UiState {
 
         // Alternate expanded pages (scrolled vertically via mouse wheel): Focus, Shelf, System Monitor!
         // Drawn cleanly WITHOUT album art underneath and with neutral Liquid Glass surfaces!
+        if self.expanded_panel == ExpandedPanel::Widgets {
+            let lang = Lang::from_code(&self.config.language);
+            let today = crate::widgets::today_local();
+            let hdr_txt = tr.widgets_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(92.0, 210.0);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+            let is_viewing_today = self.cal_year == today.year
+                && self.cal_month == today.month
+                && self.cal_selected.is_none();
+            if !is_viewing_today {
+                let today_w = (r
+                    .measure_text_width(tr.calendar_today, family, 9.5 * fscale, 600)
+                    .ceil()
+                    + 16.0)
+                    .clamp(48.0, 86.0);
+                let today_rect = RectF {
+                    x: art_x + hdr_w + 6.0,
+                    y: art_y + 2.0,
+                    w: today_w,
+                    h: 20.0,
+                };
+                let hov = today_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    today_rect.x,
+                    today_rect.y,
+                    today_rect.w,
+                    today_rect.h,
+                    10.0,
+                    hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    tr.calendar_today,
+                    today_rect.x,
+                    today_rect.y,
+                    today_rect.w,
+                    today_rect.h,
+                    family,
+                    9.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.90),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: today_rect,
+                    action: WidgetAction::CalendarToday,
+                });
+            }
+
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 44.0 * s;
+            let panel_w = (cw - pad_x - pad_r).max(160.0);
+            let panel_h = (ch - 56.0 * s).max(132.0);
+            let col_gap = 8.0 * s;
+            let cal_w = ((panel_w - col_gap) * 0.56).floor();
+            let wx_x = panel_x + cal_w + col_gap;
+            let wx_w = (panel_w - cal_w - col_gap).max(96.0);
+
+            // Left card: Solar + Vietnamese/East Asian Lunar Calendar
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                cal_w,
+                panel_h,
+                15.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+            let cal_pad = 8.0;
+            let nav_y = panel_y + 6.0;
+            let prev_rect = RectF {
+                x: panel_x + cal_pad,
+                y: nav_y,
+                w: 18.0,
+                h: 18.0,
+            };
+            let next_rect = RectF {
+                x: panel_x + cal_w - cal_pad - 18.0,
+                y: nav_y,
+                w: 18.0,
+                h: 18.0,
+            };
+            for (rect, sym, act) in [
+                (prev_rect, "\u{2039}", WidgetAction::CalendarPrevMonth),
+                (next_rect, "\u{203A}", WidgetAction::CalendarNextMonth),
+            ] {
+                let hov = rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(rect.x, rect.y, rect.w, rect.h, 9.0, hov, false, accent);
+                r.draw_text(
+                    sym,
+                    rect.x,
+                    rect.y - 1.0,
+                    rect.w,
+                    rect.h,
+                    family,
+                    12.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.90),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem { rect, action: act });
+            }
+            let month_lbl = match lang {
+                Lang::Vi => format!("Tháng {} {}", self.cal_month, self.cal_year),
+                Lang::Zh => format!("{}年{}月", self.cal_year, self.cal_month),
+                Lang::En => {
+                    const MONTHS: [&str; 12] = [
+                        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                        "Nov", "Dec",
+                    ];
+                    let m = MONTHS[(self.cal_month.saturating_sub(1) as usize).min(11)];
+                    format!("{m} {}", self.cal_year)
+                }
+            };
+            r.draw_text(
+                &month_lbl,
+                prev_rect.x + 20.0,
+                nav_y,
+                (next_rect.x - prev_rect.x - 22.0).max(40.0),
+                18.0,
+                family,
+                10.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.96),
+                TextAlign::Center,
+                crisp,
+            );
+
+            let wdays: [&str; 7] = match lang {
+                Lang::Vi => ["T2", "T3", "T4", "T5", "T6", "T7", "CN"],
+                Lang::Zh => ["一", "二", "三", "四", "五", "六", "日"],
+                Lang::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+            };
+            let grid_x = panel_x + cal_pad;
+            let grid_w = (cal_w - cal_pad * 2.0).max(84.0);
+            let cell_w = grid_w / 7.0;
+            let wd_y = nav_y + 20.0;
+            for (i, wd) in wdays.iter().enumerate() {
+                r.draw_text(
+                    wd,
+                    grid_x + i as f32 * cell_w,
+                    wd_y,
+                    cell_w,
+                    12.0,
+                    family,
+                    8.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, if i == 6 { 0.68 } else { 0.48 }),
+                    TextAlign::Center,
+                    crisp,
+                );
+            }
+
+            let first_wd = crate::widgets::first_weekday_of_month(self.cal_year, self.cal_month);
+            let total_days = crate::widgets::days_in_month(self.cal_year, self.cal_month);
+            let rows_needed = (first_wd + total_days).div_ceil(7).max(5);
+            let grid_top = wd_y + 13.0;
+            let lunar_bar_h = 22.0;
+            let grid_h = (panel_y + panel_h - lunar_bar_h - 4.0 - grid_top).max(60.0);
+            let cell_h = (grid_h / rows_needed as f32).min(17.5);
+            let sel_day = self
+                .cal_selected
+                .filter(|&(sy, sm, _)| sy == self.cal_year && sm == self.cal_month)
+                .map(|(_, _, sd)| sd);
+
+            for d in 1..=total_days {
+                let slot = first_wd + d - 1;
+                let col = slot % 7;
+                let row = slot / 7;
+                let cell_rect = RectF {
+                    x: grid_x + col as f32 * cell_w,
+                    y: grid_top + row as f32 * cell_h,
+                    w: cell_w,
+                    h: cell_h,
+                };
+                let is_today =
+                    self.cal_year == today.year && self.cal_month == today.month && d == today.day;
+                let is_sel = sel_day == Some(d);
+                let hov = cell_rect.contains(self.mouse_x, self.mouse_y);
+                if is_today {
+                    r.fill_rounded_rect(
+                        cell_rect.x + 2.0,
+                        cell_rect.y + 0.5,
+                        (cell_rect.w - 4.0).max(8.0),
+                        (cell_rect.h - 1.0).max(10.0),
+                        6.0,
+                        Rgba::new(accent.r, accent.g, accent.b, 0.85),
+                    );
+                } else if is_sel || hov {
+                    r.fill_rounded_rect(
+                        cell_rect.x + 2.0,
+                        cell_rect.y + 0.5,
+                        (cell_rect.w - 4.0).max(8.0),
+                        (cell_rect.h - 1.0).max(10.0),
+                        6.0,
+                        Rgba::new(1.0, 1.0, 1.0, if is_sel { 0.22 } else { 0.12 }),
+                    );
+                }
+                let day_txt = d.to_string();
+                r.draw_text(
+                    &day_txt,
+                    cell_rect.x,
+                    cell_rect.y,
+                    cell_rect.w,
+                    cell_rect.h,
+                    family,
+                    9.2 * fscale,
+                    if is_today || is_sel { 700 } else { 500 },
+                    if is_today {
+                        Rgba::new(0.06, 0.08, 0.12, 0.98)
+                    } else if col == 6 {
+                        Rgba::u8(252, 165, 165, 0.92)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.88)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: cell_rect,
+                    action: WidgetAction::CalendarSelectDay(d),
+                });
+            }
+
+            let (ly_y, ly_m, ly_d) = self
+                .cal_selected
+                .unwrap_or((today.year, today.month, today.day));
+            let lunar = crate::widgets::solar_to_lunar(ly_y, ly_m, ly_d);
+            let can_chi = crate::widgets::can_chi_year(lunar.year, lang);
+            let leap_tag = if lunar.is_leap {
+                format!(" ({})", tr.lunar_leap)
+            } else {
+                String::new()
+            };
+            let lunar_txt = match lang {
+                Lang::Zh => format!(
+                    "{} {}{}月{}日 · {}",
+                    tr.lunar_label,
+                    if lunar.is_leap { tr.lunar_leap } else { "" },
+                    lunar.month,
+                    lunar.day,
+                    can_chi
+                ),
+                _ => format!(
+                    "{}: {}/{}{} · {}",
+                    tr.lunar_label, lunar.day, lunar.month, leap_tag, can_chi
+                ),
+            };
+            let lunar_y = panel_y + panel_h - lunar_bar_h;
+            r.fill_rounded_rect(
+                panel_x + cal_pad,
+                lunar_y,
+                (cal_w - cal_pad * 2.0).max(40.0),
+                1.0,
+                0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.12),
+            );
+            r.draw_text(
+                &lunar_txt,
+                panel_x + cal_pad,
+                lunar_y + 2.0,
+                (cal_w - cal_pad * 2.0).max(40.0),
+                lunar_bar_h - 3.0,
+                family,
+                9.2 * fscale,
+                600,
+                Rgba::new(accent.r, accent.g, accent.b, 0.95),
+                TextAlign::Center,
+                crisp,
+            );
+
+            // Right card: Live Weather
+            r.draw_liquid_glass_panel(
+                wx_x,
+                panel_y,
+                wx_w,
+                panel_h,
+                15.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+            let wx_pad = 10.0;
+            let unit_rect = RectF {
+                x: wx_x + wx_w - wx_pad - 24.0,
+                y: panel_y + 7.0,
+                w: 24.0,
+                h: 17.0,
+            };
+            let ref_rect = RectF {
+                x: unit_rect.x - 22.0,
+                y: panel_y + 7.0,
+                w: 18.0,
+                h: 17.0,
+            };
+            let unit_hov = unit_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                unit_rect.x,
+                unit_rect.y,
+                unit_rect.w,
+                unit_rect.h,
+                8.5,
+                unit_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                if self.config.weather_fahrenheit {
+                    "\u{00B0}F"
+                } else {
+                    "\u{00B0}C"
+                },
+                unit_rect.x,
+                unit_rect.y,
+                unit_rect.w,
+                unit_rect.h,
+                family,
+                8.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.90),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: unit_rect,
+                action: WidgetAction::ToggleWeatherFahrenheit,
+            });
+            let ref_hov = ref_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                ref_rect.x,
+                ref_rect.y,
+                ref_rect.w,
+                ref_rect.h,
+                8.5,
+                ref_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                "\u{21BB}",
+                ref_rect.x,
+                ref_rect.y - 0.5,
+                ref_rect.w,
+                ref_rect.h,
+                family,
+                10.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.86),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: ref_rect,
+                action: WidgetAction::RefreshWeather,
+            });
+
+            if self.weather.loaded {
+                let fmt_t = |c: f32| -> i32 {
+                    if self.config.weather_fahrenheit {
+                        (c * 1.8 + 32.0).round() as i32
+                    } else {
+                        c.round() as i32
+                    }
+                };
+                let city_w = (ref_rect.x - (wx_x + wx_pad) - 4.0).max(40.0);
+                r.draw_text(
+                    &self.weather.city,
+                    wx_x + wx_pad,
+                    panel_y + 7.0,
+                    city_w,
+                    17.0,
+                    family,
+                    9.8 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.82),
+                    TextAlign::Left,
+                    crisp,
+                );
+
+                let icon_cx = wx_x + wx_pad + 18.0;
+                let icon_cy = panel_y + 52.0;
+                draw_weather_icon(
+                    r,
+                    icon_cx,
+                    icon_cy,
+                    crate::widgets::weather_icon_for_wmo(self.weather.wmo_code),
+                    self.weather.is_day,
+                    accent,
+                );
+
+                let temp_txt = format!("{}\u{00B0}", fmt_t(self.weather.temp_c));
+                r.draw_text(
+                    &temp_txt,
+                    wx_x + wx_pad + 40.0,
+                    panel_y + 34.0,
+                    (wx_w - wx_pad * 2.0 - 40.0).max(40.0),
+                    34.0,
+                    family,
+                    26.0 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+
+                let cond = crate::widgets::weather_label_for_wmo(self.weather.wmo_code, lang);
+                r.draw_text(
+                    cond,
+                    wx_x + wx_pad,
+                    panel_y + 76.0,
+                    (wx_w - wx_pad * 2.0).max(60.0),
+                    16.0,
+                    family,
+                    10.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.90),
+                    TextAlign::Left,
+                    crisp,
+                );
+
+                let hl = format!(
+                    "H: {}\u{00B0}  L: {}\u{00B0}",
+                    fmt_t(self.weather.temp_max_c),
+                    fmt_t(self.weather.temp_min_c)
+                );
+                r.draw_text(
+                    &hl,
+                    wx_x + wx_pad,
+                    panel_y + 96.0,
+                    (wx_w - wx_pad * 2.0).max(60.0),
+                    15.0,
+                    family,
+                    9.5 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.68),
+                    TextAlign::Left,
+                    crisp,
+                );
+
+                let detail = format!(
+                    "{} {}\u{00B0} · {}% · {:.0} km/h",
+                    tr.weather_feels,
+                    fmt_t(self.weather.feels_like_c),
+                    self.weather.humidity,
+                    self.weather.wind_kmh
+                );
+                r.draw_text(
+                    &detail,
+                    wx_x + wx_pad,
+                    panel_y + 114.0,
+                    (wx_w - wx_pad * 2.0).max(60.0),
+                    15.0,
+                    family,
+                    8.8 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.56),
+                    TextAlign::Left,
+                    crisp,
+                );
+            } else {
+                let status_txt = if self.weather.failed {
+                    tr.weather_retry
+                } else {
+                    tr.weather_loading
+                };
+                let retry_rect = RectF {
+                    x: wx_x + wx_pad,
+                    y: panel_y + 42.0,
+                    w: (wx_w - wx_pad * 2.0).max(60.0),
+                    h: (panel_h - 56.0).max(40.0),
+                };
+                r.draw_text(
+                    status_txt,
+                    retry_rect.x,
+                    retry_rect.y,
+                    retry_rect.w,
+                    retry_rect.h,
+                    family,
+                    10.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.66),
+                    TextAlign::Center,
+                    crisp,
+                );
+                if self.weather.failed {
+                    self.widgets.push(HitItem {
+                        rect: retry_rect,
+                        action: WidgetAction::RefreshWeather,
+                    });
+                }
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Widgets);
+            return;
+        }
+
         if self.expanded_panel == ExpandedPanel::Focus {
             let hdr_txt = tr.focus_title.to_uppercase();
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
@@ -5203,7 +6488,7 @@ impl UiState {
                     );
                     self.widgets.push(HitItem {
                         rect: open_rect,
-                        action: WidgetAction::ShelfOpenFile(idx),
+                        action: WidgetAction::ShelfPressFile(idx),
                     });
 
                     let drag_hov = drag_rect.contains(self.mouse_x, self.mouse_y);
@@ -5439,69 +6724,73 @@ impl UiState {
         let meta_x = art_x + art_sz + 13.0;
         let meta_w = (cw - pad_x - pad_r - art_sz - 13.0).max(120.0);
 
-        let source_txt = if self.media.has_session {
-            if self.media.app_name.is_empty() {
-                tr.source_media.to_string()
-            } else {
-                self.media.app_name.to_uppercase()
-            }
-        } else {
-            tr.source_fallback.to_string()
-        };
-        let badge_sig = hash_measure_sig(&source_txt, family, 10.0 * fscale, 700);
-        let badge_txt_w = if self.np_badge_w_sig == badge_sig {
-            self.np_badge_w
-        } else {
-            let w = r
-                .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
-                .ceil();
-            self.np_badge_w_sig = badge_sig;
-            self.np_badge_w = w;
-            w
-        };
-        let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
+        let mut sw_x = meta_x;
         let badge_h = 19.0;
-        let badge_rect = RectF {
-            x: meta_x,
-            y: art_y,
-            w: badge_w,
-            h: badge_h,
-        };
-        let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_pill_btn(
-            meta_x,
-            art_y,
-            badge_w,
-            badge_h,
-            badge_h * 0.5,
-            badge_hov,
-            false,
-            accent,
-        );
-        r.draw_text(
-            &source_txt,
-            meta_x,
-            art_y,
-            badge_w,
-            badge_h,
-            family,
-            10.0 * fscale,
-            700,
-            accent,
-            TextAlign::Center,
-            crisp,
-        );
-        if self.media.has_session {
-            self.widgets.push(HitItem {
-                rect: badge_rect,
-                action: WidgetAction::ActivateMediaSource,
-            });
+        if self.config.show_app_badge {
+            let source_txt = if self.media.has_session {
+                if self.media.app_name.is_empty() {
+                    tr.source_media.to_string()
+                } else {
+                    self.media.app_name.to_uppercase()
+                }
+            } else {
+                tr.source_fallback.to_string()
+            };
+            let badge_sig = hash_measure_sig(&source_txt, family, 10.0 * fscale, 700);
+            let badge_txt_w = if self.np_badge_w_sig == badge_sig {
+                self.np_badge_w
+            } else {
+                let w = r
+                    .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
+                    .ceil();
+                self.np_badge_w_sig = badge_sig;
+                self.np_badge_w = w;
+                w
+            };
+            let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
+            let badge_rect = RectF {
+                x: meta_x,
+                y: art_y,
+                w: badge_w,
+                h: badge_h,
+            };
+            let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                meta_x,
+                art_y,
+                badge_w,
+                badge_h,
+                badge_h * 0.5,
+                badge_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                &source_txt,
+                meta_x,
+                art_y,
+                badge_w,
+                badge_h,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+            if self.media.has_session {
+                self.widgets.push(HitItem {
+                    rect: badge_rect,
+                    action: WidgetAction::ActivateMediaSource,
+                });
+            }
+            sw_x = meta_x + badge_w + 6.0;
         }
 
         if self.media.session_count > 1 {
             let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
             let sw_rect = RectF {
-                x: meta_x + badge_w + 6.0,
+                x: sw_x,
                 y: art_y,
                 w: 34.0,
                 h: badge_h,
@@ -5571,7 +6860,7 @@ impl UiState {
         };
         let title_overflow = (title_w - title_avail_w + 8.0).max(0.0);
         r.push_rect_clip(meta_x, art_y + 21.0, title_avail_w, 23.0);
-        if title_overflow > 0.5 {
+        if self.config.title_marquee && title_overflow > 0.5 {
             let off = ping_pong_offset(self.title_marquee_secs, title_overflow, 26.0 * s);
             r.draw_text(
                 title,
@@ -5615,7 +6904,7 @@ impl UiState {
         };
         let artist_overflow = (artist_w - meta_w + 8.0).max(0.0);
         r.push_rect_clip(meta_x, art_y + 42.0, meta_w, 19.0);
-        if artist_overflow > 0.5 {
+        if self.config.title_marquee && artist_overflow > 0.5 {
             let off = ping_pong_offset(self.title_marquee_secs, artist_overflow, 24.0 * s);
             r.draw_text(
                 artist,
@@ -5649,13 +6938,17 @@ impl UiState {
         self.title_has_overflow = title_overflow > 0.5 || artist_overflow > 0.5;
 
         // Tight, balanced vertical rhythm + optional centered 3-line Liquid Glass Live Lyrics stage!
-        let show_lyr = self.has_expanded_lyrics();
-        let lyrics_extra_h = if show_lyr { 132.0 * s } else { 0.0 };
+        let show_lyr = self.should_show_expanded_lyrics_stage();
+        let lyrics_extra_h = if show_lyr {
+            self.expanded_lyrics_extra_h(s)
+        } else {
+            0.0
+        };
         if show_lyr {
             let stage_x = cx + pad_x;
             let stage_y = cy + 82.0 * s;
             let stage_w = (cw - pad_x - pad_r).max(80.0);
-            let stage_h = 124.0 * s;
+            let stage_h = self.expanded_lyrics_stage_h(s);
             let panel_tint = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
             r.draw_liquid_glass_panel(
                 stage_x,
@@ -5669,8 +6962,9 @@ impl UiState {
 
             let tx = stage_x + 12.0 * s;
             let tw = (stage_w - 24.0 * s).max(40.0);
-            let cur_sz = 13.0 * fscale;
-            let sub_sz = 11.0 * fscale;
+            let lyr_mul = self.config.lyrics_expanded_font_scale.clamp(0.80, 1.80);
+            let cur_sz = 13.0 * fscale * lyr_mul;
+            let sub_sz = 11.0 * fscale * lyr_mul;
             let lyr_align = self.lyric_text_align();
 
             let exp_sig = {
@@ -5726,12 +7020,16 @@ impl UiState {
             let cur_wraps = self.exp_lyr_cur.lines.len() > 1;
             let next_wraps = self.exp_lyr_next.lines.len() > 1;
 
-            let row_h = 16.5 * s;
+            let row_h = (16.5 * s * lyr_mul).max(16.5 * s);
             let sub_lh = (sub_sz * 1.26).max(13.5 * s);
             let cur_lh = (cur_sz * 1.26).max(15.0 * s);
             let prev2_h = if prev2_wraps { sub_lh * 2.0 } else { row_h };
             let prev_h = if prev_wraps { sub_lh * 2.0 } else { row_h };
-            let active_h = if cur_wraps { cur_lh * 2.0 } else { 19.5 * s };
+            let active_h = if cur_wraps {
+                cur_lh * 2.0
+            } else {
+                (19.5 * s * lyr_mul).max(19.5 * s)
+            };
             let next_h = if next_wraps { sub_lh * 2.0 } else { row_h };
             let max_gap = ((stage_h - 14.0 * s - (prev_h + active_h + next_h)) * 0.5).max(8.5 * s);
             let exp_gap = (if prev_wraps || cur_wraps || next_wraps {
@@ -6257,9 +7555,9 @@ impl UiState {
             next_btn_x += 32.0;
         }
 
-        // Inline Volume (Liquid Glass mute button)
+        // Inline Volume (Liquid Glass mute button + slider + live percentage readout)
         let vol_btn = RectF {
-            x: cx + cw - pad_r - 122.0,
+            x: cx + cw - pad_r - 128.0,
             y: ctrl_y - 13.5,
             w: 27.0,
             h: 27.0,
@@ -6332,9 +7630,9 @@ impl UiState {
         });
 
         let vol_track = RectF {
-            x: vol_btn.x + 32.0,
+            x: vol_btn.x + 31.0,
             y: ctrl_y - 10.0,
-            w: 90.0,
+            w: 62.0,
             h: 20.0,
         };
         let vol_pct = if self.volume.muted {
@@ -6351,6 +7649,66 @@ impl UiState {
                 max: 100.0,
             },
         });
+
+        let dragging_vol = self.active_slider.map(|s| s.0) == Some(SliderId::Volume);
+        let vol_num = if self.volume.muted { 0 } else { self.volume.level };
+        let vol_lbl = format!("{vol_num}%");
+        r.draw_text(
+            &vol_lbl,
+            vol_track.x + vol_track.w + 4.0,
+            ctrl_y - 9.0,
+            31.0,
+            18.0,
+            family,
+            10.2 * fscale,
+            if dragging_vol { 700 } else { 600 },
+            if dragging_vol {
+                accent
+            } else if self.volume.muted {
+                Rgba::new(1.0, 1.0, 1.0, 0.44)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.78)
+            },
+            TextAlign::Right,
+            crisp,
+        );
+        if dragging_vol {
+            let thumb_x = vol_track.x + vol_track.w * vol_pct.clamp(0.0, 1.0);
+            let badge_w = 36.0;
+            let badge_h = 17.0;
+            let badge_x = (thumb_x - badge_w * 0.5).clamp(cx + 8.0, cx + cw - pad_r - badge_w);
+            let badge_y = (vol_track.y - badge_h - 2.0).max(cy + 4.0);
+            r.fill_rounded_rect(
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                8.5,
+                Rgba::new(0.08, 0.10, 0.14, 0.90),
+            );
+            r.draw_rounded_rect(
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                8.5,
+                1.0,
+                Rgba::new(accent.r, accent.g, accent.b, 0.85),
+            );
+            r.draw_text(
+                &vol_lbl,
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                family,
+                9.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.98),
+                TextAlign::Center,
+                crisp,
+            );
+        }
 
         // Inline expandable Audio Output Device Switcher (Speakers / Headphones / Bluetooth)
         let picker_top = cy + media_base_h + 2.0;
@@ -6479,6 +7837,875 @@ impl UiState {
                 }
             }
             r.pop_rect_clip();
+        } else if self.notif_center_open && picker_avail > 28.0 {
+            let bw = (cw - pad_x - pad_r).max(160.0);
+            let bx = cx + pad_x;
+            r.fill_rounded_rect(bx, picker_top, bw, 1.0, 0.5, Rgba::new(1.0, 1.0, 1.0, 0.16));
+            let hdr_txt = if self.notif_history.is_empty() {
+                tr.notif_center_title.to_uppercase()
+            } else {
+                format!(
+                    "{} ({})",
+                    tr.notif_center_title.to_uppercase(),
+                    self.notif_history.len()
+                )
+            };
+            r.draw_text(
+                &hdr_txt,
+                bx,
+                picker_top + 6.0,
+                bw - 64.0,
+                16.0,
+                family,
+                10.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.70),
+                TextAlign::Left,
+                crisp,
+            );
+            if !self.notif_history.is_empty() {
+                let clr_rect = RectF {
+                    x: bx + bw - 56.0,
+                    y: picker_top + 5.0,
+                    w: 56.0,
+                    h: 18.0,
+                };
+                let clr_hov = clr_rect.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(
+                    clr_rect.x,
+                    clr_rect.y,
+                    clr_rect.w,
+                    clr_rect.h,
+                    7.0,
+                    clr_hov,
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    tr.notif_center_clear,
+                    clr_rect.x,
+                    clr_rect.y,
+                    clr_rect.w,
+                    clr_rect.h,
+                    family,
+                    8.8 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.86),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: clr_rect,
+                    action: WidgetAction::ClearNotifHistory,
+                });
+            }
+
+            let list_y = picker_top + 28.0;
+            let list_h = (cy + ch - 10.0 - list_y).max(20.0);
+            let row_h = 36.0;
+            let row_gap = 4.0;
+            let total_h = (self.notif_history.len().max(1) as f32) * (row_h + row_gap) - row_gap;
+            self.notif_max_scroll = (total_h - list_h).max(0.0);
+            self.notif_scroll_y = self.notif_scroll_y.clamp(0.0, self.notif_max_scroll);
+
+            r.push_rect_clip(bx - 2.0, list_y, bw + 4.0, list_h);
+            if self.notif_history.is_empty() {
+                r.draw_text(
+                    tr.notif_center_empty,
+                    bx,
+                    list_y + 4.0,
+                    bw,
+                    22.0,
+                    family,
+                    10.0 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.54),
+                    TextAlign::Center,
+                    crisp,
+                );
+            } else {
+                let now = Instant::now();
+                let mut ry = list_y - self.notif_scroll_y;
+                for i in 0..self.notif_history.len() {
+                    if ry + row_h >= list_y && ry <= list_y + list_h {
+                        let entry = &self.notif_history[i];
+                        let n = &entry.banner;
+                        let dismiss_rect = RectF {
+                            x: bx + bw - 22.0,
+                            y: ry + 7.0,
+                            w: 20.0,
+                            h: 22.0,
+                        };
+                        let row_rect = RectF {
+                            x: bx,
+                            y: ry,
+                            w: (bw - 26.0).max(80.0),
+                            h: row_h,
+                        };
+                        let row_hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                        let brand_col = Rgba::from_hex(n.accent_hex, 0.92);
+                        r.draw_glass_pill_btn(
+                            row_rect.x,
+                            row_rect.y,
+                            row_rect.w,
+                            row_rect.h,
+                            10.0,
+                            row_hov,
+                            false,
+                            brand_col,
+                        );
+                        // Brand squircle badge
+                        let bsz = 24.0;
+                        let bix = row_rect.x + 6.0;
+                        let biy = ry + (row_h - bsz) * 0.5;
+                        r.fill_rounded_rect(bix, biy, bsz, bsz, 7.0, brand_col);
+                        let badge_fg = if n.accent_hex == "#E2E8F0" {
+                            Rgba::u8(15, 23, 42, 0.96)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.98)
+                        };
+                        r.draw_text(
+                            n.badge_text,
+                            bix,
+                            biy,
+                            bsz,
+                            bsz,
+                            family,
+                            if n.badge_text.len() > 1 {
+                                9.2 * fscale
+                            } else {
+                                11.5 * fscale
+                            },
+                            700,
+                            badge_fg,
+                            TextAlign::Center,
+                            crisp,
+                        );
+
+                        let age_secs = now.saturating_duration_since(entry.received_at).as_secs();
+                        let age_lbl = if age_secs < 60 {
+                            match Lang::from_code(&self.config.language) {
+                                Lang::Vi => "vừa xong".to_string(),
+                                Lang::Zh => "刚刚".to_string(),
+                                Lang::En => "now".to_string(),
+                            }
+                        } else if age_secs < 3600 {
+                            format!("{}m", age_secs / 60)
+                        } else {
+                            format!("{}h", age_secs / 3600)
+                        };
+                        let tx = bix + bsz + 8.0;
+                        let tw = (row_rect.x + row_rect.w - tx - 6.0).max(40.0);
+                        let line1 = format!("{}  \u{00B7}  {}  \u{00B7}  {}", n.app_name, age_lbl, n.title);
+                        r.draw_text(
+                            &line1,
+                            tx,
+                            ry + 3.0,
+                            tw,
+                            15.0,
+                            family,
+                            9.6 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.95),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let line2 = if !n.body.is_empty() {
+                            n.body.as_str()
+                        } else {
+                            tr.notif_center_jump_hint
+                        };
+                        r.draw_text(
+                            line2,
+                            tx,
+                            ry + 18.0,
+                            tw,
+                            14.0,
+                            family,
+                            8.8 * fscale,
+                            400,
+                            Rgba::new(1.0, 1.0, 1.0, 0.62),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: row_rect,
+                            action: WidgetAction::OpenNotifHistory(i),
+                        });
+
+                        let dhov = dismiss_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            dismiss_rect.x,
+                            dismiss_rect.y,
+                            dismiss_rect.w,
+                            dismiss_rect.h,
+                            6.0,
+                            dhov,
+                            false,
+                            accent,
+                        );
+                        r.draw_text(
+                            "\u{00D7}",
+                            dismiss_rect.x,
+                            dismiss_rect.y,
+                            dismiss_rect.w,
+                            dismiss_rect.h,
+                            family,
+                            10.0 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, if dhov { 0.96 } else { 0.68 }),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: dismiss_rect,
+                            action: WidgetAction::DismissNotifHistory(i),
+                        });
+                    }
+                    ry += row_h + row_gap;
+                }
+            }
+            r.pop_rect_clip();
+        } else if self.search_open && picker_avail > 56.0 {
+            let bw = (cw - pad_x - pad_r).max(160.0);
+            let bx = cx + pad_x;
+            r.fill_rounded_rect(bx, picker_top, bw, 1.0, 0.5, Rgba::new(1.0, 1.0, 1.0, 0.16));
+
+            let row1_y = picker_top + 6.0;
+            let targets = [
+                ("Auto", crate::search::SearchTarget::Auto, 34.0f32),
+                ("Sp", crate::search::SearchTarget::Spotify, 24.0f32),
+                ("YTM", crate::search::SearchTarget::YouTubeMusic, 32.0f32),
+                ("YT", crate::search::SearchTarget::YouTube, 24.0f32),
+            ];
+            let pills_total_w: f32 = targets.iter().map(|t| t.2).sum::<f32>() + 3.0 * 3.0;
+            let input_w = (bw - pills_total_w - 6.0).max(90.0);
+            let input_rect = RectF {
+                x: bx,
+                y: row1_y,
+                w: input_w,
+                h: 24.0,
+            };
+            let focused = self.focused_field == Some(FieldId::MusicSearch);
+            r.fill_rounded_rect(
+                input_rect.x,
+                input_rect.y,
+                input_rect.w,
+                input_rect.h,
+                8.0,
+                Rgba::new(0.0, 0.0, 0.0, if focused { 0.44 } else { 0.28 }),
+            );
+            r.draw_rounded_rect(
+                input_rect.x,
+                input_rect.y,
+                input_rect.w,
+                input_rect.h,
+                8.0,
+                if focused { 1.2 } else { 0.8 },
+                if focused {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.18)
+                },
+            );
+            let active_text = if focused {
+                self.edit_buffer.as_str()
+            } else {
+                self.search_query.as_str()
+            };
+            let disp = if active_text.is_empty() && !focused {
+                tr.search_placeholder
+            } else {
+                active_text
+            };
+            r.draw_text(
+                disp,
+                input_rect.x + 8.0,
+                input_rect.y,
+                (input_rect.w - 14.0).max(40.0),
+                input_rect.h,
+                family,
+                10.0 * fscale,
+                500,
+                if active_text.is_empty() && !focused {
+                    Rgba::new(1.0, 1.0, 1.0, 0.42)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.95)
+                },
+                TextAlign::Left,
+                crisp,
+            );
+            if focused {
+                draw_text_caret(
+                    r,
+                    input_rect.x + 8.0,
+                    input_rect.y,
+                    input_rect.h,
+                    &self.edit_buffer,
+                    family,
+                    10.0 * fscale,
+                    500,
+                    input_rect.x + input_rect.w - 6.0,
+                    accent,
+                );
+            }
+            self.widgets.push(HitItem {
+                rect: input_rect,
+                action: WidgetAction::FocusField(FieldId::MusicSearch),
+            });
+
+            let mut px = input_rect.x + input_rect.w + 6.0;
+            for (lbl, tgt, pw) in targets {
+                let pr = RectF {
+                    x: px,
+                    y: row1_y + 1.0,
+                    w: pw,
+                    h: 22.0,
+                };
+                let act = self.search_target == tgt;
+                let hov = pr.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_pill_btn(pr.x, pr.y, pr.w, pr.h, 7.0, hov, act, accent);
+                r.draw_text(
+                    lbl,
+                    pr.x,
+                    pr.y,
+                    pr.w,
+                    pr.h,
+                    family,
+                    8.8 * fscale,
+                    if act { 700 } else { 500 },
+                    if act {
+                        Rgba::new(1.0, 1.0, 1.0, 0.98)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.72)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: pr,
+                    action: WidgetAction::SetSearchTarget(tgt),
+                });
+                px += pw + 3.0;
+            }
+
+            let row2_y = row1_y + 28.0;
+            let has_query = !self.search_query.trim().is_empty();
+            if !has_query {
+                let pl_lbl = format!("{} ({})", tr.search_tab_playlist, self.playlist.items.len());
+                let up_lbl = if self.bridge_queue.is_empty() {
+                    tr.search_tab_up_next.to_string()
+                } else {
+                    format!("{} ({})", tr.search_tab_up_next, self.bridge_queue.len())
+                };
+                let rec_w = (r
+                    .measure_text_width(tr.search_tab_recent, family, 9.2 * fscale, 600)
+                    .ceil()
+                    + 14.0)
+                    .clamp(50.0, 92.0);
+                let pl_w = (r
+                    .measure_text_width(&pl_lbl, family, 9.2 * fscale, 600)
+                    .ceil()
+                    + 14.0)
+                    .clamp(64.0, 118.0);
+                let up_w = (r
+                    .measure_text_width(&up_lbl, family, 9.2 * fscale, 600)
+                    .ceil()
+                    + 14.0)
+                    .clamp(56.0, 118.0);
+                let rec_rect = RectF {
+                    x: bx,
+                    y: row2_y,
+                    w: rec_w,
+                    h: 20.0,
+                };
+                let pl_rect = RectF {
+                    x: rec_rect.x + rec_rect.w + 4.0,
+                    y: row2_y,
+                    w: pl_w,
+                    h: 20.0,
+                };
+                let up_rect = RectF {
+                    x: pl_rect.x + pl_rect.w + 4.0,
+                    y: row2_y,
+                    w: up_w,
+                    h: 20.0,
+                };
+                for (rect, label, active, tab) in [
+                    (rec_rect, tr.search_tab_recent, self.search_tab == SearchTab::Recent, SearchTab::Recent),
+                    (pl_rect, pl_lbl.as_str(), self.search_tab == SearchTab::Playlist, SearchTab::Playlist),
+                    (up_rect, up_lbl.as_str(), self.search_tab == SearchTab::UpNext, SearchTab::UpNext),
+                ] {
+                    let hov = rect.contains(self.mouse_x, self.mouse_y);
+                    r.draw_glass_pill_btn(rect.x, rect.y, rect.w, rect.h, 8.0, hov, active, accent);
+                    r.draw_text(
+                        label,
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        family,
+                        9.2 * fscale,
+                        if active { 700 } else { 500 },
+                        Rgba::new(1.0, 1.0, 1.0, if active { 0.96 } else { 0.72 }),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect,
+                        action: WidgetAction::SelectSearchTab(tab),
+                    });
+                }
+
+                if self.search_tab == SearchTab::Playlist && !self.playlist.items.is_empty() {
+                    let mut rx = bx + bw;
+                    for (lbl, act, action, w_px) in [
+                        (tr.search_clear, false, WidgetAction::ClearPlaylist, 40.0f32),
+                        (tr.search_loop, self.playlist.loop_all, WidgetAction::TogglePlaylistLoop, 38.0f32),
+                        (tr.search_shuffle, self.playlist.shuffle, WidgetAction::TogglePlaylistShuffle, 46.0f32),
+                    ] {
+                        rx -= w_px;
+                        let br = RectF {
+                            x: rx,
+                            y: row2_y,
+                            w: w_px,
+                            h: 20.0,
+                        };
+                        let hov = br.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(br.x, br.y, br.w, br.h, 7.0, hov, act, accent);
+                        r.draw_text(
+                            lbl,
+                            br.x,
+                            br.y,
+                            br.w,
+                            br.h,
+                            family,
+                            8.6 * fscale,
+                            if act { 700 } else { 500 },
+                            Rgba::new(1.0, 1.0, 1.0, if act { 0.96 } else { 0.74 }),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem { rect: br, action });
+                        rx -= 4.0;
+                    }
+                }
+            }
+
+            let mut list_y = if has_query { row1_y + 30.0 } else { row2_y + 25.0 };
+            let max_y = cy + ch - 6.0;
+            if has_query {
+                if self.search_loading {
+                    r.draw_text(
+                        tr.search_searching,
+                        bx,
+                        list_y,
+                        bw,
+                        20.0,
+                        family,
+                        9.8 * fscale,
+                        600,
+                        accent,
+                        TextAlign::Left,
+                        crisp,
+                    );
+                } else if self.search_results.is_empty() {
+                    r.draw_text(
+                        tr.search_no_results,
+                        bx,
+                        list_y,
+                        bw,
+                        20.0,
+                        family,
+                        9.8 * fscale,
+                        500,
+                        Rgba::new(1.0, 1.0, 1.0, 0.56),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                } else {
+                    for i in 0..self.search_results.len().min(5) {
+                        if list_y + 22.0 > max_y {
+                            break;
+                        }
+                        let add_rect = RectF {
+                            x: bx + bw - 24.0,
+                            y: list_y,
+                            w: 24.0,
+                            h: 22.0,
+                        };
+                        let row_rect = RectF {
+                            x: bx,
+                            y: list_y,
+                            w: (bw - 28.0).max(80.0),
+                            h: 22.0,
+                        };
+                        let hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            row_rect.x,
+                            row_rect.y,
+                            row_rect.w,
+                            row_rect.h,
+                            7.0,
+                            hov,
+                            false,
+                            accent,
+                        );
+                        let t = &self.search_results[i];
+                        let lbl = if t.artist.is_empty() {
+                            t.title.clone()
+                        } else {
+                            format!("{} — {}", t.title, t.artist)
+                        };
+                        r.draw_text(
+                            &lbl,
+                            row_rect.x + 8.0,
+                            row_rect.y,
+                            (row_rect.w - 14.0).max(40.0),
+                            row_rect.h,
+                            family,
+                            9.6 * fscale,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, 0.90),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: row_rect,
+                            action: WidgetAction::PlaySearchResult(i),
+                        });
+                        let add_hov = add_rect.contains(self.mouse_x, self.mouse_y);
+                        let in_pl = self
+                            .playlist
+                            .items
+                            .iter()
+                            .any(|p| p.dedup_key() == t.dedup_key());
+                        r.draw_glass_pill_btn(
+                            add_rect.x,
+                            add_rect.y,
+                            add_rect.w,
+                            add_rect.h,
+                            7.0,
+                            add_hov,
+                            in_pl,
+                            accent,
+                        );
+                        r.draw_text(
+                            if in_pl { "\u{2713}" } else { "+" },
+                            add_rect.x,
+                            add_rect.y,
+                            add_rect.w,
+                            add_rect.h,
+                            family,
+                            10.5 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.94),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: add_rect,
+                            action: WidgetAction::QueueSearchResult(i),
+                        });
+                        list_y += 26.0;
+                    }
+                }
+            } else if self.search_tab == SearchTab::Recent {
+                let cur_key = format!(
+                    "{}|{}",
+                    self.media.title.trim().to_ascii_lowercase(),
+                    self.media.artist.trim().to_ascii_lowercase()
+                );
+                let recents: Vec<crate::search::SearchTrack> = self
+                    .recent_tracks
+                    .iter()
+                    .filter(|t| t.dedup_key() != cur_key)
+                    .take(5)
+                    .cloned()
+                    .collect();
+                if recents.is_empty() {
+                    r.draw_text(
+                        tr.search_empty_recent,
+                        bx,
+                        list_y,
+                        bw,
+                        20.0,
+                        family,
+                        9.6 * fscale,
+                        500,
+                        Rgba::new(1.0, 1.0, 1.0, 0.52),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                } else {
+                    for (i, t) in recents.iter().enumerate() {
+                        if list_y + 22.0 > max_y {
+                            break;
+                        }
+                        let row_rect = RectF {
+                            x: bx,
+                            y: list_y,
+                            w: bw,
+                            h: 22.0,
+                        };
+                        let hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            row_rect.x,
+                            row_rect.y,
+                            row_rect.w,
+                            row_rect.h,
+                            7.0,
+                            hov,
+                            false,
+                            accent,
+                        );
+                        let lbl = if t.artist.is_empty() {
+                            t.title.clone()
+                        } else {
+                            format!("{} — {}", t.title, t.artist)
+                        };
+                        r.draw_text(
+                            &lbl,
+                            row_rect.x + 8.0,
+                            row_rect.y,
+                            (row_rect.w - 16.0).max(40.0),
+                            row_rect.h,
+                            family,
+                            9.6 * fscale,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, 0.88),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: row_rect,
+                            action: WidgetAction::PlayRecentTrack(i),
+                        });
+                        list_y += 26.0;
+                    }
+                }
+            } else if self.search_tab == SearchTab::UpNext {
+                let list_h = (max_y - list_y).max(20.0);
+                let row_h = 24.0;
+                let row_gap = 2.0;
+                let total_h =
+                    (self.bridge_queue.len().max(1) as f32) * (row_h + row_gap) - row_gap;
+                self.queue_max_scroll = (total_h - list_h).max(0.0);
+                self.queue_scroll_y = self.queue_scroll_y.clamp(0.0, self.queue_max_scroll);
+
+                r.push_rect_clip(bx - 2.0, list_y, bw + 4.0, list_h);
+                if self.bridge_queue.is_empty() {
+                    r.draw_text(
+                        tr.search_empty_up_next,
+                        bx,
+                        list_y + 2.0,
+                        bw,
+                        20.0,
+                        family,
+                        9.4 * fscale,
+                        500,
+                        Rgba::new(1.0, 1.0, 1.0, 0.52),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                } else {
+                    let mut ry = list_y - self.queue_scroll_y;
+                    for i in 0..self.bridge_queue.len() {
+                        if ry + row_h >= list_y && ry <= list_y + list_h {
+                            let item = &self.bridge_queue[i];
+                            let row_rect = RectF {
+                                x: bx,
+                                y: ry,
+                                w: bw,
+                                h: row_h,
+                            };
+                            let hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                            r.draw_glass_pill_btn(
+                                row_rect.x,
+                                row_rect.y,
+                                row_rect.w,
+                                row_rect.h,
+                                7.0,
+                                hov,
+                                item.active,
+                                accent,
+                            );
+                            let idx_txt = if item.active {
+                                "\u{25B6}".to_string()
+                            } else {
+                                format!("{}", item.index + 1)
+                            };
+                            r.draw_text(
+                                &idx_txt,
+                                row_rect.x + 6.0,
+                                row_rect.y,
+                                18.0,
+                                row_rect.h,
+                                family,
+                                8.8 * fscale,
+                                700,
+                                if item.active {
+                                    accent
+                                } else {
+                                    Rgba::new(1.0, 1.0, 1.0, 0.50)
+                                },
+                                TextAlign::Center,
+                                crisp,
+                            );
+                            let dur_w = if item.duration.is_empty() { 0.0 } else { 38.0 };
+                            let lbl = if item.artist.is_empty() {
+                                item.title.clone()
+                            } else {
+                                format!("{} — {}", item.title, item.artist)
+                            };
+                            r.draw_text(
+                                &lbl,
+                                row_rect.x + 26.0,
+                                row_rect.y,
+                                (row_rect.w - 32.0 - dur_w).max(40.0),
+                                row_rect.h,
+                                family,
+                                9.5 * fscale,
+                                if item.active { 700 } else { 500 },
+                                Rgba::new(1.0, 1.0, 1.0, if item.active { 0.98 } else { 0.88 }),
+                                TextAlign::Left,
+                                crisp,
+                            );
+                            if !item.duration.is_empty() {
+                                r.draw_text(
+                                    &item.duration,
+                                    row_rect.x + row_rect.w - dur_w - 6.0,
+                                    row_rect.y,
+                                    dur_w,
+                                    row_rect.h,
+                                    family,
+                                    8.8 * fscale,
+                                    500,
+                                    Rgba::new(1.0, 1.0, 1.0, 0.56),
+                                    TextAlign::Right,
+                                    crisp,
+                                );
+                            }
+                            self.widgets.push(HitItem {
+                                rect: row_rect,
+                                action: WidgetAction::PlayBridgeQueueItem(i),
+                            });
+                        }
+                        ry += row_h + row_gap;
+                    }
+                }
+                r.pop_rect_clip();
+            } else if self.playlist.items.is_empty() {
+                r.draw_text(
+                    tr.search_empty_playlist,
+                    bx,
+                    list_y,
+                    bw,
+                    20.0,
+                    family,
+                    9.6 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.52),
+                    TextAlign::Left,
+                    crisp,
+                );
+            } else {
+                let row_h = 22.0;
+                let row_gap = 4.0;
+                let list_h = (max_y - list_y).max(24.0);
+                let total_h = (self.playlist.items.len() as f32) * (row_h + row_gap) - row_gap;
+                self.queue_max_scroll = (total_h - list_h).max(0.0);
+                self.queue_scroll_y = self.queue_scroll_y.clamp(0.0, self.queue_max_scroll);
+                r.push_rect_clip(bx, list_y, bw, list_h);
+                let mut ry = list_y - self.queue_scroll_y;
+                for i in 0..self.playlist.items.len() {
+                    if ry + row_h >= list_y && ry <= list_y + list_h {
+                        let is_cur = self.playlist.active && self.playlist.current_idx == Some(i);
+                        let rm_rect = RectF {
+                            x: bx + bw - 20.0,
+                            y: ry,
+                            w: 20.0,
+                            h: row_h,
+                        };
+                        let dn_rect = RectF {
+                            x: rm_rect.x - 20.0,
+                            y: ry,
+                            w: 18.0,
+                            h: row_h,
+                        };
+                        let up_rect = RectF {
+                            x: dn_rect.x - 20.0,
+                            y: ry,
+                            w: 18.0,
+                            h: row_h,
+                        };
+                        let row_rect = RectF {
+                            x: bx,
+                            y: ry,
+                            w: (up_rect.x - bx - 4.0).max(80.0),
+                            h: row_h,
+                        };
+                        let hov = row_rect.contains(self.mouse_x, self.mouse_y);
+                        r.draw_glass_pill_btn(
+                            row_rect.x,
+                            row_rect.y,
+                            row_rect.w,
+                            row_rect.h,
+                            7.0,
+                            hov,
+                            is_cur,
+                            accent,
+                        );
+                        let t = &self.playlist.items[i];
+                        let lbl = if t.artist.is_empty() {
+                            t.title.clone()
+                        } else {
+                            format!("{} — {}", t.title, t.artist)
+                        };
+                        r.draw_text(
+                            &lbl,
+                            row_rect.x + 8.0,
+                            row_rect.y,
+                            (row_rect.w - 12.0).max(40.0),
+                            row_rect.h,
+                            family,
+                            9.6 * fscale,
+                            if is_cur { 700 } else { 500 },
+                            Rgba::new(1.0, 1.0, 1.0, if is_cur { 0.98 } else { 0.88 }),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: row_rect,
+                            action: WidgetAction::PlayPlaylistTrack(i),
+                        });
+                        for (br, sym, act) in [
+                            (up_rect, "\u{2191}", WidgetAction::MovePlaylistTrack(i, -1)),
+                            (dn_rect, "\u{2193}", WidgetAction::MovePlaylistTrack(i, 1)),
+                            (rm_rect, "\u{00D7}", WidgetAction::RemovePlaylistTrack(i)),
+                        ] {
+                            let bh = br.contains(self.mouse_x, self.mouse_y);
+                            r.draw_glass_pill_btn(br.x, br.y, br.w, br.h, 6.0, bh, false, accent);
+                            r.draw_text(
+                                sym,
+                                br.x,
+                                br.y,
+                                br.w,
+                                br.h,
+                                family,
+                                9.5 * fscale,
+                                600,
+                                Rgba::new(1.0, 1.0, 1.0, 0.82),
+                                TextAlign::Center,
+                                crisp,
+                            );
+                            self.widgets.push(HitItem { rect: br, action: act });
+                        }
+                    }
+                    ry += row_h + row_gap;
+                }
+                r.pop_rect_clip();
+            }
         }
         draw_page_dots(r, &mut self.widgets, ExpandedPanel::Media);
     }
@@ -7061,6 +9288,44 @@ impl UiState {
                     tr.ambient_sub,
                     amb,
                     WidgetAction::ToggleAmbientGlow,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let marq_on = self.config.title_marquee;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.title_marquee_title,
+                    tr.title_marquee_sub,
+                    marq_on,
+                    WidgetAction::ToggleTitleMarquee,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let badge_on = self.config.show_app_badge;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.show_app_badge_title,
+                    tr.show_app_badge_sub,
+                    badge_on,
+                    WidgetAction::ToggleShowAppBadge,
                     accent,
                     family,
                     fscale,
@@ -7762,6 +10027,31 @@ impl UiState {
                         crisp,
                     );
 
+                    let exp_fs_pct =
+                        (self.config.lyrics_expanded_font_scale.clamp(0.80, 1.80) * 100.0).round();
+                    let exp_fs_sub = i18n::lyrics_exp_font_sub(lang, exp_fs_pct);
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.lyrics_exp_font_title,
+                        &exp_fs_sub,
+                        SliderId::LyricsExpandedFontScale,
+                        exp_fs_pct,
+                        80.0,
+                        180.0,
+                        FieldId::LyricsExpandedFontScale,
+                        "%",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
                     // Lyric transition speed slider + exact numeric input
                     let lspd = self.config.lyrics_transition_speed.clamp(0.3, 2.5);
                     let lspd_sub = i18n::lyrics_speed_sub(lang, lspd);
@@ -8047,6 +10337,37 @@ impl UiState {
                     crisp,
                 );
 
+                if auto_hide_edge {
+                    let hide_mode = self.config.auto_hide_edge_mode.clone();
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.auto_hide_mode_title,
+                        tr.auto_hide_mode_sub,
+                        &[
+                            (
+                                tr.auto_hide_tab_strip,
+                                hide_mode != "always",
+                                WidgetAction::SetAutoHideEdgeMode("tab-strip"),
+                            ),
+                            (
+                                tr.auto_hide_always,
+                                hide_mode == "always",
+                                WidgetAction::SetAutoHideEdgeMode("always"),
+                            ),
+                        ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
+
                 let keep_expanded = self.config.keep_expanded;
                 y = self.draw_toggle_row(
                     r,
@@ -8103,6 +10424,133 @@ impl UiState {
                     base_w,
                     crisp,
                 );
+
+                let wx_f = self.config.weather_fahrenheit;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.weather_unit_title,
+                    tr.weather_unit_sub,
+                    wx_f,
+                    WidgetAction::ToggleWeatherFahrenheit,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                {
+                    let row_h = 56.0;
+                    if y + row_h > view_y && y < view_y + view_h {
+                        r.fill_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            row_h,
+                            12.0,
+                            Rgba::new(1.0, 1.0, 1.0, 0.055),
+                        );
+                        r.draw_rounded_rect(
+                            inner_x,
+                            y,
+                            row_w,
+                            row_h,
+                            12.0,
+                            0.8,
+                            Rgba::new(1.0, 1.0, 1.0, 0.12),
+                        );
+                        let field_w = 136.0;
+                        let text_w = (row_w - field_w - 28.0).max(80.0);
+                        r.draw_text(
+                            tr.weather_city_title,
+                            inner_x + 12.0,
+                            y + 9.0,
+                            text_w,
+                            18.0,
+                            family,
+                            12.0 * fscale,
+                            base_w.max(600),
+                            Rgba::new(1.0, 1.0, 1.0, 0.95),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        r.draw_text(
+                            tr.weather_city_sub,
+                            inner_x + 12.0,
+                            y + 28.0,
+                            text_w,
+                            18.0,
+                            family,
+                            10.0 * fscale,
+                            400,
+                            Rgba::new(1.0, 1.0, 1.0, 0.56),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let box_rect = RectF {
+                            x: inner_x + row_w - field_w - 10.0,
+                            y: y + 14.0,
+                            w: field_w,
+                            h: 28.0,
+                        };
+                        let focused = self.focused_field == Some(FieldId::WeatherCity);
+                        r.fill_rounded_rect(
+                            box_rect.x,
+                            box_rect.y,
+                            box_rect.w,
+                            box_rect.h,
+                            8.0,
+                            Rgba::new(0.0, 0.0, 0.0, if focused { 0.42 } else { 0.26 }),
+                        );
+                        r.draw_rounded_rect(
+                            box_rect.x,
+                            box_rect.y,
+                            box_rect.w,
+                            box_rect.h,
+                            8.0,
+                            if focused { 1.3 } else { 0.8 },
+                            if focused {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.18)
+                            },
+                        );
+                        let disp = if focused {
+                            format!("{}|", self.edit_buffer)
+                        } else if self.config.weather_city.trim().is_empty() {
+                            tr.weather_city_auto.to_string()
+                        } else {
+                            self.config.weather_city.clone()
+                        };
+                        r.draw_text(
+                            &disp,
+                            box_rect.x + 8.0,
+                            box_rect.y,
+                            box_rect.w - 16.0,
+                            box_rect.h,
+                            family,
+                            10.5 * fscale,
+                            500,
+                            if !focused && self.config.weather_city.trim().is_empty() {
+                                Rgba::new(1.0, 1.0, 1.0, 0.44)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.94)
+                            },
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: box_rect,
+                            action: WidgetAction::FocusField(FieldId::WeatherCity),
+                        });
+                    }
+                    y += row_h + 7.0;
+                }
 
                 let ghost_on = self.config.ghost_mode;
                 y = self.draw_toggle_row(
@@ -9487,6 +11935,120 @@ fn draw_skip_icon(r: &NativeRenderer, cx: f32, cy: f32, forward: bool, color: Rg
     }
 }
 
+fn draw_bell_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Clean geometric notification bell: dome + flared base + clapper
+    r.draw_rounded_rect(cx - 3.8, cy - 5.2, 7.6, 8.2, 3.8, 1.4, color);
+    r.draw_line(cx - 5.4, cy + 3.0, cx + 5.4, cy + 3.0, 1.5, color);
+    r.fill_circle(cx, cy + 5.2, 1.3, color);
+    r.draw_line(cx, cy - 6.6, cx, cy - 5.2, 1.4, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_caret(
+    r: &mut NativeRenderer,
+    text_x: f32,
+    box_y: f32,
+    box_h: f32,
+    text: &str,
+    family: &str,
+    size: f32,
+    weight: u16,
+    max_x: f32,
+    accent: Rgba,
+) {
+    let tw = if text.is_empty() {
+        0.0
+    } else {
+        r.measure_text_width(text, family, size, weight)
+    };
+    let cx = (text_x + tw + 1.0).min(max_x);
+    let ch = (box_h * 0.56).clamp(10.0, 16.0);
+    let cy = box_y + (box_h - ch) * 0.5;
+    r.fill_rounded_rect(cx, cy, 1.4, ch, 0.7, accent);
+}
+
+fn draw_search_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_circle(cx - 1.5, cy - 1.5, 4.4, 1.5, color);
+    r.draw_line(cx + 1.8, cy + 1.8, cx + 5.8, cy + 5.8, 1.7, color);
+}
+
+fn draw_weather_icon(
+    r: &NativeRenderer,
+    cx: f32,
+    cy: f32,
+    icon: crate::widgets::WeatherIcon,
+    is_day: bool,
+    accent: Rgba,
+) {
+    use crate::widgets::WeatherIcon;
+    let sun = Rgba::u8(251, 191, 36, 0.96);
+    let moon = Rgba::u8(203, 213, 225, 0.92);
+    let cloud = Rgba::new(0.95, 0.97, 1.0, 0.90);
+    let drop_c = Rgba::new(accent.r, accent.g, accent.b, 0.95);
+    match icon {
+        WeatherIcon::Clear => {
+            if is_day {
+                r.fill_circle(cx, cy, 6.5, sun);
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                    r.draw_line(
+                        cx + a.cos() * 8.5,
+                        cy + a.sin() * 8.5,
+                        cx + a.cos() * 11.5,
+                        cy + a.sin() * 11.5,
+                        1.5,
+                        sun,
+                    );
+                }
+            } else {
+                r.fill_circle(cx, cy, 7.2, moon);
+                r.fill_circle(cx + 3.2, cy - 2.2, 5.6, Rgba::new(0.08, 0.10, 0.15, 0.95));
+            }
+        }
+        WeatherIcon::PartlyCloudy => {
+            r.fill_circle(cx - 4.0, cy - 4.0, 5.2, if is_day { sun } else { moon });
+            r.fill_circle(cx + 1.5, cy + 1.0, 5.2, cloud);
+            r.fill_circle(cx - 4.0, cy + 2.5, 4.0, cloud);
+            r.fill_rounded_rect(cx - 8.0, cy + 1.0, 15.0, 5.5, 2.75, cloud);
+        }
+        WeatherIcon::Cloudy | WeatherIcon::Fog => {
+            r.fill_circle(cx - 2.0, cy - 1.5, 5.5, cloud);
+            r.fill_circle(cx + 4.0, cy + 0.5, 4.5, cloud);
+            r.fill_rounded_rect(cx - 8.5, cy - 0.5, 17.5, 6.2, 3.1, cloud);
+            if matches!(icon, WeatherIcon::Fog) {
+                r.draw_line(cx - 7.5, cy + 8.5, cx + 7.5, cy + 8.5, 1.4, cloud.with_alpha(0.65));
+            }
+        }
+        WeatherIcon::Drizzle | WeatherIcon::Rain => {
+            r.fill_circle(cx - 2.0, cy - 3.5, 5.0, cloud);
+            r.fill_circle(cx + 3.5, cy - 1.5, 4.2, cloud);
+            r.fill_rounded_rect(cx - 8.0, cy - 2.5, 16.5, 5.5, 2.75, cloud);
+            let n = if matches!(icon, WeatherIcon::Rain) { 3 } else { 2 };
+            for i in 0..n {
+                let dx = cx - 4.5 + i as f32 * 4.5;
+                r.draw_line(dx, cy + 5.0, dx - 1.5, cy + 10.0, 1.6, drop_c);
+            }
+        }
+        WeatherIcon::Snow => {
+            r.fill_circle(cx - 2.0, cy - 3.5, 5.0, cloud);
+            r.fill_circle(cx + 3.5, cy - 1.5, 4.2, cloud);
+            r.fill_rounded_rect(cx - 8.0, cy - 2.5, 16.5, 5.5, 2.75, cloud);
+            for i in 0..3 {
+                let dx = cx - 5.0 + i as f32 * 5.0;
+                r.fill_circle(dx, cy + 7.5 + (i % 2) as f32 * 2.0, 1.5, Rgba::new(1.0, 1.0, 1.0, 0.92));
+            }
+        }
+        WeatherIcon::Storm => {
+            r.fill_circle(cx - 2.0, cy - 3.5, 5.0, cloud);
+            r.fill_circle(cx + 3.5, cy - 1.5, 4.2, cloud);
+            r.fill_rounded_rect(cx - 8.0, cy - 2.5, 16.5, 5.5, 2.75, cloud);
+            r.draw_line(cx + 1.0, cy + 3.5, cx - 2.0, cy + 7.5, 1.8, sun);
+            r.draw_line(cx - 2.0, cy + 7.5, cx + 1.5, cy + 7.5, 1.8, sun);
+            r.draw_line(cx + 1.5, cy + 7.5, cx - 1.0, cy + 11.5, 1.8, sun);
+        }
+    }
+}
+
 fn draw_volume_icon(r: &NativeRenderer, cx: f32, cy: f32, muted: bool, color: Rgba) {
     r.fill_rounded_rect(cx - 6.0, cy - 2.5, 3.5, 5.0, 1.0, color);
     r.fill_triangle((cx - 3.0, cy - 2.5), (cx - 3.0, cy + 2.5), (cx + 1.5, cy - 5.5), color);
@@ -9546,6 +12108,42 @@ fn draw_check_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_line(cx - 1.2, cy + 3.2, cx + 4.4, cy - 3.0, 1.8, color);
 }
 
+pub fn battery_tier_color(percent: u8, charging: bool, alpha: f32) -> Rgba {
+    if charging {
+        Rgba::u8(52, 211, 153, alpha)
+    } else if percent <= 20 {
+        Rgba::u8(248, 113, 113, alpha)
+    } else if percent <= 60 {
+        Rgba::u8(250, 204, 21, alpha)
+    } else {
+        Rgba::u8(74, 222, 128, alpha)
+    }
+}
+
+pub fn vibrant_art_accent(tint: Rgba) -> Rgba {
+    let max_c = tint.r.max(tint.g).max(tint.b).max(0.001);
+    let min_c = tint.r.min(tint.g).min(tint.b);
+    let lift = if max_c < 0.72 { 0.72 / max_c } else { 1.0 };
+    let mut r = (tint.r * lift).clamp(0.0, 1.0);
+    let mut g = (tint.g * lift).clamp(0.0, 1.0);
+    let mut b = (tint.b * lift).clamp(0.0, 1.0);
+    let sat = (max_c - min_c) / max_c;
+    if sat > 0.08 && sat < 0.45 {
+        let avg = (r + g + b) / 3.0;
+        let boost = 1.28;
+        r = (avg + (r - avg) * boost).clamp(0.0, 1.0);
+        g = (avg + (g - avg) * boost).clamp(0.0, 1.0);
+        b = (avg + (b - avg) * boost).clamp(0.0, 1.0);
+    }
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if luma < 0.48 {
+        let mix = ((0.48 - luma) / 0.48).clamp(0.0, 0.55);
+        r += (1.0 - r) * mix;
+        g += (1.0 - g) * mix;
+        b += (1.0 - b) * mix;
+    }
+    Rgba::new(r, g, b, 1.0)
+}
 fn draw_battery_icon(
     r: &NativeRenderer,
     x: f32,
@@ -9559,13 +12157,7 @@ fn draw_battery_icon(
     let bh = (10.0 * s).round();
     let bx = x.round();
     let by = (mid_y - bh * 0.5).round();
-    let col = if charging {
-        Rgba::u8(52, 211, 153, 0.96)
-    } else if percent <= 20 {
-        Rgba::u8(248, 113, 113, 0.96)
-    } else {
-        Rgba::new(1.0, 1.0, 1.0, 0.92)
-    };
+    let col = battery_tier_color(percent, charging, 0.96);
     let stroke = (1.2 * s).max(1.0);
     r.draw_rounded_rect(
         bx + 0.5,
@@ -10569,10 +13161,13 @@ mod tests {
             Some(UiEffect::AdjustVolume(4))
         ));
 
-        // Expanded Island -> wheel down cycles Media -> Focus -> Shelf -> Perf -> Media
+        // Expanded Island -> wheel down cycles Media -> Widgets -> Focus -> Shelf -> Perf -> Media
         ui.expanded = true;
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
         assert!(!ui.wants_live_sys_stats());
+        let fx_wx = ui.on_wheel(-120);
+        assert!(matches!(fx_wx.first(), Some(UiEffect::RefreshWeather { force: false })));
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
         assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Focus);
         assert!(ui.on_wheel(-120).is_empty());
@@ -10659,6 +13254,7 @@ mod tests {
     fn auto_hide_edge_tucks_to_slim_lip_and_widens_hover_trigger() {
         let cfg = AppConfig {
             auto_hide_edge: true,
+            auto_hide_edge_mode: "always".to_string(),
             ..Default::default()
         };
         let hw = HardwareProfile {
@@ -10709,6 +13305,7 @@ mod tests {
     fn auto_hide_edge_skips_idle_rustamic_pill() {
         let cfg = AppConfig {
             auto_hide_edge: true,
+            auto_hide_edge_mode: "always".to_string(),
             instant_collapse: true,
             show_clock: false,
             show_battery: false,
@@ -10913,5 +13510,418 @@ mod tests {
             let _ = ui.tick(0.016);
         }
         assert!(!ui.is_spring_moving());
+    }
+
+    #[test]
+    fn settings_auto_collapses_on_hover_leave_unless_editing_or_kept_expanded() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+
+        let mut ui = UiState::new(
+            AppConfig {
+                instant_collapse: true,
+                ..Default::default()
+            },
+            hw.clone(),
+        );
+        ui.expanded = true;
+        ui.settings_open = true;
+        ui.on_hover_enter();
+        ui.on_hover_leave();
+        assert!(!ui.expanded);
+        assert!(!ui.settings_open);
+
+        let mut ui_delay = UiState::new(
+            AppConfig {
+                instant_collapse: false,
+                auto_collapse_ms: 200,
+                ..Default::default()
+            },
+            hw.clone(),
+        );
+        ui_delay.expanded = true;
+        ui_delay.settings_open = true;
+        ui_delay.on_hover_enter();
+        ui_delay.on_hover_leave();
+        assert!(ui_delay.expanded);
+        assert!(ui_delay.settings_open);
+        assert!(ui_delay.collapse_at.is_some());
+        ui_delay.collapse_at = Some(Instant::now() - std::time::Duration::from_secs(1));
+        let _ = ui_delay.tick(0.016);
+        assert!(!ui_delay.expanded);
+        assert!(!ui_delay.settings_open);
+
+        let mut ui_edit = UiState::new(
+            AppConfig {
+                instant_collapse: true,
+                ..Default::default()
+            },
+            hw.clone(),
+        );
+        ui_edit.expanded = true;
+        ui_edit.settings_open = true;
+        ui_edit.focused_field = Some(FieldId::FontScale);
+        ui_edit.on_hover_enter();
+        ui_edit.on_hover_leave();
+        assert!(ui_edit.expanded);
+        assert!(ui_edit.settings_open);
+        let _ = ui_edit.on_char('\x1b');
+        assert!(!ui_edit.expanded);
+        assert!(!ui_edit.settings_open);
+
+        let mut ui_keep = UiState::new(
+            AppConfig {
+                keep_expanded: true,
+                instant_collapse: true,
+                ..Default::default()
+            },
+            hw.clone(),
+        );
+        ui_keep.expanded = true;
+        ui_keep.settings_open = true;
+        ui_keep.on_hover_enter();
+        ui_keep.on_hover_leave();
+        assert!(ui_keep.expanded);
+        assert!(ui_keep.settings_open);
+    }
+
+    #[test]
+    fn expanded_lyrics_font_scale_grows_stage_independently_of_ui_font_scale() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(
+            AppConfig {
+                show_lyrics: true,
+                lyrics_expanded_font_scale: 1.0,
+                ..Default::default()
+            },
+            hw,
+        );
+        ui.expanded = true;
+        ui.media.has_session = true;
+        ui.media.is_playing = true;
+        ui.media.title = "Song".into();
+        ui.media.artist = "Artist".into();
+        ui.lyrics.track_key = "Song|Artist".into();
+        ui.lyrics.status = LyricStatus::Ready;
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 1.0,
+            text: "Hello world".into(),
+        });
+
+        let (_, h_default, _) = ui.target_size();
+        ui.config.lyrics_expanded_font_scale = 1.6;
+        let (_, h_large, _) = ui.target_size();
+        assert!(h_large > h_default + 30.0);
+
+        ui.settings_open = true;
+        let (sw, sh, _) = ui.target_size();
+        assert_eq!((sw, sh), (536.0, 412.0));
+    }
+
+    #[test]
+    fn file_shelf_drag_hover_drag_out_and_battery_color_tiers() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(
+            AppConfig {
+                pinned_files: vec!["C:\\tmp\\doc.pdf".to_string()],
+                ..Default::default()
+            },
+            hw,
+        );
+        ui.on_external_drag_hover();
+        assert!(ui.expanded);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shelf);
+
+        // Press row + short click up -> OpenFilePath
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 0.0, w: 100.0, h: 28.0 },
+            action: WidgetAction::ShelfPressFile(0),
+        });
+        let _ = ui.on_mouse_down(20.0, 14.0);
+        let up_fx = ui.on_mouse_up(21.0);
+        assert!(up_fx.iter().any(|e| matches!(e, UiEffect::OpenFilePath(p) if p == "C:\\tmp\\doc.pdf")));
+
+        // Press row + drag >= 5 DIP -> StartFileDragOut
+        let _ = ui.on_mouse_down(20.0, 14.0);
+        let drag_fx = ui.on_mouse_move(30.0, 14.0);
+        assert!(drag_fx.iter().any(|e| matches!(e, UiEffect::StartFileDragOut(p) if p == "C:\\tmp\\doc.pdf")));
+
+        // Battery color tiers: <=20 red, 21..=60 yellow, >60 green
+        let red = battery_tier_color(15, false, 1.0);
+        assert!(red.r > 0.9 && red.g < 0.6);
+        let yellow = battery_tier_color(45, false, 1.0);
+        assert!(yellow.r > 0.9 && yellow.g > 0.7 && yellow.b < 0.2);
+        let green = battery_tier_color(85, false, 1.0);
+        assert!(green.g > 0.8 && green.r < 0.5);
+    }
+
+    #[test]
+    fn media_player_art_accent_track_switch_hold_and_toggles() {
+        let dark_red = Rgba::new(0.22, 0.05, 0.06, 1.0);
+        let lifted = vibrant_art_accent(dark_red);
+        let luma = 0.299 * lifted.r + 0.587 * lifted.g + 0.114 * lifted.b;
+        assert!(luma >= 0.45, "lifted luma should be readable, got {luma}");
+        assert!(lifted.r > lifted.g && lifted.r > lifted.b);
+
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        ui.hovered = true;
+        ui.media.has_session = true;
+        ui.media.title = "Song A".into();
+        ui.media.artist = "Artist".into();
+        ui.lyrics.track_key = "Song A|Artist".into();
+        ui.lyrics.status = LyricStatus::Ready;
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 1.0,
+            text: "Lyric A".into(),
+        });
+
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 0.0, w: 30.0, h: 30.0 },
+            action: WidgetAction::MediaNext,
+        });
+        let _ = ui.on_mouse_down(15.0, 15.0);
+        ui.on_hover_leave();
+        // Clicking Next must hold the Island expanded instead of collapsing instantly!
+        assert!(ui.expanded);
+        assert!(ui.collapse_at.is_some());
+
+        // Switching track holds expanded lyrics stage until NotFound clears it
+        let mut next_media = ui.media.clone();
+        next_media.title = "Song B".into();
+        ui.on_media_update(next_media);
+        assert!(ui.should_show_expanded_lyrics_stage());
+        ui.on_lyrics_update(TrackLyrics {
+            track_key: "Song B|Artist".into(),
+            status: LyricStatus::NotFound,
+            lines: Vec::new(),
+            duration_secs: None,
+        });
+        assert!(!ui.should_show_expanded_lyrics_stage());
+    }
+
+    #[test]
+    fn notification_backlog_records_dedups_opens_and_clears() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        let base_h = ui.target_size().1;
+
+        let mk = |id: u64, app: &str, title: &str, body: &str, hwnd: isize, hint: &str| NotifBanner {
+            id,
+            app_name: app.into(),
+            title: title.into(),
+            body: body.into(),
+            accent_hex: "#5865F2",
+            badge_text: "D",
+            target_hwnd: hwnd,
+            app_match_hint: hint.into(),
+            unread_count: 0,
+        };
+
+        ui.on_notification(mk(1, "Discord", "Alex", "Hey!", 0, "Discord|com.squirrel.Discord.Discord"));
+        ui.on_notification(mk(2, "Discord", "Alex", "Hey!", 0, "Discord|com.squirrel.Discord.Discord"));
+        ui.on_notification(mk(3, "Zalo", "Minh", "Ping", 42, "Zalo"));
+        assert_eq!(ui.notif_history.len(), 2, "duplicate notification must deduplicate");
+        assert_eq!(ui.notif_history[0].banner.app_name, "Zalo");
+        assert_eq!(ui.unread_notif_count(), 2);
+
+        // Clicking live banner activates target app & marks that entry read
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 0.0, w: 80.0, h: 40.0 },
+            action: WidgetAction::OpenNotif,
+        });
+        let (fx, _) = ui.on_mouse_down(20.0, 20.0);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::ActivateNotification { target_hwnd: 42, app_match_hint } if app_match_hint == "Zalo"
+        )));
+        assert_eq!(ui.unread_notif_count(), 1);
+
+        // Opening Notification Center drawer marks remaining unread as read & expands height
+        ui.expanded_panel = ExpandedPanel::Focus;
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 100.0, y: 0.0, w: 30.0, h: 30.0 },
+            action: WidgetAction::ToggleNotifCenter,
+        });
+        let _ = ui.on_mouse_down(115.0, 15.0);
+        assert!(ui.notif_center_open);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+        assert_eq!(ui.unread_notif_count(), 0);
+        assert!(ui.target_size().1 > base_h + 60.0);
+
+        // Clicking backlog entry #1 (Discord) activates its app & closes drawer
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 60.0, w: 120.0, h: 36.0 },
+            action: WidgetAction::OpenNotifHistory(1),
+        });
+        let (fx2, _) = ui.on_mouse_down(40.0, 75.0);
+        assert!(!ui.notif_center_open);
+        assert!(fx2.iter().any(|e| matches!(
+            e,
+            UiEffect::ActivateNotification { target_hwnd: 0, app_match_hint }
+                if app_match_hint == "Discord|com.squirrel.Discord.Discord"
+        )));
+
+        // Dismiss & Clear
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 120.0, w: 20.0, h: 20.0 },
+            action: WidgetAction::DismissNotifHistory(0),
+        });
+        let _ = ui.on_mouse_down(10.0, 130.0);
+        assert_eq!(ui.notif_history.len(), 1);
+
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 30.0, y: 120.0, w: 40.0, h: 20.0 },
+            action: WidgetAction::ClearNotifHistory,
+        });
+        let _ = ui.on_mouse_down(45.0, 130.0);
+        assert!(ui.notif_history.is_empty());
+    }
+
+    #[test]
+    fn auto_hide_tab_strip_keeps_lyrics_visible_and_tucks_only_on_top_strip() {
+        let cfg = AppConfig {
+            auto_hide_edge: true,
+            show_lyrics: true,
+            lyrics_idle_lines: 1,
+            ..Default::default()
+        };
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(cfg, hw);
+        ui.set_anchor(false, 1);
+        ui.media.has_session = true;
+        ui.media.is_playing = true;
+        ui.media.title = "Song".to_string();
+        ui.media.artist = "Artist".to_string();
+        ui.lyrics.track_key = "Song|Artist".to_string();
+        ui.lyrics.status = LyricStatus::Ready;
+        ui.lyrics.lines.push(crate::lyrics::LyricLine {
+            time_secs: 1.0,
+            text: "Visible lyric line".to_string(),
+        });
+        ui.lyric_is_real = true;
+
+        ui.update_top_strip_cursor(true, 300.0, false);
+        assert!(!ui.is_edge_tucked());
+        assert!(ui.target_size().1 > 20.0);
+        assert!(ui.hover_hit_rect().w > 0.0);
+
+        ui.update_top_strip_cursor(true, 20.0, false);
+        assert!(ui.is_edge_tucked());
+        assert!((ui.target_size().1 - 4.5).abs() < 0.01);
+        assert_eq!(ui.hover_hit_rect().w, 0.0);
+
+        ui.update_top_strip_cursor(true, 30.0, true);
+        assert!(ui.is_edge_tucked());
+
+        ui.update_top_strip_cursor(true, 120.0, false);
+        assert!(!ui.is_edge_tucked());
+        assert!(ui.target_size().1 > 20.0);
+
+        ui.update_top_strip_cursor(true, 28.0, true);
+        assert!(!ui.is_edge_tucked());
+    }
+
+    #[test]
+    fn bridge_up_next_queue_displays_and_emits_play_effect() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+
+        ui.on_bridge_queue_update(
+            "ytmusic".into(),
+            vec![
+                crate::browser_bridge::BridgeQueueItem {
+                    index: 0,
+                    title: "Current Song".into(),
+                    artist: "Artist A".into(),
+                    duration: "3:20".into(),
+                    video_id: Some("dQw4w9WgXcQ".into()),
+                    active: true,
+                },
+                crate::browser_bridge::BridgeQueueItem {
+                    index: 1,
+                    title: "Next Song".into(),
+                    artist: "Artist B".into(),
+                    duration: "4:05".into(),
+                    video_id: Some("9bZkp7q19f0".into()),
+                    active: false,
+                },
+            ],
+        );
+
+        // Opening search drawer auto-selects UpNext when live queue is available
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 0.0, w: 28.0, h: 28.0 },
+            action: WidgetAction::ToggleSearchPanel,
+        });
+        let _ = ui.on_mouse_down(14.0, 14.0);
+        assert!(ui.search_open);
+        assert_eq!(ui.search_tab, SearchTab::UpNext);
+
+        // Clicking queue item #1 emits PlayBridgeQueueItem with its exact DOM index & video_id
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 50.0, w: 200.0, h: 24.0 },
+            action: WidgetAction::PlayBridgeQueueItem(1),
+        });
+        let (fx, _) = ui.on_mouse_down(40.0, 62.0);
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            UiEffect::PlayBridgeQueueItem {
+                index: 1,
+                video_id: Some(v),
+                source,
+            } if v == "9bZkp7q19f0" && source == "ytmusic"
+        )));
     }
 }
