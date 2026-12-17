@@ -38,6 +38,7 @@ mod telemetry;
 #[cfg_attr(target_os = "macos", path = "macos/tray.rs")]
 mod tray;
 mod ui;
+mod zodiac;
 mod widgets;
 
 #[cfg(target_os = "windows")]

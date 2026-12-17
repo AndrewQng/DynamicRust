@@ -1,4 +1,6 @@
 use crate::backdrop::CompositionBackdrop;
+use crate::zodiac::Material;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -6,14 +8,15 @@ use windows::core::{Interface, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
     D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, ID2D1Bitmap, ID2D1Bitmap1, ID2D1BitmapBrush, ID2D1Device, ID2D1DeviceContext,
     ID2D1Factory, ID2D1Factory1, ID2D1GradientStopCollection, ID2D1LinearGradientBrush,
-    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1PathGeometry1, ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_CAP_STYLE_ROUND, D2D1_CREATION_PROPERTIES, D2D1_DEBUG_LEVEL_NONE,
@@ -176,6 +179,8 @@ pub struct DecodedArt {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CapsuleStopKey {
     preset_id: u8,
+    /// 0 = no sign, else index into `zodiac::THEMES` + 1.
+    sign_id: u8,
     alpha_q: u8,
     spec_q: u8,
     is_studio: bool,
@@ -194,6 +199,8 @@ struct CapsuleBrushCache {
     cap_fresnel: Option<ID2D1RadialGradientBrush>,
     inner_bevel: Option<ID2D1LinearGradientBrush>,
     rim: Option<ID2D1LinearGradientBrush>,
+    /// Extra sign-colored outline for materials without Liquid's rim: (color, stroke width).
+    sign_rim: Option<(Rgba, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -231,7 +238,11 @@ pub struct NativeRenderer {
     custom_fonts: Option<IDWriteFontCollection>,
     wic: Option<IWICImagingFactory>,
     brush: ID2D1SolidColorBrush,
-    round_stroke: Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
+    round_stroke: Option<ID2D1StrokeStyle>,
+    /// Zodiac glyph outlines in their 24 × 24 box, built once per sign and scaled by transform.
+    glyph_cache: RefCell<HashMap<&'static str, ID2D1PathGeometry1>>,
+    /// Vertical 3-stop gradient brushes keyed by packed RGB stops (zodiac picker tiles).
+    vgrad_cache: RefCell<HashMap<(u32, u32, u32), ID2D1LinearGradientBrush>>,
     capsule_brushes: Option<CapsuleBrushCache>,
     glass_panel_brushes: Option<GlassPanelCache>,
     btn_brushes: HashMap<GlassBtnKey, (ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>,
@@ -430,6 +441,8 @@ impl NativeRenderer {
                 wic: None,
                 brush,
                 round_stroke,
+                glyph_cache: RefCell::new(HashMap::with_capacity(12)),
+                vgrad_cache: RefCell::new(HashMap::with_capacity(12)),
                 capsule_brushes: None,
                 glass_panel_brushes: None,
                 btn_brushes: HashMap::with_capacity(16),
@@ -834,6 +847,140 @@ impl NativeRenderer {
         }
     }
 
+    /// Rounded rect filled with a vertical top → mid (55%) → bottom gradient. Brushes are
+    /// cached per stop set and only re-pointed per draw, so steady frames allocate nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_vgradient(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        stops: [Rgba; 3],
+        opacity: f32,
+    ) {
+        if w <= 0.0 || h <= 0.0 || opacity <= 0.001 {
+            return;
+        }
+        let pack = |c: Rgba| {
+            ((c.r.clamp(0.0, 1.0) * 255.0) as u32) << 16
+                | ((c.g.clamp(0.0, 1.0) * 255.0) as u32) << 8
+                | (c.b.clamp(0.0, 1.0) * 255.0) as u32
+        };
+        let key = (pack(stops[0]), pack(stops[1]), pack(stops[2]));
+        let mut cache = self.vgrad_cache.borrow_mut();
+        let brush = match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let gs = [
+                    D2D1_GRADIENT_STOP { position: 0.0, color: stops[0].to_d2d() },
+                    D2D1_GRADIENT_STOP { position: 0.55, color: stops[1].to_d2d() },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: stops[2].to_d2d() },
+                ];
+                let Some(b) = self.make_linear_brush(&gs) else {
+                    return;
+                };
+                v.insert(b)
+            }
+        };
+        let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+            radiusX: rad,
+            radiusY: rad,
+        };
+        unsafe {
+            brush.SetStartPoint(D2D_POINT_2F { x, y });
+            brush.SetEndPoint(D2D_POINT_2F { x, y: y + h });
+            brush.SetOpacity(opacity.clamp(0.0, 1.0));
+            self.dc.FillRoundedRectangle(&rr, &*brush);
+        }
+    }
+
+    /// Strokes a zodiac glyph (24 × 24 design box) into a `size` × `size` square at (`x`, `y`).
+    /// The outline is built once per sign; each draw only swaps the device transform.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_glyph(
+        &self,
+        key: &'static str,
+        glyph: &[crate::zodiac::G],
+        x: f32,
+        y: f32,
+        size: f32,
+        stroke: f32,
+        color: Rgba,
+    ) {
+        if size <= 0.0 || color.a <= 0.001 {
+            return;
+        }
+        let mut cache = self.glyph_cache.borrow_mut();
+        let geo = match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let Some(g) = self.build_glyph_geometry(glyph) else {
+                    return;
+                };
+                v.insert(g)
+            }
+        };
+        let k = size / 24.0;
+        self.set_brush(color);
+        unsafe {
+            let mut old = Matrix3x2::default();
+            self.dc.GetTransform(&mut old);
+            let m = Matrix3x2 {
+                M11: k * old.M11,
+                M12: k * old.M12,
+                M21: k * old.M21,
+                M22: k * old.M22,
+                M31: x * old.M11 + y * old.M21 + old.M31,
+                M32: x * old.M12 + y * old.M22 + old.M32,
+            };
+            self.dc.SetTransform(&m);
+            self.dc.DrawGeometry(&*geo, &self.brush, stroke / k, self.round_stroke.as_ref());
+            self.dc.SetTransform(&old);
+        }
+    }
+
+    fn build_glyph_geometry(&self, glyph: &[crate::zodiac::G]) -> Option<ID2D1PathGeometry1> {
+        use crate::zodiac::PathOp;
+        let pt = |x: f32, y: f32| D2D_POINT_2F { x, y };
+        unsafe {
+            let geo = self.d2d_factory.CreatePathGeometry().ok()?;
+            let sink = geo.Open().ok()?;
+            let mut open = false;
+            for op in crate::zodiac::glyph_ops(glyph) {
+                match op {
+                    PathOp::Move(x, y) => {
+                        if open {
+                            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        }
+                        sink.BeginFigure(pt(x, y), D2D1_FIGURE_BEGIN_HOLLOW);
+                        open = true;
+                    }
+                    PathOp::Line(x, y) => sink.AddLine(pt(x, y)),
+                    PathOp::Cubic(a, b, c, d, e, f) => sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: pt(a, b),
+                        point2: pt(c, d),
+                        point3: pt(e, f),
+                    }),
+                    PathOp::Close => {
+                        if open {
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            open = false;
+                        }
+                    }
+                }
+            }
+            if open {
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            }
+            sink.Close().ok()?;
+            Some(geo)
+        }
+    }
+
     pub fn push_rect_clip(&self, x: f32, y: f32, w: f32, h: f32) {
         unsafe {
             self.dc.PushAxisAlignedClip(
@@ -893,17 +1040,31 @@ impl NativeRenderer {
     fn ensure_capsule_brushes(
         &mut self,
         preset: &str,
+        sign: Option<&str>,
         glass_alpha: f32,
         specular: f32,
         is_studio: bool,
         art_tint: Option<Rgba>,
     ) {
         let has_live_blur = self.backdrop.is_some();
-        let preset_id = match preset {
-            "frosted" => 1u8,
-            "smoked" => 2u8,
-            "crystal" => 3u8,
-            _ => 0u8,
+        let material = Material::from_preset(preset);
+        let preset_id = match material {
+            Material::Liquid => 0u8,
+            Material::Frosted => 1u8,
+            Material::Smoked => 2u8,
+            Material::Crystal => 3u8,
+        };
+        let sign = sign.and_then(crate::zodiac::theme);
+        let sign_id = sign.map_or(0, |(i, _)| i as u8 + 1);
+        let zodiac = sign.map(|(_, z)| z);
+        let art_rgb = art_tint.map(|c| (c.r, c.g, c.b));
+        // Zodiac glass: the sign's glow replaces the album tint, with art mixed in lightly.
+        let art_tint = match zodiac {
+            Some(z) => {
+                let g = crate::zodiac::blended_glow(z, art_rgb);
+                Some(Rgba::new(g.0, g.1, g.2, 1.0))
+            }
+            None => art_tint,
         };
         let alpha = glass_alpha.clamp(0.20, 0.92);
         let spec = specular.clamp(0.0, 1.0);
@@ -913,6 +1074,7 @@ impl NativeRenderer {
         };
         let key = CapsuleStopKey {
             preset_id,
+            sign_id,
             alpha_q: (alpha * 100.0).round() as u8,
             spec_q: (spec * 100.0).round() as u8,
             is_studio,
@@ -936,7 +1098,7 @@ impl NativeRenderer {
         // or signature cool-blue Liquid Glass default when idle/Studio.
         let wt_rgb = art_tint.map(|c| (c.r, c.g, c.b));
         let studio_floor = if is_studio { 0.05 } else { 0.0 };
-        let is_liquid = preset_id == 0;
+        let is_liquid = material == Material::Liquid;
         let boost = if is_liquid { 1.35 } else { 1.0 };
 
         let (c_top, c_mid, c_bot) = match preset_id {
@@ -981,12 +1143,12 @@ impl NativeRenderer {
             3 => {
                 // Crystal
                 let a_top = (alpha * 0.22 + studio_floor * 0.6).clamp(0.05, 0.34);
-                let a_mid = (alpha * 0.30 + studio_floor).clamp(0.08, 0.48);
+                let a_mid = crate::zodiac::crystal_core_alpha(alpha, is_studio);
                 let a_bot = (alpha * 0.24 + studio_floor * 0.6).clamp(0.06, 0.36);
                 if let Some(w) = wt_rgb {
                     (
                         mix_rgb((1.0, 1.0, 1.0), w, 0.56, a_top),
-                        mix_rgb((0.08, 0.12, 0.18), w, 0.46, a_mid),
+                        mix_rgb((0.08, 0.12, 0.18), w, 0.25, a_mid),
                         mix_rgb((0.92, 0.96, 1.0), w, 0.60, a_bot),
                     )
                 } else {
@@ -1021,9 +1183,33 @@ impl NativeRenderer {
             }
         };
 
+        // Zodiac glass: the sign's color laid over the material (recipes in zodiac.rs).
+        let mut sign_rim = None;
+        let (c_top, c_mid, c_bot) = match zodiac {
+            Some(z) => {
+                let g = crate::zodiac::sign_glass(z, material, art_rgb, alpha, has_live_blur, is_studio);
+                let c = |((r, g, b), a): (crate::zodiac::Rgb, f32)| Rgba::new(r, g, b, a);
+                if !is_liquid {
+                    let (gr, gg, gb) = crate::zodiac::blended_glow(z, art_rgb);
+                    let width = if material == Material::Smoked { 1.6 } else { 1.15 };
+                    sign_rim = Some((Rgba::new(gr, gg, gb, g.rim), width));
+                }
+                (c(g.stops[0]), c(g.stops[1]), c(g.stops[2]))
+            }
+            None => (c_top, c_mid, c_bot),
+        };
+
+        // Crystal holds its darker core across most of the height so text stays readable; the
+        // other materials have a single core stop.
+        let (mid_from, mid_to) = match material {
+            Material::Liquid => (0.42, 0.42),
+            Material::Crystal => (0.22, 0.78),
+            _ => (0.55, 0.55),
+        };
         let base = self.make_linear_brush(&[
             D2D1_GRADIENT_STOP { position: 0.0, color: c_top.to_d2d() },
-            D2D1_GRADIENT_STOP { position: if is_liquid { 0.42 } else { 0.55 }, color: c_mid.to_d2d() },
+            D2D1_GRADIENT_STOP { position: mid_from, color: c_mid.to_d2d() },
+            D2D1_GRADIENT_STOP { position: mid_to, color: c_mid.to_d2d() },
             D2D1_GRADIENT_STOP { position: 1.0, color: c_bot.to_d2d() },
         ]);
 
@@ -1124,6 +1310,7 @@ impl NativeRenderer {
             cap_fresnel,
             inner_bevel,
             rim,
+            sign_rim,
         });
     }
 
@@ -1140,6 +1327,7 @@ impl NativeRenderer {
         h: f32,
         r: f32,
         preset: &str,
+        sign: Option<&str>,
         glass_alpha: f32,
         specular: f32,
         shadow_intensity: f32,
@@ -1177,11 +1365,12 @@ impl NativeRenderer {
         } else {
             None
         };
-        self.ensure_capsule_brushes(preset, glass_alpha, specular, is_studio, art_tint);
+        self.ensure_capsule_brushes(preset, sign, glass_alpha, specular, is_studio, art_tint);
         let Some(ref cache) = self.capsule_brushes else {
             return;
         };
         let is_liquid = cache.key.preset_id == 0;
+        let is_zodiac = cache.key.sign_id != 0;
         let is_crystal = cache.key.preset_id == 3;
         let spec = specular.clamp(0.0, 1.0);
 
@@ -1201,7 +1390,9 @@ impl NativeRenderer {
             if let Some(ref brush) = cache.base {
                 brush.SetStartPoint(D2D_POINT_2F { x, y });
                 brush.SetEndPoint(D2D_POINT_2F {
-                    x: x + w * if is_liquid { 0.12 } else { 0.35 },
+                    // Crystal stays vertical: a tilted axis would push its pale bottom stop
+                    // across the right half and wash out the text there.
+                    x: x + w * if is_liquid { 0.12 } else if is_crystal { 0.0 } else { 0.35 },
                     y: y + h,
                 });
                 self.dc.FillRoundedRectangle(&rr, brush);
@@ -1212,7 +1403,10 @@ impl NativeRenderer {
             if let Some(art) = ambient_art {
                 if ambient_opacity > 0.01 {
                     if let Some(ref bg_brush) = art.backdrop_brush {
-                        let bg_op = if is_liquid || is_crystal {
+                        let bg_op = if is_zodiac {
+                            // Keep the sign's glass dominant: album art only ghosts through.
+                            (ambient_opacity * crate::zodiac::ART_MIX).clamp(0.0, 0.20)
+                        } else if is_liquid || is_crystal {
                             (ambient_opacity * 0.45).clamp(0.0, 0.34)
                         } else {
                             ambient_opacity.clamp(0.0, 0.65)
@@ -1324,6 +1518,11 @@ impl NativeRenderer {
                         None,
                     );
                 }
+            }
+
+            if let Some((color, width)) = cache.sign_rim {
+                self.set_brush(color);
+                self.dc.DrawRoundedRectangle(&rr, &self.brush, width, None);
             }
         }
     }

@@ -76,6 +76,11 @@ pub struct Strings {
     pub notif_center_jump_hint: &'static str,
     pub accent_title: &'static str,
     pub accent_sub: &'static str,
+    pub zodiac_title: &'static str,
+    pub material_section: &'static str,
+    pub glass_color_section: &'static str,
+    pub zodiac_none: &'static str,
+    pub zodiac_soon: &'static str,
 
     pub align_title: &'static str,
     pub align_sub: &'static str,
@@ -312,6 +317,11 @@ const EN: Strings = Strings {
     notif_center_jump_hint: "Click to switch to app",
     accent_title: "Accent Color",
     accent_sub: "Visualizer, slider & highlights",
+    zodiac_title: "Zodiac Glass",
+    material_section: "Glass material",
+    glass_color_section: "Glass color",
+    zodiac_none: "None",
+    zodiac_soon: "Soon",
 
     align_title: "Island Position",
     align_sub: "Drag Island anywhere or pick preset",
@@ -545,6 +555,11 @@ const VI: Strings = Strings {
     notif_center_jump_hint: "Nhấn để mở ứng dụng",
     accent_title: "Màu chủ đạo",
     accent_sub: "Sóng nhạc, thanh trượt & điểm nhấn",
+    zodiac_title: "Kính cung hoàng đạo",
+    material_section: "Chất liệu kính",
+    glass_color_section: "Màu kính",
+    zodiac_none: "Chưa chọn",
+    zodiac_soon: "Sắp có",
 
     align_title: "Vị trí Island",
     align_sub: "Kéo thả tự do mọi nơi hoặc chọn nhanh",
@@ -828,5 +843,93 @@ pub fn notif_duration_sub(lang: Lang, secs: u32) -> String {
     match lang {
         Lang::En => format!("Auto-dismiss notification banner after {secs}s"),
         Lang::Vi => format!("Tự bỏ qua banner thông báo sau {secs} giây"),
+    }
+}
+
+/// Display name of a zodiac sign id (falls back to the id itself).
+pub fn zodiac_name(lang: Lang, id: &str) -> &'static str {
+    const NAMES: [(&str, &str, &str); 12] = [
+        ("aquarius", "Aquarius", "Bảo Bình"),
+        ("pisces", "Pisces", "Song Ngư"),
+        ("aries", "Aries", "Bạch Dương"),
+        ("taurus", "Taurus", "Kim Ngưu"),
+        ("gemini", "Gemini", "Song Tử"),
+        ("cancer", "Cancer", "Cự Giải"),
+        ("leo", "Leo", "Sư Tử"),
+        ("virgo", "Virgo", "Xử Nữ"),
+        ("libra", "Libra", "Thiên Bình"),
+        ("scorpio", "Scorpio", "Bọ Cạp"),
+        ("sagittarius", "Sagittarius", "Nhân Mã"),
+        ("capricorn", "Capricorn", "Ma Kết"),
+    ];
+    NAMES
+        .iter()
+        .find(|n| n.0 == id)
+        .map(|n| match lang {
+            Lang::En => n.1,
+            Lang::Vi => n.2,
+        })
+        .unwrap_or("?")
+}
+
+pub fn zodiac_element(lang: Lang, e: crate::zodiac::Element) -> &'static str {
+    use crate::zodiac::Element::*;
+    match (lang, e) {
+        (Lang::En, Fire) => "Fire",
+        (Lang::En, Earth) => "Earth",
+        (Lang::En, Air) => "Air",
+        (Lang::En, Water) => "Water",
+        (Lang::Vi, Fire) => "Lửa",
+        (Lang::Vi, Earth) => "Đất",
+        (Lang::Vi, Air) => "Khí",
+        (Lang::Vi, Water) => "Nước",
+    }
+}
+
+/// "20/1 – 18/2 · Khí" style meta line for a picker tile. `numeric` swaps English month names
+/// for "10/23–11/21" (the picker uses it for the whole grid when a named line would not fit, so
+/// tiles stay consistent); `with_element: false` drops the element as the last resort.
+pub fn zodiac_meta(lang: Lang, sign: &crate::zodiac::ZodiacSign, numeric: bool, with_element: bool) -> String {
+    const MON: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let ((sm, sd), (em, ed)) = (sign.start, sign.end);
+    let dates = match lang {
+        Lang::En if numeric => format!("{sm}/{sd}–{em}/{ed}"),
+        Lang::En => format!(
+            "{} {sd}–{} {ed}",
+            MON[(sm as usize).saturating_sub(1) % 12],
+            MON[(em as usize).saturating_sub(1) % 12]
+        ),
+        Lang::Vi => format!("{sd}/{sm} – {ed}/{em}"),
+    };
+    if with_element {
+        format!("{dates} · {}", zodiac_element(lang, sign.element))
+    } else {
+        dates
+    }
+}
+
+/// Sub-line of the zodiac row: the sign is a tint over the selected material.
+pub fn zodiac_tint_sub(lang: Lang, material: &str) -> String {
+    match lang {
+        Lang::Vi => format!("Phủ màu cung lên chất liệu {material}"),
+        _ => format!("Sign color over {material} glass"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zodiac_meta_formats() {
+        let sco = crate::zodiac::sign("scorpio").unwrap();
+        assert_eq!(zodiac_meta(Lang::En, sco, false, true), "Oct 23–Nov 21 · Water");
+        assert_eq!(zodiac_meta(Lang::En, sco, true, true), "10/23–11/21 · Water");
+        assert_eq!(zodiac_meta(Lang::En, sco, true, false), "10/23–11/21");
+        // Vietnamese and Chinese are numeric either way.
+        assert_eq!(zodiac_meta(Lang::Vi, sco, false, true), zodiac_meta(Lang::Vi, sco, true, true));
+        assert_eq!(zodiac_meta(Lang::Vi, sco, true, true), "23/10 – 21/11 · Nước");
     }
 }

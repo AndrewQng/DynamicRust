@@ -1,3 +1,4 @@
+use crate::zodiac::Material;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -297,6 +298,8 @@ struct CapsuleCacheKey {
     h_q: u16,
     r_q: u16,
     preset_id: u8,
+    /// 0 = no sign, else index into `zodiac::THEMES` + 1.
+    sign_id: u8,
     alpha_q: u8,
     spec_q: u8,
     shadow_q: u8,
@@ -917,6 +920,123 @@ impl NativeRenderer {
         );
     }
 
+    /// Rounded rect filled with a vertical top → mid (55%) → bottom gradient.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_vgradient(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        stops: [Rgba; 3],
+        opacity: f32,
+    ) {
+        if opacity <= 0.001 {
+            return;
+        }
+        let Some(path) = Self::rounded_rect_path(x, y, w, h, r) else {
+            return;
+        };
+        let op = opacity.clamp(0.0, 1.0);
+        let c = |v: Rgba| Rgba::new(v.r, v.g, v.b, v.a * op).to_skia();
+        let Some(shader) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x, y + h),
+            vec![
+                GradientStop::new(0.0, c(stops[0])),
+                GradientStop::new(0.55, c(stops[1])),
+                GradientStop::new(1.0, c(stops[2])),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) else {
+            return;
+        };
+        let paint = Paint {
+            shader,
+            anti_alias: true,
+            ..Default::default()
+        };
+        let tf = self.transform();
+        let s = self.scale;
+        self.ensure_pixmap();
+        self.with_clip_mask(x * s - 1.0, y * s - 1.0, (x + w) * s + 1.0, (y + h) * s + 1.0, |mask| {
+            if let Some(pm) = self.pixmap.borrow_mut().as_mut() {
+                pm.fill_path(&path, &paint, FillRule::Winding, tf, mask);
+            }
+        });
+    }
+
+    /// Strokes a zodiac glyph (24 × 24 design box) into a `size` × `size` square at (`x`, `y`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_glyph(
+        &self,
+        _key: &'static str,
+        glyph: &[crate::zodiac::G],
+        x: f32,
+        y: f32,
+        size: f32,
+        stroke_w: f32,
+        color: Rgba,
+    ) {
+        use crate::zodiac::PathOp;
+        if size <= 0.0 || color.a <= 0.001 {
+            return;
+        }
+        let k = size / 24.0;
+        let p = |px: f32, py: f32| (x + px * k, y + py * k);
+        let mut pb = PathBuilder::new();
+        for op in crate::zodiac::glyph_ops(glyph) {
+            match op {
+                PathOp::Move(a, b) => {
+                    let (a, b) = p(a, b);
+                    pb.move_to(a, b);
+                }
+                PathOp::Line(a, b) => {
+                    let (a, b) = p(a, b);
+                    pb.line_to(a, b);
+                }
+                PathOp::Cubic(a, b, c, d, e, f) => {
+                    let (a, b) = p(a, b);
+                    let (c, d) = p(c, d);
+                    let (e, f) = p(e, f);
+                    pb.cubic_to(a, b, c, d, e, f);
+                }
+                PathOp::Close => pb.close(),
+            }
+        }
+        let Some(path) = pb.finish() else {
+            return;
+        };
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        paint.set_color(color.to_skia());
+        let stroke = Stroke {
+            width: stroke_w,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        let tf = self.transform();
+        let s = self.scale;
+        let pad = stroke_w * s + 1.5;
+        self.ensure_pixmap();
+        self.with_clip_mask(
+            x * s - pad,
+            y * s - pad,
+            (x + size) * s + pad,
+            (y + size) * s + pad,
+            |mask| {
+                if let Some(pm) = self.pixmap.borrow_mut().as_mut() {
+                    pm.stroke_path(&path, &paint, &stroke, tf, mask);
+                }
+            },
+        );
+    }
+
     pub fn fill_triangle(&self, p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), color: Rgba) {
         if color.a <= 0.001 {
             return;
@@ -980,6 +1100,7 @@ impl NativeRenderer {
         h: f32,
         r: f32,
         preset: &str,
+        sign: Option<&str>,
         glass_alpha: f32,
         specular: f32,
         shadow_intensity: f32,
@@ -997,7 +1118,9 @@ impl NativeRenderer {
             "smoked" => 3,
             _ => 0,
         };
+        let sign_theme = sign.and_then(crate::zodiac::theme);
         let key = CapsuleCacheKey {
+            sign_id: sign_theme.map_or(0, |(i, _)| i as u8 + 1),
             w_q: (w * 4.0).round().clamp(0.0, 65535.0) as u16,
             h_q: (h * 4.0).round().clamp(0.0, 65535.0) as u16,
             r_q: (rad * 4.0).round().clamp(0.0, 65535.0) as u16,
@@ -1059,39 +1182,87 @@ impl NativeRenderer {
                         (glass_alpha + 0.34).clamp(0.68, 0.94)
                     } else {
                         match preset {
-                            "crystal" => (glass_alpha + 0.16).clamp(0.45, 0.85),
+                            "crystal" => (glass_alpha + 0.16).clamp(0.60, 0.85),
                             "frosted" => (glass_alpha + 0.24).clamp(0.58, 0.92),
                             "smoked" => (glass_alpha + 0.30).clamp(0.64, 0.94),
                             _ => (glass_alpha + 0.20).clamp(0.54, 0.90),
                         }
                     };
-                    let tint = ambient_art
-                        .map(|a| a.tint)
-                        .unwrap_or(Rgba::new(0.18, 0.24, 0.32, 1.0));
-                    let t_mix = if ambient_art.is_some() && ambient_opacity > 0.02 {
-                        (0.28 * ambient_opacity).clamp(0.0, 0.38)
+                    let art_on = ambient_art.is_some() && ambient_opacity > 0.02;
+                    let zodiac = sign_theme.map(|(_, z)| z);
+                    let material = Material::from_preset(preset);
+                    let art_rgb = ambient_art
+                        .filter(|_| art_on)
+                        .map(|a| (a.tint.r, a.tint.g, a.tint.b));
+                    let (tint, top_c, bot_c) = if let Some(z) = zodiac {
+                        // Zodiac glass: sign-colored body; album art only leaks in lightly.
+                        let g = crate::zodiac::blended_glow(z, art_rgb);
+                        let top = crate::zodiac::lerp(z.top, g, 0.22);
+                        let bot = crate::zodiac::lerp(z.mid, g, 0.10);
+                        (
+                            Rgba::new(g.0, g.1, g.2, 1.0),
+                            Rgba::new(top.0, top.1, top.2, a_base),
+                            Rgba::new(bot.0, bot.1, bot.2, (a_base + 0.06).min(0.96)),
+                        )
                     } else {
-                        0.0
+                        let tint = ambient_art
+                            .map(|a| a.tint)
+                            .unwrap_or(Rgba::new(0.18, 0.24, 0.32, 1.0));
+                        let t_mix = if art_on {
+                            (0.28 * ambient_opacity).clamp(0.0, 0.38)
+                        } else {
+                            0.0
+                        };
+                        (
+                            tint,
+                            Rgba::new(
+                                0.09 * (1.0 - t_mix) + tint.r * t_mix,
+                                0.10 * (1.0 - t_mix) + tint.g * t_mix,
+                                0.13 * (1.0 - t_mix) + tint.b * t_mix,
+                                a_base,
+                            ),
+                            Rgba::new(
+                                0.04 * (1.0 - t_mix) + tint.r * t_mix * 0.65,
+                                0.05 * (1.0 - t_mix) + tint.g * t_mix * 0.65,
+                                0.07 * (1.0 - t_mix) + tint.b * t_mix * 0.65,
+                                (a_base + 0.06).min(0.96),
+                            ),
+                        )
                     };
-                    let top_c = Rgba::new(
-                        0.09 * (1.0 - t_mix) + tint.r * t_mix,
-                        0.10 * (1.0 - t_mix) + tint.g * t_mix,
-                        0.13 * (1.0 - t_mix) + tint.b * t_mix,
-                        a_base,
-                    );
-                    let bot_c = Rgba::new(
-                        0.04 * (1.0 - t_mix) + tint.r * t_mix * 0.65,
-                        0.05 * (1.0 - t_mix) + tint.g * t_mix * 0.65,
-                        0.07 * (1.0 - t_mix) + tint.b * t_mix * 0.65,
-                        (a_base + 0.06).min(0.96),
-                    );
-                    if let Some(grad) = LinearGradient::new(
-                        Point::from_xy(lx, ly),
-                        Point::from_xy(lx, ly + h),
-                        vec![
+                    // Liquid keeps its two-stop body; a sign on the other materials follows
+                    // their recipes.
+                    let sign_glass = zodiac
+                        .filter(|_| material != Material::Liquid)
+                        .map(|z| {
+                            crate::zodiac::sign_glass(
+                                z, material, art_rgb, glass_alpha, false, is_studio,
+                            )
+                        });
+                    let stops = match &sign_glass {
+                        Some(g) => {
+                            let c = |((r, g, b), a): (crate::zodiac::Rgb, f32)| {
+                                Rgba::new(r, g, b, a).to_skia()
+                            };
+                            let (mid_from, mid_to) = match material {
+                                Material::Crystal => (0.22, 0.78),
+                                _ => (0.55, 0.55),
+                            };
+                            vec![
+                                GradientStop::new(0.0, c(g.stops[0])),
+                                GradientStop::new(mid_from, c(g.stops[1])),
+                                GradientStop::new(mid_to, c(g.stops[1])),
+                                GradientStop::new(1.0, c(g.stops[2])),
+                            ]
+                        }
+                        None => vec![
                             GradientStop::new(0.0, top_c.to_skia()),
                             GradientStop::new(1.0, bot_c.to_skia()),
                         ],
+                    };
+                    if let Some(grad) = LinearGradient::new(
+                        Point::from_xy(lx, ly),
+                        Point::from_xy(lx, ly + h),
+                        stops,
                         SpreadMode::Pad,
                         Transform::identity(),
                     ) {
@@ -1117,7 +1288,12 @@ impl NativeRenderer {
                                 bp.as_ref(),
                                 SpreadMode::Pad,
                                 FilterQuality::Bilinear,
-                                (0.28 * ambient_opacity).clamp(0.0, 0.36),
+                                if zodiac.is_some() {
+                                    (crate::zodiac::ART_MIX * 0.5 * ambient_opacity)
+                                        .clamp(0.0, 0.18)
+                                } else {
+                                    (0.28 * ambient_opacity).clamp(0.0, 0.36)
+                                },
                                 Transform::from_scale(cover_s, cover_s).post_translate(ox, oy),
                             );
                             let paint = Paint {
@@ -1127,6 +1303,21 @@ impl NativeRenderer {
                             };
                             cpm.fill_path(&body_path, &paint, FillRule::Winding, tf, None);
                         }
+                    }
+
+                    // Sign-colored outline for materials without Liquid's rim.
+                    if let (Some(z), Some(g)) = (zodiac, &sign_glass) {
+                        let (gr, gg, gb) = crate::zodiac::blended_glow(z, art_rgb);
+                        let mut paint = Paint {
+                            anti_alias: true,
+                            ..Default::default()
+                        };
+                        paint.set_color(Rgba::new(gr, gg, gb, g.rim).to_skia());
+                        let stroke = Stroke {
+                            width: if material == Material::Smoked { 1.6 } else { 1.15 },
+                            ..Default::default()
+                        };
+                        cpm.stroke_path(&body_path, &paint, &stroke, tf, None);
                     }
 
                     let spec = specular.clamp(0.0, 1.0);
