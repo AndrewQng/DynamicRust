@@ -2291,10 +2291,11 @@ mod x11_backend {
                         let lx = (rx - win_x) as f32;
                         let ly = (ry - win_y) as f32;
                         let cap_rect = core.ui.capsule_rect;
+                        let approach_bottom = (cap_rect.y + cap_rect.h + 2.0).max(52.0);
                         let in_capsule = lx >= cap_rect.x - 2.0
                             && lx <= cap_rect.x + cap_rect.w + 2.0
-                            && ly >= cap_rect.y - 2.0
-                            && ly <= cap_rect.y + cap_rect.h + 2.0;
+                            && ly >= (cap_rect.y - 2.0).min(0.0)
+                            && ly <= approach_bottom;
                         core.ui.update_top_strip_cursor(on_mon, ry as f32, in_capsule);
                     }
                 }

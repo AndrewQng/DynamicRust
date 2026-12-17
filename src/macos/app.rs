@@ -987,10 +987,11 @@ impl MacApp {
         let ly = CANVAS_H - (pt.y - self.win_origin.1) as f32;
         let pad = 3.0;
         let cap_rect = self.ui.capsule_rect;
+        let approach_bottom = (cap_rect.y + cap_rect.h + pad).max(52.0);
         let in_capsule = lx >= cap_rect.x - pad
             && lx <= cap_rect.x + cap_rect.w + pad
-            && ly >= cap_rect.y - pad
-            && ly <= cap_rect.y + cap_rect.h + pad;
+            && ly >= (cap_rect.y - pad).min(0.0)
+            && ly <= approach_bottom;
         let (on_same_mon, y_from_top_dip) = if let Some(mtm) = MainThreadMarker::new() {
             let (sf, _) = screen_geometry(mtm);
             let same = pt.x >= sf.origin.x

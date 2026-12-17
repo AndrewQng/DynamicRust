@@ -974,10 +974,13 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
     let pad = 2.0;
     let in_capsule = if in_halo {
         let cap = ctx.ui.capsule_rect;
+        // Extend vertical approach guard to 52 DIP below top edge so moving cursor straight up
+        // into a 36px Notch never hits the 36..48px band and slams shut in tab-strip mode!
+        let approach_bottom = (cap.y + cap.h + pad as f32).max(52.0) as f64;
         lx >= (cap.x as f64 - pad)
             && lx <= ((cap.x + cap.w) as f64 + pad)
-            && ly >= (cap.y as f64 - pad)
-            && ly <= ((cap.y + cap.h) as f64 + pad)
+            && ly >= (cap.y as f64 - pad).min(0.0)
+            && ly <= approach_bottom
     } else {
         false
     };

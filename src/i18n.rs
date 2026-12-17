@@ -2,7 +2,6 @@
 pub enum Lang {
     En,
     Vi,
-    Zh,
 }
 
 impl Lang {
@@ -10,11 +9,6 @@ impl Lang {
         let c = code.trim();
         if c.eq_ignore_ascii_case("vi") || c.eq_ignore_ascii_case("vi-vn") {
             Self::Vi
-        } else if c.eq_ignore_ascii_case("zh")
-            || c.eq_ignore_ascii_case("zh-cn")
-            || c.eq_ignore_ascii_case("zh-hans")
-        {
-            Self::Zh
         } else {
             Self::En
         }
@@ -252,6 +246,8 @@ pub struct Strings {
     pub reset_title: &'static str,
     pub reset_sub: &'static str,
     pub reset_btn: &'static str,
+    pub settings_search_placeholder: &'static str,
+    pub settings_search_no_results: &'static str,
 
     #[allow(dead_code)]
     pub tray_toggle: &'static str,
@@ -376,17 +372,17 @@ const EN: Strings = Strings {
     prog_wavy: "Wavy",
     prog_slim: "Slim",
     island_shape_title: "Island Shape",
-    island_shape_sub: "Floating pill or top-edge flush macOS-style notch",
+    island_shape_sub: "Floating pill or top-edge flush Notch (auto-docks to top)",
     shape_pill: "Pill",
     shape_notch: "Notch",
     ctrl_pass_title: "Ctrl + Hover Click-Through",
     ctrl_pass_sub: "Hold Ctrl over Island to dim & click windows behind",
     auto_hide_edge_title: "Auto-Hide at Top Edge",
-    auto_hide_edge_sub: "Auto-hide into top edge when cursor enters tab strip or when idle",
-    auto_hide_mode_title: "Auto-Hide Trigger",
-    auto_hide_mode_sub: "Hide only when hovering top browser tab strip (keeps lyrics visible) or always when idle",
-    auto_hide_tab_strip: "Tab Strip",
-    auto_hide_always: "Always",
+    auto_hide_edge_sub: "Tuck into a slim top-edge lip when idle & reveal on hover",
+    auto_hide_mode_title: "Top-Edge Hide Mode",
+    auto_hide_mode_sub: "Edge-Tuck hides when idle; Tab-Strip Dodge hides only near browser tabs",
+    auto_hide_tab_strip: "Tab Dodge",
+    auto_hide_always: "Edge-Tuck",
     keep_expanded_title: "Keep Expanded View Open",
     keep_expanded_sub: "Pin the expanded Dynamic Island open instead of auto-collapsing",
     spotify_auth_title: "Spotify Login (Premium Only)",
@@ -491,6 +487,8 @@ const EN: Strings = Strings {
     reset_title: "Reset All Settings",
     reset_sub: "Restore default Rustamic configuration",
     reset_btn: "Reset",
+    settings_search_placeholder: "Search settings (e.g. notch, lyrics, auto-hide)...",
+    settings_search_no_results: "No matching settings found",
 
     tray_toggle: "Show / Hide",
     tray_studio: "Settings",
@@ -611,17 +609,17 @@ const VI: Strings = Strings {
     progress_style_sub: "Gợn sóng mềm khi phát nhạc hoặc thanh mảnh tối giản",
     prog_wavy: "Gợn sóng",
     prog_slim: "Mảnh",
-    island_shape_title: "Kiểu dáng Đảo",
-    island_shape_sub: "Viên thuốc nổi (Pill) hoặc tai thỏ sát mép trên (Notch)",
+    island_shape_title: "Kiểu dáng Đảo (Pill / Tai thỏ)",
+    island_shape_sub: "Viên thuốc nổi (Pill) hoặc Tai thỏ sát mép trên (Notch)",
     shape_pill: "Pill",
-    shape_notch: "Notch",
+    shape_notch: "Tai thỏ",
     ctrl_pass_title: "Giữ Ctrl để bấm xuyên Đảo",
     ctrl_pass_sub: "Giữ phím Ctrl khi rê chuột để làm mờ & click phía sau",
     auto_hide_edge_title: "Tự ẩn sát mép trên",
-    auto_hide_edge_sub: "Tự ẩn sát mép trên khi rê chuột lên vùng tab hoặc luôn ẩn khi rảnh",
-    auto_hide_mode_title: "Chế độ tự ẩn mép trên",
-    auto_hide_mode_sub: "Chỉ ẩn khi rê chuột lên vùng tab trình duyệt (vẫn hiện lyrics) hoặc luôn ẩn khi rảnh",
-    auto_hide_tab_strip: "Vùng Tab",
+    auto_hide_edge_sub: "Thu thành thanh mỏng sát mép trên khi rảnh, rê chuột vào sẽ hiện",
+    auto_hide_mode_title: "Chế độ ẩn sát mép",
+    auto_hide_mode_sub: "Luôn ẩn sát mép khi rảnh, hoặc chỉ né khi rê chuột lên thanh tab",
+    auto_hide_tab_strip: "Né Tab",
     auto_hide_always: "Luôn ẩn",
     keep_expanded_title: "Giữ nguyên màn mở rộng",
     keep_expanded_sub: "Ghim cố định giao diện mở rộng của Đảo, không tự thu gọn khi rời chuột",
@@ -727,253 +725,18 @@ const VI: Strings = Strings {
     reset_title: "Khôi phục mặc định",
     reset_sub: "Đưa toàn bộ cài đặt Rustamic về ban đầu",
     reset_btn: "Đặt lại",
+    settings_search_placeholder: "Tìm cài đặt (vd: tai thỏ, lyrics, ẩn mép)...",
+    settings_search_no_results: "Không tìm thấy cài đặt phù hợp",
 
     tray_toggle: "Hiện / Ẩn",
     tray_studio: "Cài đặt",
     tray_quit: "Thoát",
 };
 
-const ZH: Strings = Strings {
-    app_name: "Rustamic",
-    mute: "静音",
-    source_media: "媒体",
-    source_fallback: "YOUTUBE / 媒体",
-    now_playing: "正在播放",
-    ready_title: "等待播放音乐",
-    playing_windows: "正在 Windows 上播放",
-    ready_sub: "打开 YouTube、Spotify 或 Edge 自动连接",
-
-    studio_title: "Rustamic 设置",
-    tab_engine: "性能与字体",
-    tab_glass: "液态玻璃",
-    tab_island: "灵动岛设置",
-
-    trim_ram: "释放内存",
-    auto: "自动",
-    target_fps_title: "目标刷新率",
-    ram_mode_title: "内存模式",
-    ram_mode_sub: "空闲时自动释放内存",
-    ram_ultra: "超低",
-    ram_balanced: "均衡",
-    ram_perf: "性能",
-    anim_speed_title: "动画速度",
-    vsync_title: "垂直同步与动效",
-    vsync_sub: "垂直同步锁定显示器原生刷新率",
-    pill_uncap: "不限帧",
-    pill_vsync: "垂直同步",
-    pill_no_anim: "无动画",
-    pill_smooth: "流畅",
-    pill_fps: "帧率",
-    font_render_title: "字体渲染",
-    font_render_sub: "原生 DirectWrite 抗锯齿",
-    sharp_crisp: "清晰",
-    sharp_smooth: "平滑",
-    sharp_native: "原生",
-    font_family_title: "字体样式",
-    font_family_sub: "选择界面显示字体",
-    font_scale_title: "字体缩放",
-    font_weight_title: "字体粗细",
-
-    preset_liquid: "液态",
-    preset_crystal: "水晶",
-    preset_frosted: "磨砂",
-    preset_smoked: "烟熏",
-    glass_opacity_title: "玻璃透明度",
-    specular_title: "高光边框",
-    shadow_title: "柔和阴影",
-    ambient_title: "专辑封面氛围光",
-    ambient_sub: "根据当前播放封面柔化背景光",
-    title_marquee_title: "歌名滚动显示",
-    title_marquee_sub: "歌曲名或歌手名过长时平滑横向滚动",
-    show_app_badge_title: "显示播放器标签",
-    show_app_badge_sub: "在控制栏上方显示当前播放源名称",
-    notif_center_title: "通知中心",
-    notif_center_empty: "暂无最近通知",
-    notif_center_clear: "清除",
-    notif_center_jump_hint: "点击跳转到应用",
-    accent_title: "主题强调色",
-    accent_sub: "频谱、滑块与高亮颜色",
-    zodiac_title: "星座玻璃",
-    material_section: "玻璃材质",
-    glass_color_section: "玻璃颜色",
-    zodiac_none: "未选择",
-    zodiac_soon: "即将推出",
-
-    align_title: "灵动岛位置",
-    align_sub: "随意拖动灵动岛或选择预设位置",
-    align_taskbar: "任务栏",
-    align_left: "左上",
-    align_center: "顶部",
-    align_right: "右上",
-    hover_open_title: "悬停自动展开",
-    hover_open_sub: "鼠标移入灵动岛时平滑展开",
-    hover_delay_title: "悬停展开延迟",
-    instant_collapse_title: "移出立即收起",
-    instant_collapse_sub: "鼠标移出边界后立即收起 (0ms)",
-    auto_collapse_title: "自动收起延迟",
-    auto_collapse_manual: "仅手动收起",
-    auto_collapse_sub: "鼠标移出后的等待时间",
-    scale_title: "灵动岛缩放",
-    lyrics_title: "实时同步歌词",
-    lyrics_sub: "支持 Spotify、Apple Music 与 YouTube 同步歌词",
-    lyrics_icon: "图标",
-    lyrics_style_title: "收起歌词布局",
-    lyrics_style_sub: "显示行数 (1-3) 与自适应弹性宽度",
-    lyrics_width_dyn: "自适应",
-    lyrics_width_fixed: "固定宽",
-    lyrics_align_title: "歌词对齐方式",
-    lyrics_align_sub: "设置歌词左对齐、居中或右对齐",
-    lyrics_align_left: "左对齐",
-    lyrics_align_center: "居中",
-    lyrics_align_right: "右对齐",
-    lyrics_trans_title: "歌词切换动效 (单行)",
-    lyrics_trans_sub: "单行模式切换歌词的过渡动画",
-    trans_fade: "淡入",
-    trans_slide: "滑动",
-    trans_karaoke: "卡拉OK",
-    trans_none: "关闭",
-    lyrics_speed_title: "歌词切换速度",
-    lyrics_exp_font_title: "展开歌词字体大小",
-    lyrics_offset_title: "歌词同步微调",
-    lyrics_bt_offset_title: "蓝牙歌词微调",
-    lyrics_bt_auto_title: "蓝牙耳机自动歌词偏移",
-    lyrics_bt_auto_sub: "连接蓝牙音频设备时自动切换歌词延迟补偿",
-    viz_style_title: "音频频谱样式",
-    viz_style_sub: "实时 WASAPI 音频频谱或轻量经典律动",
-    viz_bars: "实时频谱",
-    viz_pulse: "脉动光球",
-    viz_classic: "经典",
-    progress_style_title: "进度条样式",
-    progress_style_sub: "播放时动态波浪进度条或极简细条",
-    prog_wavy: "波浪",
-    prog_slim: "极简",
-    island_shape_title: "灵动岛形态",
-    island_shape_sub: "悬浮胶囊或贴合屏幕顶部的刘海形态",
-    shape_pill: "胶囊",
-    shape_notch: "刘海",
-    ctrl_pass_title: "按住 Ctrl 鼠标穿透",
-    ctrl_pass_sub: "悬停时按住 Ctrl 半透明穿透点击底层窗口",
-    auto_hide_edge_title: "顶部边缘自动隐藏",
-    auto_hide_edge_sub: "鼠标移至顶部标签栏时自动隐藏，或空闲时始终收起",
-    auto_hide_mode_title: "自动隐藏触发方式",
-    auto_hide_mode_sub: "仅在鼠标悬停顶部标签栏时隐藏（保留歌词显示）或空闲时始终隐藏",
-    auto_hide_tab_strip: "标签栏",
-    auto_hide_always: "始终",
-    keep_expanded_title: "保持展开视图",
-    keep_expanded_sub: "固定保持灵动岛展开界面，移开鼠标时不自动收起",
-    spotify_auth_title: "登录 Spotify (仅限 Premium)",
-    spotify_step1: "1. 打开 developer.spotify.com/dashboard -> 添加 Redirect URI:",
-    spotify_step2: "2. 粘贴 Client ID (Ctrl+V) 到下方并点击登录:",
-    spotify_copy_uri: "复制 URI",
-    spotify_copied: "已复制!",
-    spotify_connected: "已连接",
-    spotify_connect: "登录连接",
-    spotify_disconnect: "断开连接",
-    magnetic_snap_title: "拖动磁吸对齐",
-    magnetic_snap_sub: "拖动时自动吸附至顶部居中、四角与屏幕边缘",
-    sys_huds_title: "系统弹窗 (大小写/亮度/蓝牙)",
-    sys_huds_sub: "显示大小写锁定、屏幕亮度与蓝牙/USB设备提示",
-    shelf_title: "文件中转站",
-    shelf_empty: "将文件拖到灵动岛暂存，随时拖出发送",
-    shelf_clear: "清空",
-    focus_title: "专注计时器",
-    focus_start: "开始",
-    focus_pause: "暂停",
-    focus_reset: "重置",
-    focus_done: "专注时段已完成！",
-    perf_title: "系统性能",
-    perf_cores: "核",
-    search_placeholder: "搜索歌曲、歌手...",
-    search_tab_recent: "最近播放",
-    search_tab_playlist: "播放列表",
-    search_tab_up_next: "接下来",
-    search_empty_recent: "暂无最近播放记录",
-    search_empty_playlist: "点击 + 将歌曲加入播放列表",
-    search_empty_up_next: "打开 YouTube / YT Music 并启用扩展以查看队列",
-    search_searching: "正在搜索...",
-    search_no_results: "未找到相关结果",
-    search_clear: "清空",
-    search_shuffle: "随机",
-    search_loop: "循环",
-    widgets_title: "日历与天气",
-    calendar_today: "今天",
-    lunar_label: "农历",
-    lunar_leap: "闰",
-    weather_loading: "正在加载天气...",
-    weather_retry: "点击重试",
-    weather_feels: "体感",
-    weather_unit_title: "天气温度单位 (°F)",
-    weather_unit_sub: "使用华氏度 (°F) 替代摄氏度 (°C) 显示温度",
-    weather_city_title: "天气城市",
-    weather_city_sub: "留空则通过 IP 自动定位，或输入城市名",
-    weather_city_auto: "自动 (IP)",
-    web_browse_title: "网页浏览模式",
-    web_browse_sub: "自动忽略刷 TikTok、Facebook、Threads、短视频的声音",
-    web_browse_on: "开启",
-    web_browse_off: "关闭",
-    clock_title: "待机时钟",
-    clock_sub: "收起状态下显示实时时钟",
-    clock_shown: "显示",
-    clock_hidden: "隐藏",
-    sys_stats_title: "系统性能遥测",
-    sys_stats_sub: "在收起状态显示 CPU、内存与 GPU 占用及温度",
-    telem_metrics_title: "遥测指标选择",
-    telem_metrics_sub: "独立开关各项占用率 (%) 与温度 (°C) 传感器",
-    telem_options_title: "遥测显示选项",
-    telem_options_sub: "硬件前缀标签与高温阈值过滤",
-    telem_prefix_pill: "前缀 (C/R/G)",
-    telem_hot_only_pill: "仅 > 70°C 显示温度",
-    control_center_toggle_title: "控制中心面板",
-    control_center_toggle_sub: "在展开视图中快速调节亮度、Wi-Fi、蓝牙与电源模式",
-    toolbar_btns_title: "顶部工具按钮",
-    toolbar_btns_sub: "显示或隐藏右上角快捷图标（设置按钮始终保留）",
-    toolbar_more_title: "更多快捷按钮",
-    toolbar_more_sub: "顶部栏的控制中心、音频输出与搜索图标",
-    tb_bell: "通知",
-    tb_pin: "固定",
-    tb_lock: "锁定",
-    tb_cc: "控制",
-    tb_audio: "音频",
-    tb_search: "搜索",
-    cc_title: "控制中心",
-    cc_brightness: "屏幕亮度",
-    cc_wifi: "Wi-Fi",
-    cc_bluetooth: "蓝牙",
-    cc_power_saver: "节能模式",
-    cc_lock_screen: "锁定屏幕",
-    cc_on: "已开启",
-    cc_off: "已关闭",
-    cc_unavailable: "不可用",
-    cc_busy: "...",
-    battery_title: "电池电量显示",
-    battery_sub: "在收起状态下显示笔记本电量与充电状态",
-    privacy_dots_title: "相机与麦克风隐私指示点",
-    privacy_dots_sub: "摄像头(绿)或麦克风(橙)启用时显示提示点",
-    notif_title: "灵动岛消息通知",
-    notif_sub: "弹出 Facebook、Instagram、Threads、Messenger 与系统通知",
-    notif_duration_title: "通知自动消失时间",
-    fullscreen_hide_title: "全屏自动隐藏",
-    fullscreen_hide_sub: "全屏游戏或观看视频时自动隐藏灵动岛",
-    ghost_mode_title: "隐身防录屏模式",
-    ghost_mode_sub: "在录屏、共享屏幕和截图中隐藏灵动岛",
-    startup_title: "开机自动启动",
-    startup_sub: "登录 Windows 时自动运行 Rustamic",
-    audio_output_title: "音频输出设备",
-    audio_no_devices: "未找到音频输出设备",
-    reset_title: "恢复默认设置",
-    reset_sub: "将所有 Rustamic 设置恢复为默认",
-    reset_btn: "重置",
-
-    tray_toggle: "显示 / 隐藏",
-    tray_studio: "设置",
-    tray_quit: "退出",
-};
-
 pub fn tr(lang: Lang) -> &'static Strings {
     match lang {
         Lang::En => &EN,
         Lang::Vi => &VI,
-        Lang::Zh => &ZH,
     }
 }
 
@@ -982,13 +745,11 @@ pub fn target_fps_sub(lang: Lang, configured: u32, detected: u32) -> String {
         match lang {
             Lang::En => format!("Auto-matched to {detected}Hz monitor"),
             Lang::Vi => format!("Tự khớp màn hình {detected}Hz"),
-            Lang::Zh => format!("自动匹配 {detected}Hz 显示器"),
         }
     } else {
         match lang {
             Lang::En => format!("Custom target: {configured}Hz (0 = Auto)"),
             Lang::Vi => format!("Tùy chỉnh: {configured}Hz (0 = Tự động)"),
-            Lang::Zh => format!("自定义目标: {configured}Hz (0 = 自动)"),
         }
     }
 }
@@ -997,7 +758,6 @@ pub fn anim_speed_sub(lang: Lang, speed: f32) -> String {
     match lang {
         Lang::En => format!("Spring snappiness ({speed:.2}x)"),
         Lang::Vi => format!("Độ nảy lò xo ({speed:.2}x)"),
-        Lang::Zh => format!("弹性动画速度 ({speed:.2}x)"),
     }
 }
 
@@ -1005,7 +765,6 @@ pub fn lyrics_exp_font_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("Independent hover/expanded lyrics scale ({pct:.0}%)"),
         Lang::Vi => format!("Tỷ lệ cỡ chữ riêng cho lyrics khi rê chuột mở rộng ({pct:.0}%)"),
-        Lang::Zh => format!("悬停/展开视图的独立歌词字号缩放 ({pct:.0}%)"),
     }
 }
 
@@ -1013,7 +772,6 @@ pub fn lyrics_speed_sub(lang: Lang, speed: f32) -> String {
     match lang {
         Lang::En => format!("Sentence transition pace ({speed:.2}x)"),
         Lang::Vi => format!("Nhịp hiệu ứng đổi câu ({speed:.2}x)"),
-        Lang::Zh => format!("歌词过渡动画速度 ({speed:.2}x)"),
     }
 }
 
@@ -1022,7 +780,6 @@ pub fn lyrics_offset_sub(lang: Lang, secs: f32) -> String {
     match lang {
         Lang::En => format!("Delay/advance lyrics vs audio ({sign}{secs:.1}s)"),
         Lang::Vi => format!("Tăng (+) nếu lời nhanh hơn nhạc ({sign}{secs:.1}s)"),
-        Lang::Zh => format!("调整歌词延迟/提前 ({sign}{secs:.1}s)"),
     }
 }
 
@@ -1030,7 +787,6 @@ pub fn font_scale_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("DirectWrite vector scale ({pct:.0}%)"),
         Lang::Vi => format!("Tỷ lệ chữ vector ({pct:.0}%)"),
-        Lang::Zh => format!("矢量字体缩放 ({pct:.0}%)"),
     }
 }
 
@@ -1038,7 +794,6 @@ pub fn font_weight_sub(lang: Lang, w: u16) -> String {
     match lang {
         Lang::En => format!("Stroke weight ({w})"),
         Lang::Vi => format!("Độ dày nét chữ ({w})"),
-        Lang::Zh => format!("笔画粗细 ({w})"),
     }
 }
 
@@ -1046,7 +801,6 @@ pub fn glass_opacity_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("Translucency balance ({pct:.0}%)"),
         Lang::Vi => format!("Cân bằng độ trong suốt ({pct:.0}%)"),
-        Lang::Zh => format!("通透度平衡 ({pct:.0}%)"),
     }
 }
 
@@ -1054,7 +808,6 @@ pub fn specular_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("Glass border highlight ({pct:.0}%)"),
         Lang::Vi => format!("Độ bóng cạnh viền ({pct:.0}%)"),
-        Lang::Zh => format!("边缘高光强度 ({pct:.0}%)"),
     }
 }
 
@@ -1063,13 +816,11 @@ pub fn shadow_sub(lang: Lang, pct: f32) -> String {
         match lang {
             Lang::En => "Off (no drop shadow)".to_string(),
             Lang::Vi => "Tắt (không có bóng)".to_string(),
-            Lang::Zh => "已关闭 (无阴影)".to_string(),
         }
     } else {
         match lang {
             Lang::En => format!("Smooth diffused blur ({pct:.0}%)"),
             Lang::Vi => format!("Bóng mờ mịn không viền ({pct:.0}%)"),
-            Lang::Zh => format!("柔和弥散阴影 ({pct:.0}%)"),
         }
     }
 }
@@ -1078,7 +829,6 @@ pub fn hover_delay_sub(lang: Lang, ms: u32) -> String {
     match lang {
         Lang::En => format!("Wait before expanding ({ms}ms)"),
         Lang::Vi => format!("Chờ trước khi mở ({ms}ms)"),
-        Lang::Zh => format!("展开前等待时间 ({ms}ms)"),
     }
 }
 
@@ -1086,7 +836,6 @@ pub fn island_scale_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("Crisp Direct2D vector zoom ({pct:.0}%)"),
         Lang::Vi => format!("Phóng to/thu nhỏ sắc nét ({pct:.0}%)"),
-        Lang::Zh => format!("矢量清晰缩放 ({pct:.0}%)"),
     }
 }
 
@@ -1094,25 +843,24 @@ pub fn notif_duration_sub(lang: Lang, secs: u32) -> String {
     match lang {
         Lang::En => format!("Auto-dismiss notification banner after {secs}s"),
         Lang::Vi => format!("Tự bỏ qua banner thông báo sau {secs} giây"),
-        Lang::Zh => format!("{secs} 秒后自动关闭通知横幅"),
     }
 }
 
 /// Display name of a zodiac sign id (falls back to the id itself).
 pub fn zodiac_name(lang: Lang, id: &str) -> &'static str {
-    const NAMES: [(&str, &str, &str, &str); 12] = [
-        ("aquarius", "Aquarius", "Bảo Bình", "水瓶座"),
-        ("pisces", "Pisces", "Song Ngư", "双鱼座"),
-        ("aries", "Aries", "Bạch Dương", "白羊座"),
-        ("taurus", "Taurus", "Kim Ngưu", "金牛座"),
-        ("gemini", "Gemini", "Song Tử", "双子座"),
-        ("cancer", "Cancer", "Cự Giải", "巨蟹座"),
-        ("leo", "Leo", "Sư Tử", "狮子座"),
-        ("virgo", "Virgo", "Xử Nữ", "处女座"),
-        ("libra", "Libra", "Thiên Bình", "天秤座"),
-        ("scorpio", "Scorpio", "Bọ Cạp", "天蝎座"),
-        ("sagittarius", "Sagittarius", "Nhân Mã", "射手座"),
-        ("capricorn", "Capricorn", "Ma Kết", "摩羯座"),
+    const NAMES: [(&str, &str, &str); 12] = [
+        ("aquarius", "Aquarius", "Bảo Bình"),
+        ("pisces", "Pisces", "Song Ngư"),
+        ("aries", "Aries", "Bạch Dương"),
+        ("taurus", "Taurus", "Kim Ngưu"),
+        ("gemini", "Gemini", "Song Tử"),
+        ("cancer", "Cancer", "Cự Giải"),
+        ("leo", "Leo", "Sư Tử"),
+        ("virgo", "Virgo", "Xử Nữ"),
+        ("libra", "Libra", "Thiên Bình"),
+        ("scorpio", "Scorpio", "Bọ Cạp"),
+        ("sagittarius", "Sagittarius", "Nhân Mã"),
+        ("capricorn", "Capricorn", "Ma Kết"),
     ];
     NAMES
         .iter()
@@ -1120,7 +868,6 @@ pub fn zodiac_name(lang: Lang, id: &str) -> &'static str {
         .map(|n| match lang {
             Lang::En => n.1,
             Lang::Vi => n.2,
-            Lang::Zh => n.3,
         })
         .unwrap_or("?")
 }
@@ -1136,10 +883,6 @@ pub fn zodiac_element(lang: Lang, e: crate::zodiac::Element) -> &'static str {
         (Lang::Vi, Earth) => "Đất",
         (Lang::Vi, Air) => "Khí",
         (Lang::Vi, Water) => "Nước",
-        (Lang::Zh, Fire) => "火象",
-        (Lang::Zh, Earth) => "土象",
-        (Lang::Zh, Air) => "风象",
-        (Lang::Zh, Water) => "水象",
     }
 }
 
@@ -1159,7 +902,6 @@ pub fn zodiac_meta(lang: Lang, sign: &crate::zodiac::ZodiacSign, numeric: bool, 
             MON[(em as usize).saturating_sub(1) % 12]
         ),
         Lang::Vi => format!("{sd}/{sm} – {ed}/{em}"),
-        Lang::Zh => format!("{sm}/{sd}–{em}/{ed}"),
     };
     if with_element {
         format!("{dates} · {}", zodiac_element(lang, sign.element))
@@ -1172,7 +914,6 @@ pub fn zodiac_meta(lang: Lang, sign: &crate::zodiac::ZodiacSign, numeric: bool, 
 pub fn zodiac_tint_sub(lang: Lang, material: &str) -> String {
     match lang {
         Lang::Vi => format!("Phủ màu cung lên chất liệu {material}"),
-        Lang::Zh => format!("为{material}材质叠加星座色"),
         _ => format!("Sign color over {material} glass"),
     }
 }
