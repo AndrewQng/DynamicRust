@@ -12175,7 +12175,8 @@ WidgetAction::SelectSearchTab(tab) => {
         let h = 48.0;
         let row = RectF { x, y, w, h };
         let hov = row.contains(self.mouse_x, self.mouse_y);
-        r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.08 }));
+        let glass_acc = Rgba::from_hex(&self.config.accent_color, 1.0);
+        r.draw_glass_pill_btn(x, y, w, h, 14.0, hov, false, glass_acc);
 
         // Chevron
         let chev_x = x + w - 16.0;
@@ -12201,12 +12202,12 @@ WidgetAction::SelectSearchTab(tab) => {
         let chip_h = 24.0;
         let chip_x = chev_x - 12.0 - chip_w;
         let chip_y = mid_y - chip_h * 0.5;
-        r.fill_rounded_rect(chip_x, chip_y, chip_w, chip_h, 12.0, Rgba::new(1.0, 1.0, 1.0, 0.10));
+        r.draw_glass_pill_btn(chip_x, chip_y, chip_w, chip_h, 12.0, hov, current.is_some(), glass_acc);
         let mut tx = chip_x + 10.0;
         if let Some((sg, t)) = current {
             let (ccx, ccy) = (chip_x + 4.0, mid_y - coin * 0.5);
-            r.fill_rounded_rect_vgradient(ccx, ccy, coin, coin, coin * 0.5, zodiac_stops(t), 1.0);
-            r.draw_rounded_rect(ccx, ccy, coin, coin, coin * 0.5, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.45));
+            r.fill_rounded_rect_vgradient(ccx, ccy, coin, coin, coin * 0.5, zodiac_stops(t), 0.84);
+            r.draw_rounded_rect(ccx, ccy, coin, coin, coin * 0.5, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.55));
             r.stroke_glyph(sg.id, sg.glyph, ccx + 3.0, ccy + 3.0, 12.0, 2.2, Rgba::new(1.0, 1.0, 1.0, 0.96));
             tx = ccx + coin + 6.0;
         }
@@ -12290,15 +12291,16 @@ WidgetAction::SelectSearchTab(tab) => {
         self.max_scroll = 0.0;
 
         // Header: back (to the Glass tab) + title + close
+        let glass_acc = Rgba::from_hex(&self.config.accent_color, 1.0);
         let back = RectF { x: inner_x, y: cy + 14.0, w: 28.0, h: 28.0 };
         let back_hov = back.contains(self.mouse_x, self.mouse_y);
-        r.fill_circle(back.x + 14.0, back.y + 14.0, 14.0, Rgba::new(1.0, 1.0, 1.0, if back_hov { 0.24 } else { 0.12 }));
+        r.draw_glass_circle_btn(back.x + 14.0, back.y + 14.0, 14.0, back_hov, false, false, glass_acc);
         draw_back_icon(r, back.x + 14.0, back.y + 14.0, Rgba::new(1.0, 1.0, 1.0, 0.94));
         self.widgets.push(HitItem { rect: back, action: WidgetAction::CloseZodiacPage });
 
         let close = RectF { x: inner_x + inner_w - 28.0, y: cy + 14.0, w: 28.0, h: 28.0 };
         let close_hov = close.contains(self.mouse_x, self.mouse_y);
-        r.fill_circle(close.x + 14.0, close.y + 14.0, 14.0, Rgba::new(1.0, 1.0, 1.0, if close_hov { 0.24 } else { 0.12 }));
+        r.draw_glass_circle_btn(close.x + 14.0, close.y + 14.0, 14.0, close_hov, false, false, glass_acc);
         draw_close_icon(r, close.x + 14.0, close.y + 14.0, Rgba::new(1.0, 1.0, 1.0, 0.94));
         self.widgets.push(HitItem { rect: close, action: WidgetAction::CollapseAll });
 
@@ -12343,15 +12345,33 @@ WidgetAction::SelectSearchTab(tab) => {
                 Rgba::new(0.09, 0.10, 0.13, 1.0),
                 Rgba::new(0.22, 0.23, 0.28, 1.0),
             ]);
-            r.fill_rounded_rect_vgradient(tx, ty, tile_w, tile_h, 14.0, stops, op);
-            let (bw, ba) = if active {
-                (1.5, 0.75)
+            // Translucent tinted glass body so the blurred backdrop breathes through, topped with
+            // Liquid Glass sheen + directional refractive rim and a subtle top catchlight.
+            let tile_op = if theme.is_none() {
+                0.34
+            } else if active {
+                0.76
             } else if hov {
-                (1.0, 0.45)
+                0.68
             } else {
-                (1.0, 0.14 * op)
+                0.56
             };
-            r.draw_rounded_rect(tx, ty, tile_w, tile_h, 14.0, bw, Rgba::new(1.0, 1.0, 1.0, ba));
+            r.fill_rounded_rect_vgradient(tx, ty, tile_w, tile_h, 14.0, stops, tile_op);
+            r.draw_glass_pill_btn(tx, ty, tile_w, tile_h, 14.0, hov, active, glass_acc);
+            r.draw_line(
+                tx + 14.0,
+                ty + 0.9,
+                tx + tile_w - 14.0,
+                ty + 0.9,
+                0.9,
+                Rgba::new(1.0, 1.0, 1.0, if active { 0.56 } else if hov { 0.42 } else { 0.24 }),
+            );
+            if active {
+                let rim_c = theme
+                    .map(|t| Rgba::new(t.glow.0, t.glow.1, t.glow.2, 0.85))
+                    .unwrap_or(Rgba::new(1.0, 1.0, 1.0, 0.80));
+                r.draw_rounded_rect(tx, ty, tile_w, tile_h, 14.0, 1.4, rim_c);
+            }
 
             let art_bottom = ty + tile_h - 40.0;
             match theme {
@@ -12387,12 +12407,13 @@ WidgetAction::SelectSearchTab(tab) => {
             if active {
                 // ✓ marks the current sign; on hover it turns into × (click again to deselect).
                 let (kx, ky) = (tx + tile_w - 15.0, ty + 15.0);
+                let acc = theme.map(|t| Rgba::from_hex(t.accent, 0.92)).unwrap_or(Rgba::new(1.0, 1.0, 1.0, 0.92));
                 if hov {
-                    r.fill_circle(kx, ky, 8.0, Rgba::new(1.0, 1.0, 1.0, 0.92));
-                    draw_close_icon(r, kx, ky, Rgba::new(0.06, 0.07, 0.10, 1.0));
+                    r.draw_glass_circle_btn(kx, ky, 8.5, true, true, true, acc);
+                    draw_close_icon(r, kx, ky, Rgba::new(1.0, 1.0, 1.0, 0.96));
                 } else {
-                    let acc = theme.map(|t| Rgba::from_hex(t.accent, 1.0)).unwrap_or(Rgba::new(1.0, 1.0, 1.0, 1.0));
                     r.fill_circle(kx, ky, 8.0, acc);
+                    r.draw_circle(kx, ky, 7.6, 0.9, Rgba::new(1.0, 1.0, 1.0, 0.55));
                     draw_check_icon(r, kx, ky, Rgba::new(0.06, 0.07, 0.10, 1.0));
                 }
             }

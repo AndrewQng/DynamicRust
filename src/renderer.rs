@@ -560,6 +560,7 @@ impl NativeRenderer {
         self.width_cache.shrink_to_fit();
         self.btn_brushes.clear();
         self.btn_brushes.shrink_to_fit();
+        self.vgrad_cache.borrow_mut().clear();
         self.capsule_brushes = None;
         self.glass_panel_brushes = None;
         self.wic = None;
