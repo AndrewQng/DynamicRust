@@ -2,6 +2,23 @@
 
 All notable changes to **Rustamic (Dynamic Rust)** are documented in this file.
 
+## [v1.8.2] - 2026-12-17
+
+### Added
+- **Zodiac Glass Themes & Astronomical Constellations** (#61):
+  - Added **12 Zodiac Glass themes** (`Aquarius`, `Pisces`, `Aries`, `Taurus`, `Gemini`, `Cancer`, `Leo`, `Virgo`, `Libra`, `Scorpio`, `Sagittarius`, `Capricorn`) that layer sign-specific color gradients and matching accent colors independently over all four glass materials (`Liquid`, `Crystal`, `Frosted`, `Smoked`), automatically restoring your previous accent color on deselect.
+  - Added zero-bloat pure-vector 24×24 zodiac glyphs (cached in Direct2D `ID2D1PathGeometry1` on Windows and rendered natively on Linux/macOS) and Hipparcos/SIMBAD star-chart constellations shown in the 4×3 Studio picker grid, the compact pill, the expanded media bar, and the auto-hide top edge lip.
+  - Indexed **Zodiac Glass / Kính cung hoàng đạo** and all 12 sign names (EN & VI, diacritic-insensitive) in **Settings Search** (`Ctrl+F`), with 14 new automated unit tests (104 passing total).
+
+### Improved
+- **Liquid Glass Zodiac Picker & GPU Memory Hygiene**: Styled the 12 Zodiac picker tiles, header `←` / `×` buttons, active badges, and Glass tab entry row with translucent Liquid Glass surfaces (`draw_glass_pill_btn` / `draw_glass_circle_btn`), directional refractive rims, and top specular catchlights, and added `vgrad_cache` cleanup to `trim_gpu_memory()`.
+- **Crystal Glass Light-Desktop Readability**: Strengthened Crystal's vertical core opacity floor (`crystal_core_alpha`) so white text maintains ≥ 4.5:1 WCAG contrast over light wallpapers.
+
+### Credits
+- Huge thanks to **@vietthai104** (Viết Thái) for designing and contributing the 12 Zodiac Glass themes, vector glyphs, and astronomical constellations (PR #61)! 🙏
+
+---
+
 ## [v1.8.1] - 2026-12-17
 
 ### Added
