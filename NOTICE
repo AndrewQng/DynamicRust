@@ -20,13 +20,3 @@ The names "Rustamic", "Dynamic Rust", and the official application icon/logos
 remain the property of AndrewNg (AndrewQng). Forks or derivative builds must
 not misrepresent themselves as the official Rustamic release or impersonate
 the original publisher on the Microsoft Store or other distribution platforms.
-
-----------------------------------------------------------------------
-Modifications in this fork (GPLv3 Section 5(a))
-Unofficial fork maintained by vietthai104:
-https://github.com/vietthai104/DynamicRustFork
-
-  2026-12: zodiac glass themes (sign palettes, constellations, glyphs,
-           sign picker page, sign tint over every glass material);
-           release identity (repository, bundle id, package publisher)
-           changed to the fork's own.

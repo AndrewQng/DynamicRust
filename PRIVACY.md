@@ -39,4 +39,4 @@ The app does not knowingly collect any information from anyone, including childr
 If this policy changes, the updated version will be published at this same address.
 
 ## Contact
-Questions: open an issue at https://github.com/vietthai104/DynamicRustFork/issues
+Questions: open an issue at https://github.com/AndrewQng/DynamicRust/issues

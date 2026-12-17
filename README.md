@@ -4,17 +4,15 @@
 
 # Rustamic (Dynamic Rust)
 
-> **Unofficial personal fork** of [AndrewQng/DynamicRust](https://github.com/AndrewQng/DynamicRust) by **AndrewNg (AndrewQng)**, maintained by [vietthai104](https://github.com/vietthai104) for personal, non-commercial use. It adds zodiac glass themes and is not an official Rustamic release.
-
 **A ~1.2 MB, 100% Pure Native Rust Liquid Glass Dynamic Island for Windows 10/11, macOS & Linux**  
 *Live Synced Lyrics · Real-time GPU Gaussian Blur · Direct2D · DirectWrite · AppKit/CoreAudio · Wayland/X11 · Adaptive 60Hz–360Hz+ · EN / VI / 中文*
 
 <p>
-  <a href="https://github.com/vietthai104/DynamicRustFork/releases/latest">
+  <a href="https://github.com/AndrewQng/DynamicRust/releases/latest">
     <img src="https://img.shields.io/badge/Release-v1.8.1-38bdf8?style=for-the-badge&logo=github&logoColor=white" alt="Release v1.8.1" />
   </a>
-  <a href="https://github.com/vietthai104/DynamicRustFork/actions/workflows/ci.yml">
-    <img src="https://github.com/vietthai104/DynamicRustFork/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI Status" height="28" />
+  <a href="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml">
+    <img src="https://github.com/AndrewQng/DynamicRust/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI Status" height="28" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-GPL--3.0-ef4444?style=for-the-badge&logo=gnu&logoColor=white" alt="License GPL-3.0" />
@@ -162,7 +160,7 @@ flowchart LR
 
 ## 📥 Download
 
-No Node.js, Electron, or WebView2 runtime required — grab the native build for your OS from **[GitHub Releases](https://github.com/vietthai104/DynamicRustFork/releases/latest)**:
+No Node.js, Electron, or WebView2 runtime required — grab the native build for your OS from **[GitHub Releases](https://github.com/AndrewQng/DynamicRust/releases/latest)**:
 
 1. **Windows 10 / 11 (x64)**: Download **`DynamicRust-v1.8.1-windows-x64.exe`** (portable) or **`Rustamic-1.8.1.0-x64.msix`** (MSIX / Microsoft Store package).
 2. **macOS 13+ (Universal — Apple Silicon & Intel)**: Download **`Rustamic-v1.8.1-macos-universal.dmg`**, open it, and drag **Rustamic.app** into **Applications**.

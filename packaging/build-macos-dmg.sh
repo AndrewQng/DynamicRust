@@ -46,7 +46,7 @@ cat > "${APP}/Contents/Info.plist" <<EOF
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>com.vietthai104.rustamic</string>
+  <string>com.andrewqng.rustamic</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>

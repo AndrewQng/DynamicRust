@@ -407,7 +407,7 @@ fn launch_agent_path() -> Option<PathBuf> {
         PathBuf::from(home)
             .join("Library")
             .join("LaunchAgents")
-            .join("com.vietthai104.rustamic.plist"),
+            .join("com.andrewqng.rustamic.plist"),
     )
 }
 
@@ -434,7 +434,7 @@ pub fn set_start_with_windows(enable: bool) -> Result<(), String> {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.vietthai104.rustamic</string>
+    <string>com.andrewqng.rustamic</string>
     <key>ProgramArguments</key>
     <array>
         <string>{exe}</string>
