@@ -14703,9 +14703,19 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         keywords: "glass liquid crystal frosted smoked kinh mo preset",
     },
     SettingsCatalogItem {
+        id: "zodiac",
+        tab: StudioTab::Glass,
+        scroll_y: 110.0,
+        title: |t| t.zodiac_title,
+        subtitle: |t| t.glass_color_section,
+        keywords: "zodiac horoscope star sign constellation astrology cung hoang dao chom sao tu vi \
+                   aries taurus gemini cancer leo virgo libra scorpio sagittarius capricorn aquarius pisces \
+                   bach duong kim nguu song tu cu giai su tu xu nu thien binh bo cap nhan ma ma ket bao binh song ngu",
+    },
+    SettingsCatalogItem {
         id: "glass_opacity",
         tab: StudioTab::Glass,
-        scroll_y: 92.0,
+        scroll_y: 184.0,
         title: |t| t.glass_opacity_title,
         subtitle: |t| t.tab_glass,
         keywords: "opacity transparency trong suot kinh",
@@ -14713,7 +14723,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "specular",
         tab: StudioTab::Glass,
-        scroll_y: 148.0,
+        scroll_y: 240.0,
         title: |t| t.specular_title,
         subtitle: |t| t.tab_glass,
         keywords: "specular rim border highlight vien bong",
@@ -14721,7 +14731,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "shadow",
         tab: StudioTab::Glass,
-        scroll_y: 204.0,
+        scroll_y: 296.0,
         title: |t| t.shadow_title,
         subtitle: |t| t.tab_glass,
         keywords: "shadow drop blur bong do",
@@ -14729,7 +14739,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "ambient_glow",
         tab: StudioTab::Glass,
-        scroll_y: 260.0,
+        scroll_y: 352.0,
         title: |t| t.ambient_title,
         subtitle: |t| t.ambient_sub,
         keywords: "ambient glow album art color anh nen bia nhac",
@@ -14737,7 +14747,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "title_marquee",
         tab: StudioTab::Glass,
-        scroll_y: 312.0,
+        scroll_y: 408.0,
         title: |t| t.title_marquee_title,
         subtitle: |t| t.title_marquee_sub,
         keywords: "marquee scroll title song chay chu ten bai hat",
@@ -14745,7 +14755,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "app_badge",
         tab: StudioTab::Glass,
-        scroll_y: 364.0,
+        scroll_y: 464.0,
         title: |t| t.show_app_badge_title,
         subtitle: |t| t.show_app_badge_sub,
         keywords: "app badge source chrome spotify nhan ung dung",
@@ -14753,7 +14763,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "accent_color",
         tab: StudioTab::Glass,
-        scroll_y: 416.0,
+        scroll_y: 520.0,
         title: |t| t.accent_title,
         subtitle: |t| t.accent_sub,
         keywords: "accent color theme mau chu dao",
@@ -16343,6 +16353,13 @@ mod tests {
         assert!(cc_hits
             .iter()
             .any(|h| h.id == "control_center" && h.tab == StudioTab::Island));
+
+        // Zodiac row is findable by English, Vietnamese (diacritic-free) and sign names
+        for (q, lang) in [("zodiac", Lang::En), ("cung hoang dao", Lang::Vi), ("Bọ Cạp", Lang::Vi), ("scorpio", Lang::En)] {
+            assert!(search_settings_catalog(q, lang)
+                .iter()
+                .any(|h| h.id == "zodiac" && h.tab == StudioTab::Glass));
+        }
 
         // Empty query returns empty
         assert!(search_settings_catalog("   ", Lang::En).is_empty());
