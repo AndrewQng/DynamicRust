@@ -1471,6 +1471,16 @@ impl UiState {
         self.expanded_lyrics_stage_h(scale) + 8.0 * scale
     }
 
+    fn media_base_height(&self, scale: f32) -> f32 {
+        let lyrics_extra = if self.should_show_expanded_lyrics_stage() {
+            self.expanded_lyrics_extra_h(scale)
+        } else {
+            0.0
+        };
+        // align base height with bottom play button (ctrl_y = 131*s, radius 17)
+        (145.0 * scale + 17.0) + lyrics_extra
+    }
+
     pub fn target_size(&self) -> (f32, f32, f32) {
         let scale = self.config.scale.clamp(0.85, 1.25);
         let (w, h, r) = if self.show_studio() {
@@ -1481,23 +1491,18 @@ impl UiState {
             let h = match self.expanded_panel {
                 ExpandedPanel::ControlCenter => 194.0 * scale,
                 ExpandedPanel::Widgets => 218.0 * scale,
-                ExpandedPanel::Focus => 186.0 * scale,
+                ExpandedPanel::Focus => 184.0 * scale,
                 ExpandedPanel::Perf => 182.0 * scale,
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
-                        164.0 * scale
+                        168.0 * scale
                     } else {
                         let rows = self.config.pinned_files.len().clamp(1, 5) as f32;
-                        (112.0 + rows * 34.0).max(156.0) * scale
+                        (116.0 + rows * 34.0).max(168.0) * scale
                     }
                 }
                 ExpandedPanel::Media => {
-                    let lyrics_extra = if self.should_show_expanded_lyrics_stage() {
-                        self.expanded_lyrics_extra_h(scale)
-                    } else {
-                        0.0
-                    };
-                    let base_h = 164.0 * scale + lyrics_extra;
+                    let base_h = self.media_base_height(scale);
                     let picker_extra = if self.audio_picker_open {
                         let count = self.audio_devices.len().clamp(1, 5) as f32;
                         34.0 + count * 34.0 + 10.0
@@ -1516,7 +1521,7 @@ impl UiState {
                         } as f32;
                         72.0 + rows * 26.0
                     } else if self.show_media_telemetry_row() {
-                        34.0 * scale
+                        (21.0 * scale).round().max(18.0) + 10.0 * scale
                     } else {
                         0.0
                     };
@@ -5835,6 +5840,7 @@ WidgetAction::SelectSearchTab(tab) => {
         let btn_r = btn_sz * 0.5;
         let btn_y = (cy + 11.0 * s).round();
         let header_panel_y = (btn_y + btn_sz + 10.0 * s).round();
+        let pad_bottom = 12.0 * s;
         let hdr_h = (20.0 * s).clamp(18.0, 22.0);
         let hdr_y = btn_y + (btn_sz - hdr_h) * 0.5;
         let btn_gap = if vis_count >= 7 && self.expanded_panel == ExpandedPanel::Media {
@@ -6174,7 +6180,7 @@ WidgetAction::SelectSearchTab(tab) => {
             let panel_x = cx + pad_x;
             let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(114.0 * s);
+            let panel_h = (ch - (panel_y - cy) - pad_bottom).max(60.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -6567,7 +6573,7 @@ WidgetAction::SelectSearchTab(tab) => {
             let panel_x = cx + pad_x;
             let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(160.0);
-            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(132.0);
+            let panel_h = (ch - (panel_y - cy) - pad_bottom).max(60.0);
             let col_gap = 8.0 * s;
             let cal_w = ((panel_w - col_gap) * 0.56).floor();
             let wx_x = panel_x + cal_w + col_gap;
@@ -7021,7 +7027,7 @@ WidgetAction::SelectSearchTab(tab) => {
             let panel_x = cx + pad_x;
             let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(96.0);
+            let panel_h = (ch - (panel_y - cy) - pad_bottom).max(60.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -7031,12 +7037,14 @@ WidgetAction::SelectSearchTab(tab) => {
                 neutral_glass,
                 self.config.specular_intensity,
             );
-            // Preset duration pills: 25m / 5m / 15m + custom stepper (-5 / -1 / +1 / +5)
+            // preset duration pills + stepper controls on top, clock + action pills centered below
+            let pad = (12.0 * s).round();
             let presets: [(u32, &str); 3] = [(25, "25m"), (5, "5m"), (15, "15m")];
-            let pw = 46.0;
-            let ph = 24.0;
-            let mut px = panel_x + 14.0;
-            let py = panel_y + 12.0;
+            let pw = (42.0 * s).clamp(36.0, 50.0).round();
+            let ph = (23.0 * s).clamp(20.0, 27.0).round();
+            let pgap = (5.0 * s).round();
+            let mut px = panel_x + pad;
+            let py = panel_y + pad;
             for (mins, lbl) in presets {
                 let pr = RectF {
                     x: px,
@@ -7046,7 +7054,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 };
                 let active = self.focus_total_secs == mins * 60;
                 let hov = pr.contains(self.mouse_x, self.mouse_y);
-                r.draw_glass_pill_btn(pr.x, pr.y, pr.w, pr.h, 12.0, hov, active, accent);
+                r.draw_glass_pill_btn(pr.x, pr.y, pr.w, pr.h, ph * 0.5, hov, active, accent);
                 r.draw_text(
                     lbl,
                     pr.x,
@@ -7054,7 +7062,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     pr.w,
                     pr.h,
                     family,
-                    11.5 * fscale,
+                    11.0 * fscale,
                     700,
                     if active {
                         accent
@@ -7068,13 +7076,13 @@ WidgetAction::SelectSearchTab(tab) => {
                     rect: pr,
                     action: WidgetAction::FocusSetMinutes(mins),
                 });
-                px += pw + 6.0;
+                px += pw + pgap;
             }
 
             let steppers: [(i32, &str); 4] = [(-5, "-5"), (-1, "-1"), (1, "+1"), (5, "+5")];
-            let sw = 32.0;
-            let sgap = 5.0;
-            let mut sx = panel_x + panel_w - 14.0 - (sw * 4.0 + sgap * 3.0);
+            let sw = (30.0 * s).clamp(26.0, 36.0).round();
+            let sgap = (4.0 * s).round();
+            let mut sx = panel_x + panel_w - pad - (sw * 4.0 + sgap * 3.0);
             for (delta, lbl) in steppers {
                 let sr = RectF {
                     x: sx,
@@ -7083,7 +7091,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     h: ph,
                 };
                 let hov = sr.contains(self.mouse_x, self.mouse_y);
-                r.draw_glass_pill_btn(sr.x, sr.y, sr.w, sr.h, 12.0, hov, false, accent);
+                r.draw_glass_pill_btn(sr.x, sr.y, sr.w, sr.h, ph * 0.5, hov, false, accent);
                 r.draw_text(
                     lbl,
                     sr.x,
@@ -7091,7 +7099,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     sr.w,
                     sr.h,
                     family,
-                    11.0 * fscale,
+                    10.8 * fscale,
                     700,
                     Rgba::new(1.0, 1.0, 1.0, 0.88),
                     TextAlign::Center,
@@ -7104,7 +7112,42 @@ WidgetAction::SelectSearchTab(tab) => {
                 sx += sw + sgap;
             }
 
-            // Large crisp countdown clock
+            let div_y = py + ph + (9.0 * s).round();
+            r.fill_rounded_rect(
+                panel_x + pad,
+                div_y,
+                (panel_w - pad * 2.0).max(40.0),
+                1.0,
+                0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.09),
+            );
+
+            let body_top = div_y + 1.0;
+            let body_bot = panel_y + panel_h - 6.0 * s;
+            let body_cy = (body_top + body_bot) * 0.5;
+
+            let act_w = (80.0 * s).clamp(70.0, 96.0).round();
+            let act_h = (28.0 * s).clamp(25.0, 32.0).round();
+            let act_gap = (7.0 * s).round();
+            let act_y = (body_cy - act_h * 0.5).round();
+
+            let reset_rect = RectF {
+                x: panel_x + panel_w - pad - act_w,
+                y: act_y,
+                w: act_w,
+                h: act_h,
+            };
+            let run_rect = RectF {
+                x: reset_rect.x - act_gap - act_w,
+                y: act_y,
+                w: act_w,
+                h: act_h,
+            };
+
+            let clock_h = (38.0 * s).round();
+            let clock_y = (body_cy - clock_h * 0.5 - 1.0 * s).round();
+            let clock_w = (run_rect.x - (panel_x + pad) - 8.0 * s).max(80.0);
+            let clock_font = (30.0 * s * self.config.font_scale.clamp(0.85, 1.35)).clamp(23.0, 42.0);
             let clock_txt = format!(
                 "{:02}:{:02}",
                 self.focus_rem_secs / 60,
@@ -7112,12 +7155,12 @@ WidgetAction::SelectSearchTab(tab) => {
             );
             r.draw_text(
                 &clock_txt,
-                panel_x + 14.0,
-                panel_y + 42.0,
-                170.0,
-                52.0,
+                panel_x + pad,
+                clock_y,
+                clock_w,
+                clock_h,
                 family,
-                34.0 * fscale,
+                clock_font,
                 700,
                 if self.focus_running {
                     accent
@@ -7128,22 +7171,13 @@ WidgetAction::SelectSearchTab(tab) => {
                 crisp,
             );
 
-            // Start/Pause + Reset Liquid Glass action buttons on right
-            let btn_w = 88.0;
-            let btn_h = 30.0;
-            let run_rect = RectF {
-                x: panel_x + panel_w - btn_w * 2.0 - 22.0,
-                y: panel_y + panel_h - btn_h - 14.0,
-                w: btn_w,
-                h: btn_h,
-            };
             let run_hov = run_rect.contains(self.mouse_x, self.mouse_y);
             r.draw_glass_pill_btn(
                 run_rect.x,
                 run_rect.y,
                 run_rect.w,
                 run_rect.h,
-                15.0,
+                act_h * 0.5,
                 run_hov,
                 self.focus_running,
                 accent,
@@ -7159,7 +7193,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 run_rect.w,
                 run_rect.h,
                 family,
-                12.0 * fscale,
+                11.5 * fscale,
                 700,
                 Rgba::new(1.0, 1.0, 1.0, 0.98),
                 TextAlign::Center,
@@ -7170,19 +7204,13 @@ WidgetAction::SelectSearchTab(tab) => {
                 action: WidgetAction::FocusToggleRun,
             });
 
-            let reset_rect = RectF {
-                x: panel_x + panel_w - btn_w - 14.0,
-                y: panel_y + panel_h - btn_h - 14.0,
-                w: btn_w,
-                h: btn_h,
-            };
             let reset_hov = reset_rect.contains(self.mouse_x, self.mouse_y);
             r.draw_glass_pill_btn(
                 reset_rect.x,
                 reset_rect.y,
                 reset_rect.w,
                 reset_rect.h,
-                15.0,
+                act_h * 0.5,
                 reset_hov,
                 false,
                 accent,
@@ -7194,7 +7222,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 reset_rect.w,
                 reset_rect.h,
                 family,
-                12.0 * fscale,
+                11.5 * fscale,
                 600,
                 Rgba::new(1.0, 1.0, 1.0, 0.88),
                 TextAlign::Center,
@@ -7266,7 +7294,7 @@ WidgetAction::SelectSearchTab(tab) => {
             let panel_x = cx + pad_x;
             let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(96.0);
+            let panel_h = (ch - (panel_y - cy) - pad_bottom).max(60.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -7430,7 +7458,7 @@ WidgetAction::SelectSearchTab(tab) => {
             let panel_x = cx + pad_x;
             let panel_y = header_panel_y;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - (panel_y - cy) - 12.0 * s).max(108.0 * s);
+            let panel_h = (ch - (panel_y - cy) - pad_bottom).max(60.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -7714,43 +7742,54 @@ WidgetAction::SelectSearchTab(tab) => {
         let meta_w = (cw - pad_x - pad_r - art_sz - 13.0).max(120.0);
 
         let mut sw_x = meta_x;
-        let badge_h = 19.0;
+        let badge_h = hdr_h;
+        let badge_y = hdr_y;
+        let sw_w = (34.0 * s).round();
+        let sw_gap = (6.0 * s).round();
         if self.config.show_app_badge {
-            let source_txt = if self.media.has_session {
-                if self.media.app_name.is_empty() {
-                    tr.source_media.to_string()
-                } else {
-                    self.media.app_name.to_uppercase()
-                }
-            } else {
-                tr.source_fallback.to_string()
-            };
-            let badge_sig = hash_measure_sig(&source_txt, family, 10.0 * fscale, 700);
+            let source_txt =
+                format_media_source_badge(&self.media, tr.source_media, tr.source_fallback);
+            let badge_font_sz = 9.8 * fscale;
+            let badge_sig = hash_measure_sig(&source_txt, family, badge_font_sz, 700);
             let badge_txt_w = if self.np_badge_w_sig == badge_sig {
                 self.np_badge_w
             } else {
                 let w = r
-                    .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
+                    .measure_text_width(&source_txt, family, badge_font_sz, 700)
                     .ceil();
                 self.np_badge_w_sig = badge_sig;
                 self.np_badge_w = w;
                 w
             };
-            let max_badge_w = (leftmost_util_x
-                - meta_x
-                - if self.media.session_count > 1 { 42.0 } else { 8.0 })
-            .clamp(48.0, 156.0);
-            let badge_w = (badge_txt_w + 18.0).clamp(48.0, max_badge_w);
+            let sw_reserve = if self.media.session_count > 1 {
+                sw_w + sw_gap + 6.0 * s
+            } else {
+                6.0 * s
+            };
+            let avail_badge_w = (leftmost_util_x - meta_x - sw_reserve).max(40.0 * s);
+            let max_badge_w = avail_badge_w.min(168.0 * s);
+            let min_badge_w = (46.0 * s).min(max_badge_w);
+
+            let dot_r = (2.6 * s).clamp(2.2, 3.2);
+            let pad_l = (8.5 * s).round();
+            let dot_gap = (5.5 * s).round();
+            let pad_r_in = (9.5 * s).round();
+            let content_extra = if self.media.has_session {
+                pad_l + dot_r * 2.0 + dot_gap + pad_r_in
+            } else {
+                16.0 * s
+            };
+            let badge_w = (badge_txt_w + content_extra).clamp(min_badge_w, max_badge_w);
             let badge_rect = RectF {
                 x: meta_x,
-                y: art_y,
+                y: badge_y,
                 w: badge_w,
                 h: badge_h,
             };
             let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
             r.draw_glass_pill_btn(
                 meta_x,
-                art_y,
+                badge_y,
                 badge_w,
                 badge_h,
                 badge_h * 0.5,
@@ -7758,34 +7797,64 @@ WidgetAction::SelectSearchTab(tab) => {
                 false,
                 accent,
             );
-            r.draw_text(
-                &source_txt,
-                meta_x,
-                art_y,
-                badge_w,
-                badge_h,
-                family,
-                10.0 * fscale,
-                700,
-                accent,
-                TextAlign::Center,
-                crisp,
-            );
             if self.media.has_session {
+                let dot_cx = meta_x + pad_l + dot_r;
+                let dot_cy = badge_y + badge_h * 0.5;
+                if self.media.is_playing {
+                    r.fill_circle(dot_cx, dot_cy, dot_r + 1.8 * s, accent.with_alpha(0.24));
+                    r.fill_circle(dot_cx, dot_cy, dot_r, accent);
+                } else {
+                    r.fill_circle(dot_cx, dot_cy, dot_r, Rgba::new(1.0, 1.0, 1.0, 0.36));
+                }
+                let txt_x = meta_x + pad_l + dot_r * 2.0 + dot_gap;
+                let txt_w = (badge_w - (txt_x - meta_x) - pad_r_in).max(8.0);
+                r.push_rect_clip(txt_x, badge_y, txt_w, badge_h);
+                r.draw_text(
+                    &source_txt,
+                    txt_x,
+                    badge_y,
+                    txt_w,
+                    badge_h,
+                    family,
+                    badge_font_sz,
+                    700,
+                    accent,
+                    TextAlign::Left,
+                    crisp,
+                );
+                r.pop_rect_clip();
                 self.widgets.push(HitItem {
                     rect: badge_rect,
                     action: WidgetAction::ActivateMediaSource,
                 });
+            } else {
+                let pad_idle = 8.0 * s;
+                let txt_w = (badge_w - pad_idle * 2.0).max(8.0);
+                r.push_rect_clip(meta_x + pad_idle, badge_y, txt_w, badge_h);
+                r.draw_text(
+                    &source_txt,
+                    meta_x + pad_idle,
+                    badge_y,
+                    txt_w,
+                    badge_h,
+                    family,
+                    badge_font_sz,
+                    700,
+                    accent,
+                    TextAlign::Center,
+                    crisp,
+                );
+                r.pop_rect_clip();
             }
-            sw_x = meta_x + badge_w + 6.0;
+            sw_x = meta_x + badge_w + sw_gap;
         }
 
         if self.media.session_count > 1 {
             let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
             let sw_rect = RectF {
                 x: sw_x,
-                y: art_y,
-                w: 34.0,
+                y: badge_y,
+                w: sw_w,
                 h: badge_h,
             };
             let hov = sw_rect.contains(self.mouse_x, self.mouse_y);
@@ -8288,9 +8357,8 @@ WidgetAction::SelectSearchTab(tab) => {
             }
         }
 
-        let media_base_h =
-            ((164.0 + if show_lyr { 132.0 } else { 0.0 }) * self.config.scale.clamp(0.85, 1.25))
-                .min(ch);
+        let media_base_target = self.media_base_height(s);
+        let media_base_h = media_base_target.min(ch);
         let seek_y = cy + 86.0 * s + lyrics_extra_h;
         let eff_dur = if self.media.duration_secs > 0.0 {
             self.media.duration_secs
@@ -8707,15 +8775,18 @@ WidgetAction::SelectSearchTab(tab) => {
         }
 
         // Inline expandable Audio Output Device Switcher (Speakers / Headphones / Bluetooth)
-        let picker_top = cy + media_base_h + 2.0;
-        let picker_avail = (cy + ch - 10.0) - picker_top;
         let chip_h = (21.0 * s).round().max(18.0);
-        if self.show_media_telemetry_row() && picker_avail >= chip_h {
+        let telem_y = cy + media_base_target - 2.0 * s;
+        let telem_avail = (cy + ch - 8.0 * s) - telem_y;
+        let reveal = (telem_avail / chip_h).clamp(0.0, 1.0);
+        if self.show_media_telemetry_row() && reveal > 0.02 {
+            let ease = reveal * reveal * (3.0 - 2.0 * reveal);
+            let draw_y = telem_y + (1.0 - ease) * 4.0 * s;
             let row_w = (cw - pad_x - pad_r).max(120.0);
             draw_telemetry_chip_row(
                 r,
                 cx + pad_x,
-                picker_top,
+                draw_y,
                 row_w,
                 chip_h,
                 &self.stats,
@@ -8723,17 +8794,22 @@ WidgetAction::SelectSearchTab(tab) => {
                 family,
                 fscale,
                 crisp,
+                ease,
             );
-            self.widgets.push(HitItem {
-                rect: RectF {
-                    x: cx + pad_x,
-                    y: picker_top,
-                    w: row_w,
-                    h: chip_h,
-                },
-                action: WidgetAction::SelectExpandedPanel(ExpandedPanel::Perf),
-            });
+            if reveal >= 0.6 {
+                self.widgets.push(HitItem {
+                    rect: RectF {
+                        x: cx + pad_x,
+                        y: telem_y,
+                        w: row_w,
+                        h: chip_h,
+                    },
+                    action: WidgetAction::SelectExpandedPanel(ExpandedPanel::Perf),
+                });
+            }
         }
+        let picker_top = cy + media_base_h + 2.0;
+        let picker_avail = (cy + ch - 10.0) - picker_top;
         if self.audio_picker_open && picker_avail > 28.0 {
             let picker_w = (cw - pad_x - pad_r).max(80.0);
             r.fill_rounded_rect(
@@ -13640,7 +13716,12 @@ fn draw_telemetry_chip_row(
     family: &str,
     fscale: f32,
     crisp: bool,
+    alpha: f32,
 ) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.005 {
+        return;
+    }
     let mut cols: Vec<(String, Rgba)> = Vec::with_capacity(3);
     let show_cpu = cfg.telemetry_cpu_pct || cfg.telemetry_cpu_temp;
     if show_cpu {
@@ -13714,8 +13795,8 @@ fn draw_telemetry_chip_row(
         return;
     }
 
-    r.fill_rounded_rect(x, y, w, h, h * 0.5, Rgba::new(1.0, 1.0, 1.0, 0.05));
-    r.draw_rounded_rect(x, y, w, h, h * 0.5, 0.6, Rgba::new(1.0, 1.0, 1.0, 0.10));
+    r.fill_rounded_rect(x, y, w, h, h * 0.5, Rgba::new(1.0, 1.0, 1.0, 0.05 * a));
+    r.draw_rounded_rect(x, y, w, h, h * 0.5, 0.6, Rgba::new(1.0, 1.0, 1.0, 0.10 * a));
 
     let col_w = (w / cols.len() as f32).max(40.0);
     for (i, (label, col)) in cols.iter().enumerate() {
@@ -13727,7 +13808,7 @@ fn draw_telemetry_chip_row(
                 1.0,
                 (h - 10.0).max(6.0),
                 0.5,
-                Rgba::new(1.0, 1.0, 1.0, 0.10),
+                Rgba::new(1.0, 1.0, 1.0, 0.10 * a),
             );
         }
         r.draw_text(
@@ -13739,7 +13820,7 @@ fn draw_telemetry_chip_row(
             family,
             9.6 * fscale,
             600,
-            *col,
+            col.with_alpha(col.a * a),
             TextAlign::Center,
             crisp,
         );
@@ -13866,6 +13947,69 @@ fn hash_measure_sig(text: &str, family: &str, size: f32, weight: u16) -> u64 {
     (size * 10.0).round().to_bits().hash(&mut h);
     weight.hash(&mut h);
     h.finish()
+}
+
+fn format_media_source_badge(
+    media: &MediaInfo,
+    fallback_media: &str,
+    fallback_idle: &str,
+) -> String {
+    if !media.has_session {
+        return fallback_idle.to_string();
+    }
+    if media.is_apple_music {
+        return "APPLE MUSIC".to_string();
+    }
+    let is_browser = matches!(
+        media.app_name.as_str(),
+        "Chrome"
+            | "Edge"
+            | "Cốc Cốc"
+            | "Brave"
+            | "Opera"
+            | "Vivaldi"
+            | "Firefox"
+            | "Zen"
+            | "Arc"
+            | "Floorp"
+            | "Waterfox"
+            | "LibreWolf"
+    );
+    if is_browser {
+        if let Some(hint) = media.browser_tab_hint.as_ref() {
+            if hint.is_spotify_web {
+                return "SPOTIFY WEB".to_string();
+            }
+            let low = hint.tab_title.to_ascii_lowercase();
+            const SITES: [(&str, &str); 10] = [
+                ("youtube music", "YOUTUBE MUSIC"),
+                ("youtube", "YOUTUBE"),
+                ("soundcloud", "SOUNDCLOUD"),
+                ("zing mp3", "ZING MP3"),
+                ("nhaccuatui", "NHACCUATUI"),
+                ("apple music", "APPLE MUSIC"),
+                ("twitch", "TWITCH"),
+                ("bilibili", "BILIBILI"),
+                ("deezer", "DEEZER"),
+                ("tidal", "TIDAL"),
+            ];
+            for (needle, label) in SITES {
+                if low.contains(needle) {
+                    return label.to_string();
+                }
+            }
+            if hint.video_id.is_some() {
+                return "YOUTUBE".to_string();
+            }
+        }
+        return media.app_name.to_uppercase();
+    }
+    let trimmed = media.app_name.trim();
+    if trimmed.is_empty() {
+        fallback_media.to_string()
+    } else {
+        trimmed.to_uppercase()
+    }
 }
 
 fn format_duration_buf(secs: f64, buf: &mut [u8; 16]) -> &str {
@@ -16577,5 +16721,123 @@ mod tests {
 
         let _ = click_action(&mut ui, WidgetAction::ShelfClearAll);
         assert!(ui.config.pinned_files.is_empty());
+    }
+
+    #[test]
+    fn expanded_panel_bottom_margins_and_media_telemetry_fit_at_all_scales() {
+        for s in [0.85f32, 1.0, 1.25] {
+            let cfg = AppConfig {
+                scale: s,
+                show_sys_stats: true,
+                telemetry_cpu_pct: true,
+                show_lyrics: false,
+                ..Default::default()
+            };
+            let mut ui = make_test_ui(cfg);
+            ui.expanded = true;
+            ui.media.has_session = true;
+
+            ui.expanded_panel = ExpandedPanel::Media;
+            let (_, ch, _) = ui.target_size();
+            let media_base_h = ui.media_base_height(s).min(ch);
+            let chip_h = (21.0 * s).round().max(18.0);
+            let telem_y = media_base_h - 2.0 * s;
+            let telem_avail = (ch - 8.0 * s) - telem_y;
+            assert!(
+                telem_avail >= chip_h,
+                "telemetry strip must fit inside Media at scale {s}: avail={telem_avail}, chip_h={chip_h}"
+            );
+
+            ui.expanded_panel = ExpandedPanel::Shelf;
+            let (_, sh_h, _) = ui.target_size();
+            let btn_sz = (25.0 * s).clamp(22.0, 28.0).round();
+            let btn_y = (11.0 * s).round();
+            let header_panel_y = (btn_y + btn_sz + 10.0 * s).round();
+            let panel_h = (sh_h - header_panel_y - 12.0 * s).max(60.0);
+            let bottom_margin = sh_h - (header_panel_y + panel_h);
+            assert!(
+                bottom_margin >= 10.0,
+                "Shelf must preserve >=10px bottom margin at scale {s}: got {bottom_margin}"
+            );
+        }
+    }
+
+    #[test]
+    fn media_source_badge_formats_apps_and_browser_services() {
+        let idle = MediaInfo::default();
+        assert_eq!(format_media_source_badge(&idle, "MEDIA", "IDLE"), "IDLE");
+
+        let desktop = MediaInfo {
+            has_session: true,
+            app_name: "Wavebox".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_media_source_badge(&desktop, "MEDIA", "IDLE"),
+            "WAVEBOX"
+        );
+
+        let empty_name = MediaInfo {
+            has_session: true,
+            app_name: "   ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_media_source_badge(&empty_name, "MEDIA", "IDLE"),
+            "MEDIA"
+        );
+
+        let spotify_web = MediaInfo {
+            has_session: true,
+            app_name: "Edge".into(),
+            browser_tab_hint: Some(crate::notifications::BrowserTabHint {
+                is_spotify_web: true,
+                tab_title: "Song - Artist".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_media_source_badge(&spotify_web, "MEDIA", "IDLE"),
+            "SPOTIFY WEB"
+        );
+
+        let yt_music = MediaInfo {
+            has_session: true,
+            app_name: "Chrome".into(),
+            browser_tab_hint: Some(crate::notifications::BrowserTabHint {
+                tab_title: "Track - YouTube Music".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_media_source_badge(&yt_music, "MEDIA", "IDLE"),
+            "YOUTUBE MUSIC"
+        );
+
+        let yt_id_only = MediaInfo {
+            has_session: true,
+            app_name: "Firefox".into(),
+            browser_tab_hint: Some(crate::notifications::BrowserTabHint {
+                video_id: Some("dQw4w9WgXcQ".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_media_source_badge(&yt_id_only, "MEDIA", "IDLE"),
+            "YOUTUBE"
+        );
+
+        let browser_fallback = MediaInfo {
+            has_session: true,
+            app_name: "Brave".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_media_source_badge(&browser_fallback, "MEDIA", "IDLE"),
+            "BRAVE"
+        );
     }
 }
