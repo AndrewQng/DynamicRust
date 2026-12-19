@@ -169,58 +169,268 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
 }
 
+fn strip_exe_suffix(s: &str) -> &str {
+    if s.len() >= 4 && s.as_bytes()[s.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &s[..s.len() - 4]
+    } else {
+        s
+    }
+}
+
+fn strip_uwp_publisher_hash(s: &str) -> &str {
+    if let Some((prefix, hash)) = s.rsplit_once('_') {
+        if !prefix.is_empty()
+            && (8..=16).contains(&hash.len())
+            && hash.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return prefix;
+        }
+    }
+    s
+}
+
+fn is_generic_app_segment(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "app" | "desktop" | "client" | "player" | "main"
+    )
+}
+
 fn prettify_app_id(raw: &str) -> String {
-    if contains_ascii_ci(raw, "spotify") {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Media".to_string();
+    }
+
+    let (pkg_or_path, app_id_opt) = match trimmed.split_once('!') {
+        Some((left, right)) => (left.trim(), Some(right.trim())),
+        None => (trimmed, None),
+    };
+    let base = pkg_or_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(pkg_or_path)
+        .trim();
+    let stem = strip_exe_suffix(base);
+
+    if contains_ascii_ci(trimmed, "spotify") {
         return "Spotify".to_string();
     }
-    if contains_ascii_ci(raw, "coccoc") || contains_ascii_ci(raw, "browser.exe") {
+    if contains_ascii_ci(trimmed, "coccoc") || base.eq_ignore_ascii_case("browser.exe") {
         return "Cốc Cốc".to_string();
     }
-    if contains_ascii_ci(raw, "chrome") {
+    if contains_ascii_ci(trimmed, "chrome") {
         return "Chrome".to_string();
     }
-    if contains_ascii_ci(raw, "msedge") || contains_ascii_ci(raw, "edge") {
+    if contains_ascii_ci(trimmed, "msedge")
+        || contains_ascii_ci(trimmed, "microsoftedge")
+        || stem.eq_ignore_ascii_case("edge")
+    {
         return "Edge".to_string();
     }
-    if contains_ascii_ci(raw, "firefox") {
+    // mozilla uses a fixed hex AUMID hash for packaged firefox installs
+    if contains_ascii_ci(trimmed, "firefox") || contains_ascii_ci(trimmed, "308046b0af4a39cb") {
         return "Firefox".to_string();
     }
-    if contains_ascii_ci(raw, "brave") {
+    if contains_ascii_ci(trimmed, "brave") {
         return "Brave".to_string();
     }
-    if contains_ascii_ci(raw, "opera") {
+    if contains_ascii_ci(trimmed, "opera") {
         return "Opera".to_string();
     }
-    if contains_ascii_ci(raw, "vivaldi") {
+    if contains_ascii_ci(trimmed, "vivaldi") {
         return "Vivaldi".to_string();
     }
-    if contains_ascii_ci(raw, "zen") {
+    if contains_ascii_ci(trimmed, "zenbrowser")
+        || contains_ascii_ci(trimmed, "zen-browser")
+        || stem.eq_ignore_ascii_case("zen")
+    {
         return "Zen".to_string();
     }
-    if contains_ascii_ci(raw, "vlc") {
+    if contains_ascii_ci(trimmed, "thebrowsercompany.arc") || stem.eq_ignore_ascii_case("arc") {
+        return "Arc".to_string();
+    }
+    if contains_ascii_ci(trimmed, "floorp") {
+        return "Floorp".to_string();
+    }
+    if contains_ascii_ci(trimmed, "waterfox") {
+        return "Waterfox".to_string();
+    }
+    if contains_ascii_ci(trimmed, "librewolf") {
+        return "LibreWolf".to_string();
+    }
+    if contains_ascii_ci(trimmed, "vlc") {
         return "VLC".to_string();
     }
-    if contains_ascii_ci(raw, "applemusic")
-        || contains_ascii_ci(raw, "itunes")
-        || (contains_ascii_ci(raw, "apple") && contains_ascii_ci(raw, "music"))
+    if contains_ascii_ci(trimmed, "applemusic")
+        || contains_ascii_ci(trimmed, "itunes")
+        || (contains_ascii_ci(trimmed, "apple") && contains_ascii_ci(trimmed, "music"))
     {
         return "Apple Music".to_string();
     }
-    if contains_ascii_ci(raw, "youtube") {
+    if contains_ascii_ci(trimmed, "youtubemusic")
+        || contains_ascii_ci(trimmed, "youtube-music")
+        || contains_ascii_ci(trimmed, "youtube_music")
+        || contains_ascii_ci(trimmed, "youtube music")
+    {
+        return "YouTube Music".to_string();
+    }
+    if contains_ascii_ci(trimmed, "youtube") {
         return "YouTube".to_string();
     }
-    let cleaned = raw
-        .split('!')
-        .next()
-        .unwrap_or(raw)
-        .split('.')
-        .next_back()
-        .unwrap_or(raw)
-        .trim_end_matches(".exe");
-    if cleaned.is_empty() {
-        "Media".to_string()
+    if contains_ascii_ci(trimmed, "tidal") {
+        return "TIDAL".to_string();
+    }
+    if contains_ascii_ci(trimmed, "foobar2000") {
+        return "foobar2000".to_string();
+    }
+    if contains_ascii_ci(trimmed, "musicbee") {
+        return "MusicBee".to_string();
+    }
+    if contains_ascii_ci(trimmed, "aimp") {
+        return "AIMP".to_string();
+    }
+    if contains_ascii_ci(trimmed, "potplayer") {
+        return "PotPlayer".to_string();
+    }
+    if contains_ascii_ci(trimmed, "mpc-hc") {
+        return "MPC-HC".to_string();
+    }
+    if contains_ascii_ci(trimmed, "mpc-be") {
+        return "MPC-BE".to_string();
+    }
+    if stem.eq_ignore_ascii_case("mpv") || contains_ascii_ci(stem, "mpv.net") {
+        return "mpv".to_string();
+    }
+    if contains_ascii_ci(trimmed, "cider") {
+        return "Cider".to_string();
+    }
+    if contains_ascii_ci(trimmed, "qqmusic") {
+        return "QQ Music".to_string();
+    }
+    if contains_ascii_ci(trimmed, "cloudmusic") {
+        return "NetEase Music".to_string();
+    }
+    if contains_ascii_ci(trimmed, "zunemusic") || contains_ascii_ci(trimmed, "windows.mediaplayer") {
+        return "Media Player".to_string();
+    }
+    if contains_ascii_ci(trimmed, "soundcloud") {
+        return "SoundCloud".to_string();
+    }
+    if contains_ascii_ci(trimmed, "deezer") {
+        return "Deezer".to_string();
+    }
+    if contains_ascii_ci(trimmed, "qobuz") {
+        return "Qobuz".to_string();
+    }
+    if contains_ascii_ci(trimmed, "amazonmusic") || contains_ascii_ci(trimmed, "amazon music") {
+        return "Amazon Music".to_string();
+    }
+    if contains_ascii_ci(trimmed, "discord") {
+        return "Discord".to_string();
+    }
+    if contains_ascii_ci(trimmed, "telegram") {
+        return "Telegram".to_string();
+    }
+    if contains_ascii_ci(trimmed, "zalo") {
+        return "Zalo".to_string();
+    }
+    if contains_ascii_ci(trimmed, "plex") {
+        return "Plex".to_string();
+    }
+    if contains_ascii_ci(trimmed, "jellyfin") {
+        return "Jellyfin".to_string();
+    }
+    if contains_ascii_ci(trimmed, "winamp") {
+        return "Winamp".to_string();
+    }
+    if contains_ascii_ci(trimmed, "kodi") {
+        return "Kodi".to_string();
+    }
+
+    let mut candidate = if let Some(app_id) = app_id_opt {
+        let pkg = strip_uwp_publisher_hash(stem);
+        let pkg_seg = pkg.rsplit('.').next().unwrap_or(pkg).trim();
+        let app_seg = strip_exe_suffix(app_id)
+            .rsplit('.')
+            .next()
+            .unwrap_or(app_id)
+            .trim();
+        if !pkg_seg.is_empty() && !is_generic_app_segment(pkg_seg) {
+            pkg_seg
+        } else if !app_seg.is_empty() && !is_generic_app_segment(app_seg) {
+            app_seg
+        } else if !pkg_seg.is_empty() {
+            pkg_seg
+        } else {
+            stem
+        }
     } else {
-        cleaned.to_string()
+        let lower_stem = stem.to_ascii_lowercase();
+        let is_rdns = ["com.", "org.", "net.", "io.", "dev.", "app."]
+            .iter()
+            .any(|p| lower_stem.starts_with(p));
+        if is_rdns {
+            let parts: Vec<&str> = stem.split('.').filter(|s| !s.is_empty()).collect();
+            if parts.len() >= 3 && is_generic_app_segment(parts[parts.len() - 1]) {
+                parts[parts.len() - 2]
+            } else {
+                parts.last().copied().unwrap_or(stem)
+            }
+        } else {
+            stem
+        }
+    };
+
+    const TECH_SUFFIXES: [&str; 12] = [
+        "-app", "_app", "-desktop", "_desktop", "-client", "_client", "-win64", "-win32", "-win",
+        "-x64", "_x64", "-x86",
+    ];
+    loop {
+        let mut stripped = None;
+        for sfx in TECH_SUFFIXES {
+            if candidate.len() >= sfx.len() + 2
+                && candidate.as_bytes()[candidate.len() - sfx.len()..].eq_ignore_ascii_case(sfx.as_bytes())
+            {
+                stripped = Some(&candidate[..candidate.len() - sfx.len()]);
+                break;
+            }
+        }
+        match stripped {
+            Some(next) => candidate = next,
+            None => break,
+        }
+    }
+
+    let replaced = candidate.replace(['-', '_'], " ");
+    let spaced = replaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if spaced.is_empty()
+        || (spaced.len() >= 12 && spaced.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return "Media".to_string();
+    }
+
+    if !spaced.bytes().any(|b| b.is_ascii_uppercase()) {
+        spaced
+            .split_whitespace()
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut out = String::new();
+                        for uc in first.to_uppercase() {
+                            out.push(uc);
+                        }
+                        out.push_str(chars.as_str());
+                        out
+                    }
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        spaced
     }
 }
 
@@ -516,11 +726,15 @@ fn is_browser_app_id(raw_app_id: &str) -> bool {
         || contains_ascii_ci(raw_app_id, "coccoc")
         || contains_ascii_ci(raw_app_id, "browser.exe")
         || contains_ascii_ci(raw_app_id, "firefox")
+        || contains_ascii_ci(raw_app_id, "308046b0af4a39cb")
         || contains_ascii_ci(raw_app_id, "brave")
         || contains_ascii_ci(raw_app_id, "opera")
         || contains_ascii_ci(raw_app_id, "vivaldi")
         || contains_ascii_ci(raw_app_id, "zen")
         || contains_ascii_ci(raw_app_id, "arc.exe")
+        || contains_ascii_ci(raw_app_id, "floorp")
+        || contains_ascii_ci(raw_app_id, "waterfox")
+        || contains_ascii_ci(raw_app_id, "librewolf")
 }
 
 /// Returns true when the raw app ID belongs to a dedicated music/media player (Spotify, Apple Music,
@@ -2542,5 +2756,35 @@ mod tests {
         // Window minimized (UIA = None) + paused after 1.5s freezes at ~46.5s cleanly
         let (p4, _, _) = st.update(t0 + Duration::from_millis(3500), false, 1.0, None);
         assert!((p4 - (p_seek + 1.5)).abs() < 0.05);
+    }
+
+    #[test]
+    fn prettify_app_id_handles_exes_paths_aumids_and_hashes() {
+        assert_eq!(prettify_app_id(""), "Media");
+        assert_eq!(prettify_app_id("   "), "Media");
+        assert_eq!(prettify_app_id("wavebox-app.exe"), "Wavebox");
+        assert_eq!(
+            prettify_app_id(r"C:\Users\User\AppData\Local\wavebox\wavebox-app.exe"),
+            "Wavebox"
+        );
+        assert_eq!(prettify_app_id("MY-PLAYER-DESKTOP.EXE"), "MY PLAYER");
+        assert_eq!(prettify_app_id("com.example.sound.desktop"), "Sound");
+        assert_eq!(prettify_app_id("PotPlayerMini64.exe"), "PotPlayer");
+        assert_eq!(prettify_app_id("foobar2000.exe"), "foobar2000");
+        assert_eq!(
+            prettify_app_id("AcmeCorp.SuperWave_8wekyb3d8bbwe!App"),
+            "SuperWave"
+        );
+        assert_eq!(
+            prettify_app_id("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"),
+            "Media Player"
+        );
+        assert_eq!(prettify_app_id("308046B0AF4A39CB"), "Firefox");
+        assert_eq!(prettify_app_id("A1B2C3D4E5F60718"), "Media");
+        assert_eq!(prettify_app_id("knowledge.exe"), "Knowledge");
+        assert_eq!(prettify_app_id("citizen-player.exe"), "Citizen Player");
+        assert_eq!(prettify_app_id("mpv.exe"), "mpv");
+        assert_eq!(prettify_app_id("Spotify.exe"), "Spotify");
+        assert_eq!(prettify_app_id("msedge.exe"), "Edge");
     }
 }
