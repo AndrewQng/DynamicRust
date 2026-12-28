@@ -2,6 +2,7 @@
 pub enum Lang {
     En,
     Vi,
+    Tr,
 }
 
 impl Lang {
@@ -9,8 +10,19 @@ impl Lang {
         let c = code.trim();
         if c.eq_ignore_ascii_case("vi") || c.eq_ignore_ascii_case("vi-vn") {
             Self::Vi
+        } else if c.eq_ignore_ascii_case("tr") || c.eq_ignore_ascii_case("tr-tr") {
+            Self::Tr
         } else {
             Self::En
+        }
+    }
+
+    /// Canonical config code; unknown or legacy codes normalize through `from_code` to `"en"`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Vi => "vi",
+            Self::Tr => "tr",
         }
     }
 }
@@ -733,10 +745,274 @@ const VI: Strings = Strings {
     tray_quit: "Thoát",
 };
 
+const TR: Strings = Strings {
+    app_name: "Rustamic",
+    mute: "Sessiz",
+    source_media: "MEDYA",
+    source_fallback: "YOUTUBE / MEDYA",
+    now_playing: "Şimdi Çalıyor",
+    ready_title: "Müziğe Hazır",
+    playing_windows: "Windows'ta çalıyor",
+    ready_sub: "Otomatik bağlanmak için YouTube, Spotify veya Edge'i aç",
+
+    studio_title: "Rustamic Studio",
+    tab_engine: "Motor ve Yazı Tipi",
+    tab_glass: "Sıvı Cam",
+    tab_island: "Ada Davranışı",
+
+    trim_ram: "RAM'i Boşalt",
+    auto: "Otomatik",
+    target_fps_title: "Hedef Yenileme Hızı",
+    ram_mode_title: "RAM Modu",
+    ram_mode_sub: "Boştayken belleği boşaltır",
+    ram_ultra: "Çok Düşük",
+    ram_balanced: "Dengeli",
+    ram_perf: "Performans",
+    anim_speed_title: "Animasyon Hızı",
+    vsync_title: "VSync ve Hareket",
+    vsync_sub: "VSync, yırtılmasız monitör Hz'ine kilitler",
+    pill_uncap: "Sınırsız",
+    pill_vsync: "VSync",
+    pill_no_anim: "Hareketsiz",
+    pill_smooth: "Akıcı",
+    pill_fps: "FPS",
+    font_render_title: "Yazı Tipi İşleme",
+    font_render_sub: "DirectWrite kenar yumuşatma",
+    sharp_crisp: "Keskin",
+    sharp_smooth: "Yumuşak",
+    sharp_native: "Yerel",
+    font_family_title: "Yazı Tipi Ailesi",
+    font_family_sub: "Yerleşik, net yazı tipleri",
+    font_scale_title: "Yazı Boyutu",
+    font_weight_title: "Yazı Kalınlığı",
+
+    preset_liquid: "Sıvı",
+    preset_crystal: "Kristal",
+    preset_frosted: "Buzlu",
+    preset_smoked: "Füme",
+    glass_opacity_title: "Cam Tonu Opaklığı",
+    specular_title: "Kenar Işıltısı ve Parlaklık",
+    shadow_title: "Yumuşak Gölge",
+    ambient_title: "Albüm Işıması",
+    ambient_sub: "Camı çalan medyanın kapağına göre hafifçe renklendirir",
+    title_marquee_title: "Kayan Şarkı Adı",
+    title_marquee_sub: "Uzun şarkı ve sanatçı adlarını akıcı biçimde kaydırır",
+    show_app_badge_title: "Medya Uygulaması Etiketi",
+    show_app_badge_sub: "Kontrollerin üstünde oynatıcı adını gösterir",
+    notif_center_title: "Bildirimler",
+    notif_center_empty: "Yeni bildirim yok",
+    notif_center_clear: "Temizle",
+    notif_center_jump_hint: "Uygulamaya geçmek için tıkla",
+    accent_title: "Vurgu Rengi",
+    accent_sub: "Görselleştirici, kaydırıcı ve vurgular",
+    zodiac_title: "Burç Camı",
+    material_section: "Cam malzemesi",
+    glass_color_section: "Cam rengi",
+    zodiac_none: "Yok",
+    zodiac_soon: "Yakında",
+
+    align_title: "Ada Konumu",
+    align_sub: "Sürükle veya konum seç",
+    align_taskbar: "Görev Çubuğu",
+    align_left: "Sol",
+    align_center: "Üst",
+    align_right: "Sağ",
+    hover_open_title: "Üzerine Gelince Aç",
+    hover_open_sub: "İmleç Ada'ya gelince akıcı biçimde genişler",
+    hover_delay_title: "Açılma Gecikmesi",
+    instant_collapse_title: "Ayrılınca Anında Daralt",
+    instant_collapse_sub: "İmleç ayrılınca hemen (0ms) daralır",
+    auto_collapse_title: "Otomatik Daralma Gecikmesi",
+    auto_collapse_manual: "Yalnızca elle daralt",
+    auto_collapse_sub: "Ada'dan ayrıldıktan sonraki bekleme",
+    scale_title: "Ada Boyutu",
+    lyrics_title: "Canlı Eşzamanlı Sözler",
+    lyrics_sub: "Spotify, Apple Music ve YouTube için sözler",
+    lyrics_icon: "Simge",
+    lyrics_style_title: "Daraltılmış Söz Düzeni",
+    lyrics_style_sub: "Görünen satır (1-3) ve esnek genişlik",
+    lyrics_width_dyn: "Esnek",
+    lyrics_width_fixed: "Sabit",
+    lyrics_align_title: "Söz Hizalama",
+    lyrics_align_sub: "Sözleri sola, ortaya veya sağa hizalar",
+    lyrics_align_left: "Sol",
+    lyrics_align_center: "Orta",
+    lyrics_align_right: "Sağ",
+    lyrics_trans_title: "Söz Geçişi (1 Satır)",
+    lyrics_trans_sub: "Satır değişim animasyonu",
+    trans_fade: "Solma",
+    trans_slide: "Kayma",
+    trans_karaoke: "Karaoke",
+    trans_none: "Kapalı",
+    lyrics_speed_title: "Söz Geçiş Hızı",
+    lyrics_exp_font_title: "Genişletilmiş Söz Yazı Boyutu",
+    lyrics_offset_title: "Söz Eşzamanlama Farkı",
+    lyrics_bt_offset_title: "Söz Farkı (Bluetooth)",
+    lyrics_bt_auto_title: "Otomatik Bluetooth Söz Farkı",
+    lyrics_bt_auto_sub: "Bluetooth kulaklıkta farkı otomatik değiştirir",
+    viz_style_title: "Ses Görselleştirici",
+    viz_style_sub: "Canlı WASAPI spektrumu veya klasik EQ",
+    viz_bars: "Canlı",
+    viz_pulse: "Nabız",
+    viz_classic: "Klasik",
+    progress_style_title: "İlerleme Çubuğu Stili",
+    progress_style_sub: "Çalarken dalgalı veya ince sade çubuk",
+    prog_wavy: "Dalgalı",
+    prog_slim: "İnce",
+    island_shape_title: "Ada Şekli",
+    island_shape_sub: "Yüzen kapsül veya üst kenara bitişik çentik",
+    shape_pill: "Kapsül",
+    shape_notch: "Çentik",
+    ctrl_pass_title: "Ctrl ile Arkaya Tıklama",
+    ctrl_pass_sub: "Ada üzerinde Ctrl'yi basılı tutunca soluklaşır, tık arkaya geçer",
+    auto_hide_edge_title: "Üst Kenarda Otomatik Gizle",
+    auto_hide_edge_sub: "Boştayken üst kenarda ince şerit olur, üzerine gelince açılır",
+    auto_hide_mode_title: "Üst Kenar Gizleme Modu",
+    auto_hide_mode_sub: "Hep gizle veya sekmelerden kaç",
+    auto_hide_tab_strip: "Sekmeden Kaç",
+    auto_hide_always: "Hep Gizle",
+    keep_expanded_title: "Genişletilmiş Görünümü Açık Tut",
+    keep_expanded_sub: "Ada'yı otomatik daraltmak yerine genişletilmiş halde sabitler",
+    spotify_auth_title: "Spotify Girişi (Yalnızca Premium)",
+    spotify_step1: "1. developer.spotify.com/dashboard -> Redirect URI ekle:",
+    spotify_step2: "2. Client ID'yi aşağıya yapıştır (Ctrl+V) ve Bağlan'a tıkla:",
+    spotify_copy_uri: "URI Kopyala",
+    spotify_copied: "Kopyalandı!",
+    spotify_connected: "Bağlı",
+    spotify_connect: "Bağlan",
+    spotify_disconnect: "Bağlantıyı Kes",
+    magnetic_snap_title: "Manyetik Yapışma",
+    magnetic_snap_sub: "Sürüklerken Ada'yı üst ortaya, köşelere ve kenarlara yapıştırır",
+    sys_huds_title: "Sistem Göstergeleri (Caps / Parlaklık / BT)",
+    sys_huds_sub: "Caps/NumLock, parlaklık ve Bluetooth/USB uyarılarını gösterir",
+    shelf_title: "Dosya Rafı",
+    shelf_empty: "Dosyaları sabitlemek için Ada'ya bırak, istediğin yere sürükle",
+    shelf_clear: "Temizle",
+    focus_title: "Odak Zamanlayıcı",
+    focus_start: "Başlat",
+    focus_pause: "Duraklat",
+    focus_reset: "Sıfırla",
+    focus_done: "Odak oturumu tamamlandı!",
+    perf_title: "Sistem İzleyici",
+    perf_cores: "çekirdek",
+    search_placeholder: "Şarkı, sanatçı ara...",
+    search_tab_recent: "Geçmiş",
+    search_tab_playlist: "Liste",
+    search_tab_up_next: "Sıradaki",
+    search_empty_recent: "Henüz çalınan parça yok",
+    search_empty_playlist: "Çalma listesi oluşturmak için + ile şarkı ekle",
+    search_empty_up_next: "Sırayı görmek için eklentiyle YouTube / YT Music'i aç",
+    search_searching: "Aranıyor...",
+    search_no_results: "Sonuç bulunamadı",
+    search_clear: "Temizle",
+    search_shuffle: "Karıştır",
+    search_loop: "Döngü",
+    widgets_title: "Takvim ve Hava Durumu",
+    calendar_today: "Bugün",
+    lunar_label: "Ay takvimi",
+    lunar_leap: "artık",
+    weather_loading: "Hava durumu yükleniyor...",
+    weather_retry: "Yeniden denemek için tıkla",
+    weather_feels: "Hissedilen",
+    weather_unit_title: "Sıcaklık Birimi (°F)",
+    weather_unit_sub: "Sıcaklığı Celsius yerine Fahrenheit olarak gösterir",
+    weather_city_title: "Hava Durumu Şehri",
+    weather_city_sub: "Otomatik (IP) için boş bırak veya şehir adı gir",
+    weather_city_auto: "Otomatik (IP)",
+    web_browse_title: "Web'de Gezinme Modu",
+    web_browse_sub: "Kısa TikTok, Facebook, Threads ve Shorts kliplerini yok sayar",
+    web_browse_on: "Açık",
+    web_browse_off: "Kapalı",
+    clock_title: "Boşta Saat",
+    clock_sub: "Daraltılmış Ada'da canlı saat",
+    clock_shown: "Görünür",
+    clock_hidden: "Gizli",
+    sys_stats_title: "Sistem Telemetrisi",
+    sys_stats_sub: "Ada'da canlı CPU, RAM ve GPU kullanımı ile sıcaklıkları",
+    telem_metrics_title: "Telemetri Verileri",
+    telem_metrics_sub: "Kullanım (%) ve sıcaklık (°C) sensörleri",
+    telem_options_title: "Telemetri Görünümü",
+    telem_options_sub: "Bileşen ön ekleri ve sıcaklık filtresi",
+    telem_prefix_pill: "Ön ek (C/R/G)",
+    telem_hot_only_pill: "Sıcak > 70°C",
+    control_center_toggle_title: "Denetim Merkezi Sekmesi",
+    control_center_toggle_sub: "Genişletilmiş Ada'da parlaklık, Wi-Fi, Bluetooth ve güç denetimi",
+    toolbar_btns_title: "Araç Çubuğu Düğmeleri",
+    toolbar_btns_sub: "Sağ üst simgeleri göster/gizle (Ayarlar hep görünür)",
+    toolbar_more_title: "Diğer Kısayollar",
+    toolbar_more_sub: "Denetim Merkezi, Ses Çıkışı ve Arama simgeleri",
+    tb_bell: "Bildirim",
+    tb_pin: "Sabitle",
+    tb_lock: "Kilit",
+    tb_cc: "Denetim",
+    tb_audio: "Ses",
+    tb_search: "Arama",
+    cc_title: "Denetim Merkezi",
+    cc_brightness: "Parlaklık",
+    cc_wifi: "Wi-Fi",
+    cc_bluetooth: "Bluetooth",
+    cc_power_saver: "Güç Tasarrufu",
+    cc_lock_screen: "Ekranı Kilitle",
+    cc_on: "Açık",
+    cc_off: "Kapalı",
+    cc_unavailable: "Yok",
+    cc_busy: "...",
+    battery_title: "Pil Göstergesi",
+    battery_sub: "Dizüstü pil düzeyini ve şarj durumunu Ada'da gösterir",
+    privacy_dots_title: "Kamera ve Mikrofon Gizlilik Noktaları",
+    privacy_dots_sub: "Kamera veya mikrofon etkinken yeşil/turuncu nokta gösterir",
+    notif_title: "Ada Bildirimleri",
+    notif_sub: "Facebook, Instagram, Threads, Messenger ve Windows bildirimleri",
+    notif_duration_title: "Bildirimi Otomatik Kapat",
+    fullscreen_hide_title: "Tam Ekranda Otomatik Gizle",
+    fullscreen_hide_sub: "Tam ekran oyun ve videolarda otomatik gizlenir",
+    ghost_mode_title: "Hayalet Modu (Yakalamada Gizle)",
+    ghost_mode_sub: "Ada'yı OBS, Discord paylaşımı ve ekran görüntülerinden gizler",
+    startup_title: "Windows ile Başlat",
+    startup_sub: "Oturum açılınca Rustamic'i otomatik başlatır",
+    audio_output_title: "Ses Çıkışı",
+    audio_no_devices: "Çıkış aygıtı bulunamadı",
+    reset_title: "Tüm Ayarları Sıfırla",
+    reset_sub: "Varsayılan Rustamic ayarlarını geri yükler",
+    reset_btn: "Sıfırla",
+    settings_search_placeholder: "Ayarlarda ara (ör. çentik, sözler, gizle)...",
+    settings_search_no_results: "Eşleşen ayar bulunamadı",
+
+    tray_toggle: "Göster / Gizle",
+    tray_studio: "Ayarlar",
+    tray_quit: "Çıkış",
+};
+
 pub fn tr(lang: Lang) -> &'static Strings {
     match lang {
         Lang::En => &EN,
         Lang::Vi => &VI,
+        Lang::Tr => &TR,
+    }
+}
+
+/// Uppercases a localized UI label. Turkish pairs `i` with `İ` (and `ı` with `I`), which the
+/// locale-independent `str::to_uppercase` gets wrong. Do not use for brand or app names.
+pub fn upper(lang: Lang, s: &str) -> String {
+    match lang {
+        Lang::Tr => s.replace('i', "İ").to_uppercase(),
+        Lang::En | Lang::Vi => s.to_uppercase(),
+    }
+}
+
+/// Compact relative age of a notification.
+pub fn age_label(lang: Lang, secs: u64) -> String {
+    let (now, min, hour) = match lang {
+        Lang::En => ("now", "m", "h"),
+        Lang::Vi => ("vừa xong", "m", "h"),
+        Lang::Tr => ("şimdi", " dk", " sa"),
+    };
+    if secs < 60 {
+        now.to_string()
+    } else if secs < 3600 {
+        format!("{}{min}", secs / 60)
+    } else {
+        format!("{}{hour}", secs / 3600)
     }
 }
 
@@ -745,11 +1021,13 @@ pub fn target_fps_sub(lang: Lang, configured: u32, detected: u32) -> String {
         match lang {
             Lang::En => format!("Auto-matched to {detected}Hz monitor"),
             Lang::Vi => format!("Tự khớp màn hình {detected}Hz"),
+            Lang::Tr => format!("{detected}Hz monitöre otomatik uyarlandı"),
         }
     } else {
         match lang {
             Lang::En => format!("Custom target: {configured}Hz (0 = Auto)"),
             Lang::Vi => format!("Tùy chỉnh: {configured}Hz (0 = Tự động)"),
+            Lang::Tr => format!("Özel hedef: {configured}Hz (0 = Otomatik)"),
         }
     }
 }
@@ -758,6 +1036,7 @@ pub fn anim_speed_sub(lang: Lang, speed: f32) -> String {
     match lang {
         Lang::En => format!("Spring snappiness ({speed:.2}x)"),
         Lang::Vi => format!("Độ nảy lò xo ({speed:.2}x)"),
+        Lang::Tr => format!("Yay çevikliği ({speed:.2}x)"),
     }
 }
 
@@ -765,6 +1044,7 @@ pub fn lyrics_exp_font_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("Independent hover/expanded lyrics scale ({pct:.0}%)"),
         Lang::Vi => format!("Tỷ lệ cỡ chữ riêng cho lyrics khi rê chuột mở rộng ({pct:.0}%)"),
+        Lang::Tr => format!("Genişletilmiş sözler için ayrı ölçek (%{pct:.0})"),
     }
 }
 
@@ -772,6 +1052,7 @@ pub fn lyrics_speed_sub(lang: Lang, speed: f32) -> String {
     match lang {
         Lang::En => format!("Sentence transition pace ({speed:.2}x)"),
         Lang::Vi => format!("Nhịp hiệu ứng đổi câu ({speed:.2}x)"),
+        Lang::Tr => format!("Satır geçiş temposu ({speed:.2}x)"),
     }
 }
 
@@ -780,6 +1061,7 @@ pub fn lyrics_offset_sub(lang: Lang, secs: f32) -> String {
     match lang {
         Lang::En => format!("Delay/advance lyrics vs audio ({sign}{secs:.1}s)"),
         Lang::Vi => format!("Tăng (+) nếu lời nhanh hơn nhạc ({sign}{secs:.1}s)"),
+        Lang::Tr => format!("Sözleri sese göre geciktir/öne al ({sign}{secs:.1}s)"),
     }
 }
 
@@ -787,6 +1069,7 @@ pub fn font_scale_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("DirectWrite vector scale ({pct:.0}%)"),
         Lang::Vi => format!("Tỷ lệ chữ vector ({pct:.0}%)"),
+        Lang::Tr => format!("DirectWrite vektör ölçeği (%{pct:.0})"),
     }
 }
 
@@ -794,6 +1077,7 @@ pub fn font_weight_sub(lang: Lang, w: u16) -> String {
     match lang {
         Lang::En => format!("Stroke weight ({w})"),
         Lang::Vi => format!("Độ dày nét chữ ({w})"),
+        Lang::Tr => format!("Çizgi kalınlığı ({w})"),
     }
 }
 
@@ -801,6 +1085,7 @@ pub fn glass_opacity_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("Translucency balance ({pct:.0}%)"),
         Lang::Vi => format!("Cân bằng độ trong suốt ({pct:.0}%)"),
+        Lang::Tr => format!("Yarı saydamlık dengesi (%{pct:.0})"),
     }
 }
 
@@ -808,6 +1093,7 @@ pub fn specular_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("Glass border highlight ({pct:.0}%)"),
         Lang::Vi => format!("Độ bóng cạnh viền ({pct:.0}%)"),
+        Lang::Tr => format!("Cam kenarı parlaklığı (%{pct:.0})"),
     }
 }
 
@@ -816,11 +1102,13 @@ pub fn shadow_sub(lang: Lang, pct: f32) -> String {
         match lang {
             Lang::En => "Off (no drop shadow)".to_string(),
             Lang::Vi => "Tắt (không có bóng)".to_string(),
+            Lang::Tr => "Kapalı (gölge yok)".to_string(),
         }
     } else {
         match lang {
             Lang::En => format!("Smooth diffused blur ({pct:.0}%)"),
             Lang::Vi => format!("Bóng mờ mịn không viền ({pct:.0}%)"),
+            Lang::Tr => format!("Yumuşak dağılan bulanıklık (%{pct:.0})"),
         }
     }
 }
@@ -829,6 +1117,7 @@ pub fn hover_delay_sub(lang: Lang, ms: u32) -> String {
     match lang {
         Lang::En => format!("Wait before expanding ({ms}ms)"),
         Lang::Vi => format!("Chờ trước khi mở ({ms}ms)"),
+        Lang::Tr => format!("Genişlemeden önce bekle ({ms}ms)"),
     }
 }
 
@@ -836,6 +1125,7 @@ pub fn island_scale_sub(lang: Lang, pct: f32) -> String {
     match lang {
         Lang::En => format!("Crisp Direct2D vector zoom ({pct:.0}%)"),
         Lang::Vi => format!("Phóng to/thu nhỏ sắc nét ({pct:.0}%)"),
+        Lang::Tr => format!("Net Direct2D vektör ölçeği (%{pct:.0})"),
     }
 }
 
@@ -843,24 +1133,42 @@ pub fn notif_duration_sub(lang: Lang, secs: u32) -> String {
     match lang {
         Lang::En => format!("Auto-dismiss notification banner after {secs}s"),
         Lang::Vi => format!("Tự bỏ qua banner thông báo sau {secs} giây"),
+        Lang::Tr => format!("Bildirimi {secs} saniye sonra otomatik kapatır"),
+    }
+}
+
+const MONTHS_EN: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const MONTHS_TR: [&str; 12] = [
+    "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+];
+
+/// Calendar header, e.g. "Dec 2026" (`month` is 1-based).
+pub fn month_label(lang: Lang, month: u32, year: i32) -> String {
+    let i = (month.saturating_sub(1) as usize).min(11);
+    match lang {
+        Lang::En => format!("{} {year}", MONTHS_EN[i]),
+        Lang::Vi => format!("Tháng {month} {year}"),
+        Lang::Tr => format!("{} {year}", MONTHS_TR[i]),
     }
 }
 
 /// Display name of a zodiac sign id (falls back to the id itself).
 pub fn zodiac_name(lang: Lang, id: &str) -> &'static str {
-    const NAMES: [(&str, &str, &str); 12] = [
-        ("aquarius", "Aquarius", "Bảo Bình"),
-        ("pisces", "Pisces", "Song Ngư"),
-        ("aries", "Aries", "Bạch Dương"),
-        ("taurus", "Taurus", "Kim Ngưu"),
-        ("gemini", "Gemini", "Song Tử"),
-        ("cancer", "Cancer", "Cự Giải"),
-        ("leo", "Leo", "Sư Tử"),
-        ("virgo", "Virgo", "Xử Nữ"),
-        ("libra", "Libra", "Thiên Bình"),
-        ("scorpio", "Scorpio", "Bọ Cạp"),
-        ("sagittarius", "Sagittarius", "Nhân Mã"),
-        ("capricorn", "Capricorn", "Ma Kết"),
+    const NAMES: [(&str, &str, &str, &str); 12] = [
+        ("aquarius", "Aquarius", "Bảo Bình", "Kova"),
+        ("pisces", "Pisces", "Song Ngư", "Balık"),
+        ("aries", "Aries", "Bạch Dương", "Koç"),
+        ("taurus", "Taurus", "Kim Ngưu", "Boğa"),
+        ("gemini", "Gemini", "Song Tử", "İkizler"),
+        ("cancer", "Cancer", "Cự Giải", "Yengeç"),
+        ("leo", "Leo", "Sư Tử", "Aslan"),
+        ("virgo", "Virgo", "Xử Nữ", "Başak"),
+        ("libra", "Libra", "Thiên Bình", "Terazi"),
+        ("scorpio", "Scorpio", "Bọ Cạp", "Akrep"),
+        ("sagittarius", "Sagittarius", "Nhân Mã", "Yay"),
+        ("capricorn", "Capricorn", "Ma Kết", "Oğlak"),
     ];
     NAMES
         .iter()
@@ -868,6 +1176,7 @@ pub fn zodiac_name(lang: Lang, id: &str) -> &'static str {
         .map(|n| match lang {
             Lang::En => n.1,
             Lang::Vi => n.2,
+            Lang::Tr => n.3,
         })
         .unwrap_or("?")
 }
@@ -883,25 +1192,32 @@ pub fn zodiac_element(lang: Lang, e: crate::zodiac::Element) -> &'static str {
         (Lang::Vi, Earth) => "Đất",
         (Lang::Vi, Air) => "Khí",
         (Lang::Vi, Water) => "Nước",
+        (Lang::Tr, Fire) => "Ateş",
+        (Lang::Tr, Earth) => "Toprak",
+        (Lang::Tr, Air) => "Hava",
+        (Lang::Tr, Water) => "Su",
     }
 }
 
-/// "20/1 – 18/2 · Khí" style meta line for a picker tile. `numeric` swaps English month names
-/// for "10/23–11/21" (the picker uses it for the whole grid when a named line would not fit, so
+/// "20/1 – 18/2 · Khí" style meta line for a picker tile. `numeric` swaps English and Turkish
+/// month names for "10/23–11/21" (the picker uses it for the whole grid when a named line would not fit, so
 /// tiles stay consistent); `with_element: false` drops the element as the last resort.
 pub fn zodiac_meta(lang: Lang, sign: &crate::zodiac::ZodiacSign, numeric: bool, with_element: bool) -> String {
-    const MON: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let ((sm, sd), (em, ed)) = (sign.start, sign.end);
     let dates = match lang {
         Lang::En if numeric => format!("{sm}/{sd}–{em}/{ed}"),
         Lang::En => format!(
             "{} {sd}–{} {ed}",
-            MON[(sm as usize).saturating_sub(1) % 12],
-            MON[(em as usize).saturating_sub(1) % 12]
+            MONTHS_EN[(sm as usize).saturating_sub(1) % 12],
+            MONTHS_EN[(em as usize).saturating_sub(1) % 12]
         ),
         Lang::Vi => format!("{sd}/{sm} – {ed}/{em}"),
+        Lang::Tr if numeric => format!("{sd}.{sm}–{ed}.{em}"),
+        Lang::Tr => format!(
+            "{sd} {}–{ed} {}",
+            MONTHS_TR[(sm as usize).saturating_sub(1) % 12],
+            MONTHS_TR[(em as usize).saturating_sub(1) % 12]
+        ),
     };
     if with_element {
         format!("{dates} · {}", zodiac_element(lang, sign.element))
@@ -914,7 +1230,8 @@ pub fn zodiac_meta(lang: Lang, sign: &crate::zodiac::ZodiacSign, numeric: bool, 
 pub fn zodiac_tint_sub(lang: Lang, material: &str) -> String {
     match lang {
         Lang::Vi => format!("Phủ màu cung lên chất liệu {material}"),
-        _ => format!("Sign color over {material} glass"),
+        Lang::Tr => format!("{material} cam üzerinde burç rengi"),
+        Lang::En => format!("Sign color over {material} glass"),
     }
 }
 
@@ -931,5 +1248,27 @@ mod tests {
         // Vietnamese and Chinese are numeric either way.
         assert_eq!(zodiac_meta(Lang::Vi, sco, false, true), zodiac_meta(Lang::Vi, sco, true, true));
         assert_eq!(zodiac_meta(Lang::Vi, sco, true, true), "23/10 – 21/11 · Nước");
+        assert_eq!(zodiac_meta(Lang::Tr, sco, false, true), "23 Eki–21 Kas · Su");
+        assert_eq!(zodiac_meta(Lang::Tr, sco, true, true), "23.10–21.11 · Su");
+    }
+
+    #[test]
+    fn upper_is_turkish_aware() {
+        assert_eq!(upper(Lang::Tr, "Bildirimler"), "BİLDİRİMLER");
+        assert_eq!(upper(Lang::Tr, "Ses Çıkışı"), "SES ÇIKIŞI");
+        assert_eq!(upper(Lang::En, "Notifications"), "NOTIFICATIONS");
+        assert_eq!(upper(Lang::Vi, "Khay File"), "KHAY FILE");
+    }
+
+    #[test]
+    fn age_and_month_labels() {
+        assert_eq!(age_label(Lang::En, 59), "now");
+        assert_eq!(age_label(Lang::Vi, 0), "vừa xong");
+        assert_eq!(age_label(Lang::En, 60), "1m");
+        assert_eq!(age_label(Lang::Tr, 3599), "59 dk");
+        assert_eq!(age_label(Lang::Tr, 7200), "2 sa");
+        assert_eq!(month_label(Lang::En, 12, 2026), "Dec 2026");
+        assert_eq!(month_label(Lang::Vi, 12, 2026), "Tháng 12 2026");
+        assert_eq!(month_label(Lang::Tr, 8, 2026), "Ağu 2026");
     }
 }

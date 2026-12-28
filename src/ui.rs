@@ -5696,10 +5696,7 @@ WidgetAction::SelectSearchTab(tab) => {
         let tx = ix + icon_sz + 12.0;
         let tw = (cw - (tx - cx) - 38.0).max(80.0);
 
-        let now_lbl = match lang {
-            Lang::Vi => "vừa xong",
-            Lang::En => "now",
-        };
+        let now_lbl = i18n::age_label(lang, 0);
         let header_txt = format!("{}  \u{00B7}  {}", notif.app_name.to_uppercase(), now_lbl);
         r.draw_text(
             &header_txt,
@@ -5718,6 +5715,7 @@ WidgetAction::SelectSearchTab(tab) => {
         let (line1, line2) = if notif.unread_count > 0 {
             let msg = match lang {
                 Lang::Vi => format!("{} thông báo mới", notif.unread_count),
+                Lang::Tr => format!("{} yeni bildirim", notif.unread_count),
                 Lang::En => {
                     if notif.unread_count == 1 {
                         "1 new notification".to_string()
@@ -6159,7 +6157,7 @@ WidgetAction::SelectSearchTab(tab) => {
         // Alternate expanded pages (scrolled vertically via mouse wheel): ControlCenter, Widgets, Focus, Shelf, Perf!
         // Drawn cleanly WITHOUT album art underneath and with neutral Liquid Glass surfaces!
         if self.expanded_panel == ExpandedPanel::ControlCenter {
-            let hdr_txt = tr.cc_title.to_uppercase();
+            let hdr_txt = i18n::upper(Lang::from_code(&self.config.language), tr.cc_title);
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(86.0, 178.0);
             r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
@@ -6508,7 +6506,7 @@ WidgetAction::SelectSearchTab(tab) => {
         if self.expanded_panel == ExpandedPanel::Widgets {
             let lang = Lang::from_code(&self.config.language);
             let today = crate::widgets::today_local();
-            let hdr_txt = tr.widgets_title.to_uppercase();
+            let hdr_txt = i18n::upper(lang, tr.widgets_title);
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(92.0, 210.0);
             r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
@@ -6624,17 +6622,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 );
                 self.widgets.push(HitItem { rect, action: act });
             }
-            let month_lbl = match lang {
-                Lang::Vi => format!("Tháng {} {}", self.cal_month, self.cal_year),
-                Lang::En => {
-                    const MONTHS: [&str; 12] = [
-                        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
-                        "Nov", "Dec",
-                    ];
-                    let m = MONTHS[(self.cal_month.saturating_sub(1) as usize).min(11)];
-                    format!("{m} {}", self.cal_year)
-                }
-            };
+            let month_lbl = i18n::month_label(lang, self.cal_month, self.cal_year);
             r.draw_text(
                 &month_lbl,
                 prev_rect.x + 20.0,
@@ -6652,6 +6640,7 @@ WidgetAction::SelectSearchTab(tab) => {
             let wdays: [&str; 7] = match lang {
                 Lang::Vi => ["T2", "T3", "T4", "T5", "T6", "T7", "CN"],
                 Lang::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+                Lang::Tr => ["Pt", "Sa", "Ça", "Pe", "Cu", "Ct", "Pz"],
             };
             let grid_x = panel_x + cal_pad;
             let grid_w = (cal_w - cal_pad * 2.0).max(84.0);
@@ -7006,7 +6995,7 @@ WidgetAction::SelectSearchTab(tab) => {
         }
 
         if self.expanded_panel == ExpandedPanel::Focus {
-            let hdr_txt = tr.focus_title.to_uppercase();
+            let hdr_txt = i18n::upper(Lang::from_code(&self.config.language), tr.focus_title);
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(68.0, 180.0);
             r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
@@ -7237,7 +7226,7 @@ WidgetAction::SelectSearchTab(tab) => {
         }
 
         if self.expanded_panel == ExpandedPanel::Shelf {
-            let hdr_txt = tr.shelf_title.to_uppercase();
+            let hdr_txt = i18n::upper(Lang::from_code(&self.config.language), tr.shelf_title);
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(68.0, 180.0);
             r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
@@ -7437,7 +7426,7 @@ WidgetAction::SelectSearchTab(tab) => {
         }
 
         if self.expanded_panel == ExpandedPanel::Perf {
-            let hdr_txt = tr.perf_title.to_uppercase();
+            let hdr_txt = i18n::upper(Lang::from_code(&self.config.language), tr.perf_title);
             let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
                 .clamp(80.0, 200.0);
             r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
@@ -8821,7 +8810,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 Rgba::new(1.0, 1.0, 1.0, 0.16),
             );
             r.draw_text(
-                &tr.audio_output_title.to_uppercase(),
+                &i18n::upper(Lang::from_code(&self.config.language), tr.audio_output_title),
                 cx + pad_x,
                 picker_top + 6.0,
                 picker_w,
@@ -8939,11 +8928,11 @@ WidgetAction::SelectSearchTab(tab) => {
             let bx = cx + pad_x;
             r.fill_rounded_rect(bx, picker_top, bw, 1.0, 0.5, Rgba::new(1.0, 1.0, 1.0, 0.16));
             let hdr_txt = if self.notif_history.is_empty() {
-                tr.notif_center_title.to_uppercase()
+                i18n::upper(Lang::from_code(&self.config.language), tr.notif_center_title)
             } else {
                 format!(
                     "{} ({})",
-                    tr.notif_center_title.to_uppercase(),
+                    i18n::upper(Lang::from_code(&self.config.language), tr.notif_center_title),
                     self.notif_history.len()
                 )
             };
@@ -9080,16 +9069,8 @@ WidgetAction::SelectSearchTab(tab) => {
                         );
 
                         let age_secs = now.saturating_duration_since(entry.received_at).as_secs();
-                        let age_lbl = if age_secs < 60 {
-                            match Lang::from_code(&self.config.language) {
-                                Lang::Vi => "vừa xong".to_string(),
-                                Lang::En => "now".to_string(),
-                            }
-                        } else if age_secs < 3600 {
-                            format!("{}m", age_secs / 60)
-                        } else {
-                            format!("{}h", age_secs / 3600)
-                        };
+                        let age_lbl =
+                            i18n::age_label(Lang::from_code(&self.config.language), age_secs);
                         let tx = bix + bsz + 8.0;
                         let tw = (row_rect.x + row_rect.w - tx - 6.0).max(40.0);
                         let line1 = format!("{}  \u{00B7}  {}  \u{00B7}  {}", n.app_name, age_lbl, n.title);
@@ -9831,7 +9812,7 @@ WidgetAction::SelectSearchTab(tab) => {
             return;
         }
 
-        // Top Row: Back + Title + [EN | VI | 中文] + Close X
+        // Top Row: Back + Title + [EN | VI | TR] + Close X
         let back_rect = RectF {
             x: inner_x,
             y: cy + 14.0,
@@ -9863,7 +9844,7 @@ WidgetAction::SelectSearchTab(tab) => {
             tr.studio_title,
             inner_x + 36.0,
             cy + 14.0,
-            inner_w - 190.0,
+            inner_w - 195.0,
             28.0,
             family,
             13.5 * fscale,
@@ -9873,8 +9854,8 @@ WidgetAction::SelectSearchTab(tab) => {
             crisp,
         );
 
-        // Compact 1-click language switcher (EN | VI) in Studio header
-        let lang_box_w = 78.0;
+        // Compact 1-click language switcher (EN | VI | TR) in Studio header
+        let lang_box_w = 115.0;
         let lang_box_h = 24.0;
         let lang_box_x = inner_x + inner_w - 28.0 - 8.0 - lang_box_w;
         let lang_box_y = cy + 16.0;
@@ -9886,8 +9867,8 @@ WidgetAction::SelectSearchTab(tab) => {
             12.0,
             Rgba::new(1.0, 1.0, 1.0, 0.10),
         );
-        let lang_items = [("EN", "en", Lang::En), ("VI", "vi", Lang::Vi)];
-        let seg_w = (lang_box_w - 4.0) / 2.0;
+        let lang_items = [("EN", "en", Lang::En), ("VI", "vi", Lang::Vi), ("TR", "tr", Lang::Tr)];
+        let seg_w = (lang_box_w - 4.0) / lang_items.len() as f32;
         for (i, (lbl, code, l)) in lang_items.iter().enumerate() {
             let lr = RectF {
                 x: lang_box_x + 2.0 + i as f32 * seg_w,
@@ -12399,9 +12380,9 @@ WidgetAction::SelectSearchTab(tab) => {
         let grid_y = cy + 52.0;
         let tile_w = (inner_w - gap * 3.0) / 4.0;
         let tile_h = ((cy + ch - 14.0 - grid_y - gap * 2.0) / 3.0).clamp(92.0, 112.0);
-        // Meta line "dates · element": English month names are wider than a tile, so if any
+        // Meta line "dates · element": English/Turkish month names can be wider than a tile, so if any
         // named line overflows, the whole grid switches to numeric dates (keeps the element and
-        // keeps tiles consistent). Other languages are numeric already.
+        // keeps tiles consistent). Vietnamese is numeric already.
         let meta_size = 11.0 * fscale;
         let meta_max = tile_w - 16.0;
         let numeric_dates = crate::zodiac::SIGNS.iter().any(|sg| {
@@ -14792,7 +14773,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 0.0,
         title: |t| t.target_fps_title,
         subtitle: |t| t.vsync_sub,
-        keywords: "fps hz refresh rate tan so quet khung hinh",
+        keywords: "fps hz refresh rate tan so quet khung hinh kare hizi ekran tazeleme",
     },
     SettingsCatalogItem {
         id: "ram_mode",
@@ -14800,7 +14781,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 60.0,
         title: |t| t.ram_mode_title,
         subtitle: |t| t.ram_mode_sub,
-        keywords: "ram memory trim bo nho ultra low balanced perf",
+        keywords: "ram memory trim bo nho ultra low balanced perf bellek",
     },
     SettingsCatalogItem {
         id: "anim_speed",
@@ -14824,7 +14805,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 240.0,
         title: |t| t.font_render_title,
         subtitle: |t| t.font_render_sub,
-        keywords: "font sharpness crisp smooth directwrite chu net",
+        keywords: "font sharpness crisp smooth directwrite chu net netlik",
     },
     SettingsCatalogItem {
         id: "font_family",
@@ -14840,7 +14821,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 360.0,
         title: |t| t.font_scale_title,
         subtitle: |t| t.font_render_sub,
-        keywords: "font scale size co chu phong to",
+        keywords: "font scale size co chu phong to punto",
     },
     SettingsCatalogItem {
         id: "font_weight",
@@ -14848,7 +14829,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 420.0,
         title: |t| t.font_weight_title,
         subtitle: |t| t.font_render_sub,
-        keywords: "font weight bold stroke do day net chu",
+        keywords: "font weight bold stroke do day net chu kalin",
     },
     // Glass tab
     SettingsCatalogItem {
@@ -14857,7 +14838,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 0.0,
         title: |t| t.island_shape_title,
         subtitle: |t| t.island_shape_sub,
-        keywords: "notch tai tho pill shape kieu dang dao bezel macos",
+        keywords: "notch tai tho pill shape kieu dang dao bezel macos centik dynamic island bicim",
     },
     SettingsCatalogItem {
         id: "glass_preset",
@@ -14865,7 +14846,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 48.0,
         title: |t| t.tab_glass,
         subtitle: |t| t.glass_opacity_title,
-        keywords: "glass liquid crystal frosted smoked kinh mo preset",
+        keywords: "glass liquid crystal frosted smoked kinh mo preset cam buzlu kristal fume",
     },
     SettingsCatalogItem {
         id: "zodiac",
@@ -14875,7 +14856,8 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         subtitle: |t| t.glass_color_section,
         keywords: "zodiac horoscope star sign constellation astrology cung hoang dao chom sao tu vi \
                    aries taurus gemini cancer leo virgo libra scorpio sagittarius capricorn aquarius pisces \
-                   bach duong kim nguu song tu cu giai su tu xu nu thien binh bo cap nhan ma ma ket bao binh song ngu",
+                   bach duong kim nguu song tu cu giai su tu xu nu thien binh bo cap nhan ma ma ket bao binh song ngu \
+                   burc astroloji takimyildiz kova balik koc boga ikizler yengec aslan basak terazi akrep yay oglak",
     },
     SettingsCatalogItem {
         id: "glass_opacity",
@@ -14883,7 +14865,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 184.0,
         title: |t| t.glass_opacity_title,
         subtitle: |t| t.tab_glass,
-        keywords: "opacity transparency trong suot kinh",
+        keywords: "opacity transparency trong suot kinh saydamlik seffaflik",
     },
     SettingsCatalogItem {
         id: "specular",
@@ -14891,7 +14873,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 240.0,
         title: |t| t.specular_title,
         subtitle: |t| t.tab_glass,
-        keywords: "specular rim border highlight vien bong",
+        keywords: "specular rim border highlight vien bong cerceve",
     },
     SettingsCatalogItem {
         id: "shadow",
@@ -14899,7 +14881,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 296.0,
         title: |t| t.shadow_title,
         subtitle: |t| t.tab_glass,
-        keywords: "shadow drop blur bong do",
+        keywords: "shadow drop blur bong do golge",
     },
     SettingsCatalogItem {
         id: "ambient_glow",
@@ -14907,7 +14889,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 352.0,
         title: |t| t.ambient_title,
         subtitle: |t| t.ambient_sub,
-        keywords: "ambient glow album art color anh nen bia nhac",
+        keywords: "ambient glow album art color anh nen bia nhac parilti",
     },
     SettingsCatalogItem {
         id: "title_marquee",
@@ -14931,7 +14913,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 520.0,
         title: |t| t.accent_title,
         subtitle: |t| t.accent_sub,
-        keywords: "accent color theme mau chu dao",
+        keywords: "accent color theme mau chu dao tema",
     },
     SettingsCatalogItem {
         id: "visualizer_style",
@@ -14939,7 +14921,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 472.0,
         title: |t| t.viz_style_title,
         subtitle: |t| t.viz_style_sub,
-        keywords: "visualizer eq bars pulse spectrum song nhac am thanh",
+        keywords: "visualizer eq bars pulse spectrum song nhac am thanh ses dalgasi ekolayzer",
     },
     SettingsCatalogItem {
         id: "progress_style",
@@ -14956,7 +14938,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 0.0,
         title: |t| t.align_title,
         subtitle: |t| t.align_sub,
-        keywords: "position dock align taskbar top left right center vi tri",
+        keywords: "position dock align taskbar top left right center vi tri yer orta",
     },
     SettingsCatalogItem {
         id: "hover_open",
@@ -14964,7 +14946,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 56.0,
         title: |t| t.hover_open_title,
         subtitle: |t| t.hover_open_sub,
-        keywords: "hover open expand re chuot tu mo",
+        keywords: "hover open expand re chuot tu mo fare",
     },
     SettingsCatalogItem {
         id: "instant_collapse",
@@ -14972,7 +14954,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 164.0,
         title: |t| t.instant_collapse_title,
         subtitle: |t| t.instant_collapse_sub,
-        keywords: "collapse thu gon ngay instant auto",
+        keywords: "collapse thu gon ngay instant auto kapat kucult",
     },
     SettingsCatalogItem {
         id: "island_scale",
@@ -14980,7 +14962,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 268.0,
         title: |t| t.scale_title,
         subtitle: |t| t.tab_island,
-        keywords: "scale zoom size kich thuoc dao",
+        keywords: "scale zoom size kich thuoc dao olcek buyukluk",
     },
     SettingsCatalogItem {
         id: "lyrics",
@@ -14988,7 +14970,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 324.0,
         title: |t| t.lyrics_title,
         subtitle: |t| t.lyrics_sub,
-        keywords: "lyrics loi bai hat karaoke sync offset bluetooth font",
+        keywords: "lyrics loi bai hat karaoke sync offset bluetooth font sarki sozu gecikme",
     },
     SettingsCatalogItem {
         id: "spotify_auth",
@@ -14996,7 +14978,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 780.0,
         title: |t| t.spotify_auth_title,
         subtitle: |t| t.spotify_connect,
-        keywords: "spotify login auth client id premium dang nhap",
+        keywords: "spotify login auth client id premium dang nhap oturum ac",
     },
     SettingsCatalogItem {
         id: "web_browse",
@@ -15004,7 +14986,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 910.0,
         title: |t| t.web_browse_title,
         subtitle: |t| t.web_browse_sub,
-        keywords: "web browse tiktok facebook threads shorts luot web",
+        keywords: "web browse tiktok facebook threads shorts luot web tarayici",
     },
     SettingsCatalogItem {
         id: "clock",
@@ -15012,7 +14994,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 964.0,
         title: |t| t.clock_title,
         subtitle: |t| t.clock_sub,
-        keywords: "clock time 24h dong ho gio",
+        keywords: "clock time 24h dong ho gio zaman",
     },
     SettingsCatalogItem {
         id: "telemetry",
@@ -15020,7 +15002,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1018.0,
         title: |t| t.sys_stats_title,
         subtitle: |t| t.sys_stats_sub,
-        keywords: "telemetry cpu ram gpu temp temperature thong so hieu nang nhiet do",
+        keywords: "telemetry cpu ram gpu temp temperature thong so hieu nang nhiet do islemci bellek ekran karti isi performans",
     },
     SettingsCatalogItem {
         id: "control_center",
@@ -15028,7 +15010,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1180.0,
         title: |t| t.control_center_toggle_title,
         subtitle: |t| t.control_center_toggle_sub,
-        keywords: "control center brightness wifi bluetooth power saver trung tam dieu khien do sang",
+        keywords: "control center brightness wifi bluetooth power saver trung tam dieu khien do sang kontrol merkezi",
     },
     SettingsCatalogItem {
         id: "toolbar_buttons",
@@ -15036,7 +15018,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1236.0,
         title: |t| t.toolbar_btns_title,
         subtitle: |t| t.toolbar_btns_sub,
-        keywords: "toolbar buttons bell pin lock audio search nut cong cu",
+        keywords: "toolbar buttons bell pin lock audio search nut cong cu buton dugme",
     },
     SettingsCatalogItem {
         id: "battery",
@@ -15044,7 +15026,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1344.0,
         title: |t| t.battery_title,
         subtitle: |t| t.battery_sub,
-        keywords: "battery pin laptop sac",
+        keywords: "battery pin laptop sac batarya sarj",
     },
     SettingsCatalogItem {
         id: "privacy_dots",
@@ -15060,7 +15042,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1452.0,
         title: |t| t.notif_title,
         subtitle: |t| t.notif_sub,
-        keywords: "notification popup banner thong bao messenger facebook",
+        keywords: "notification popup banner thong bao messenger facebook uyari",
     },
     SettingsCatalogItem {
         id: "fullscreen_hide",
@@ -15068,7 +15050,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1560.0,
         title: |t| t.fullscreen_hide_title,
         subtitle: |t| t.fullscreen_hide_sub,
-        keywords: "fullscreen game video toan man hinh tu an",
+        keywords: "fullscreen game video toan man hinh tu an oyun",
     },
     SettingsCatalogItem {
         id: "ctrl_pass",
@@ -15084,7 +15066,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1668.0,
         title: |t| t.auto_hide_edge_title,
         subtitle: |t| t.auto_hide_edge_sub,
-        keywords: "auto hide edge tuck tab strip dodge an mep sat vien ne tab",
+        keywords: "auto hide edge tuck tab strip dodge an mep sat vien ne tab sekme sakla",
     },
     SettingsCatalogItem {
         id: "keep_expanded",
@@ -15092,7 +15074,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1776.0,
         title: |t| t.keep_expanded_title,
         subtitle: |t| t.keep_expanded_sub,
-        keywords: "keep expanded pin giu mo rong ghim",
+        keywords: "keep expanded pin giu mo rong ghim acik kalsin",
     },
     SettingsCatalogItem {
         id: "magnetic_snap",
@@ -15100,7 +15082,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1830.0,
         title: |t| t.magnetic_snap_title,
         subtitle: |t| t.magnetic_snap_sub,
-        keywords: "magnetic snap drag hut canh giua keo tha",
+        keywords: "magnetic snap drag hut canh giua keo tha miknatis tasi",
     },
     SettingsCatalogItem {
         id: "sys_huds",
@@ -15116,7 +15098,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 1938.0,
         title: |t| t.weather_city_title,
         subtitle: |t| t.weather_city_sub,
-        keywords: "weather city fahrenheit celsius thoi tiet thanh pho nhiet do",
+        keywords: "weather city fahrenheit celsius thoi tiet thanh pho nhiet do sicaklik",
     },
     SettingsCatalogItem {
         id: "ghost_mode",
@@ -15124,7 +15106,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 2046.0,
         title: |t| t.ghost_mode_title,
         subtitle: |t| t.ghost_mode_sub,
-        keywords: "ghost mode capture obs discord screen share an danh",
+        keywords: "ghost mode capture obs discord screen share an danh ekran paylasimi gizlilik",
     },
     SettingsCatalogItem {
         id: "startup",
@@ -15132,7 +15114,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 2100.0,
         title: |t| t.startup_title,
         subtitle: |t| t.startup_sub,
-        keywords: "startup boot windows khoi dong cung",
+        keywords: "startup boot windows khoi dong cung acilis baslangic",
     },
     SettingsCatalogItem {
         id: "reset",
@@ -15140,11 +15122,11 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
         scroll_y: 2154.0,
         title: |t| t.reset_title,
         subtitle: |t| t.reset_sub,
-        keywords: "reset default restore khoi phuc mac dinh dat lai",
+        keywords: "reset default restore khoi phuc mac dinh dat lai varsayilan fabrika",
     },
 ];
 
-/// Folds Unicode text (including full Vietnamese diacritics and đ/Đ) into lowercase ASCII
+/// Folds Unicode text (including full Vietnamese diacritics, đ/Đ and Turkish ç/ğ/ı/İ/ö/ş/ü) into lowercase ASCII
 /// for fast, zero-dependency, diacritic-insensitive multilingual search.
 pub fn fold_search_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -15155,14 +15137,18 @@ pub fn fold_search_text(input: &str) -> String {
             | 'Â' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' => 'a',
             'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' | 'É' | 'È' | 'Ẻ'
             | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 'e',
-            'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' | 'Í' | 'Ì' | 'Ỉ' | 'Ĩ' | 'Ị' => 'i',
+            'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' | 'Í' | 'Ì' | 'Ỉ' | 'Ĩ' | 'Ị' | 'ı' | 'İ' | 'î'
+            | 'Î' => 'i',
             'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ' | 'ờ'
             | 'ở' | 'ỡ' | 'ợ' | 'Ó' | 'Ò' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ'
-            | 'Ơ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => 'o',
+            | 'Ơ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' | 'ö' | 'Ö' => 'o',
             'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' | 'Ú' | 'Ù' | 'Ủ'
-            | 'Ũ' | 'Ụ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 'u',
+            | 'Ũ' | 'Ụ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' | 'ü' | 'Ü' | 'û' | 'Û' => 'u',
             'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' | 'Ý' | 'Ỳ' | 'Ỷ' | 'Ỹ' | 'Ỵ' => 'y',
             'đ' | 'Đ' => 'd',
+            'ç' | 'Ç' => 'c',
+            'ğ' | 'Ğ' => 'g',
+            'ş' | 'Ş' => 's',
             c => c.to_ascii_lowercase(),
         };
         out.push(mapped);
@@ -15170,7 +15156,7 @@ pub fn fold_search_text(input: &str) -> String {
     out
 }
 
-/// Searches all Settings Studio entries across tabs in both English and Vietnamese
+/// Searches all Settings Studio entries across tabs in English, Vietnamese and Turkish
 /// (diacritic-insensitive), requiring all whitespace-separated query tokens to match.
 pub fn search_settings_catalog(query: &str, lang: Lang) -> Vec<SettingsSearchHit> {
     let folded_q = fold_search_text(query.trim());
@@ -15181,16 +15167,19 @@ pub fn search_settings_catalog(query: &str, lang: Lang) -> Vec<SettingsSearchHit
     let tr_cur = i18n::tr(lang);
     let tr_en = i18n::tr(Lang::En);
     let tr_vi = i18n::tr(Lang::Vi);
+    let tr_tr = i18n::tr(Lang::Tr);
     let mut hits = Vec::new();
     for item in SETTINGS_CATALOG {
         let title_cur = (item.title)(tr_cur);
         let sub_cur = (item.subtitle)(tr_cur);
         let haystack = fold_search_text(&format!(
-            "{} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
             (item.title)(tr_en),
             (item.subtitle)(tr_en),
             (item.title)(tr_vi),
             (item.subtitle)(tr_vi),
+            (item.title)(tr_tr),
+            (item.subtitle)(tr_tr),
             item.keywords
         ));
         if tokens.iter().all(|tok| haystack.contains(tok)) {
@@ -16520,10 +16509,27 @@ mod tests {
             .any(|h| h.id == "control_center" && h.tab == StudioTab::Island));
 
         // Zodiac row is findable by English, Vietnamese (diacritic-free) and sign names
-        for (q, lang) in [("zodiac", Lang::En), ("cung hoang dao", Lang::Vi), ("Bọ Cạp", Lang::Vi), ("scorpio", Lang::En)] {
+        for (q, lang) in [("zodiac", Lang::En), ("cung hoang dao", Lang::Vi), ("Bọ Cạp", Lang::Vi), ("scorpio", Lang::En), ("Burç", Lang::Tr), ("İKİZLER", Lang::Tr), ("oglak", Lang::Tr)] {
             assert!(search_settings_catalog(q, lang)
                 .iter()
                 .any(|h| h.id == "zodiac" && h.tab == StudioTab::Glass));
+        }
+
+        // Turkish matches with or without diacritics, in either case
+        assert_eq!(fold_search_text("ÇĞIİÖŞÜ çğıiöşü"), "cgiiosu cgiiosu");
+        for (q, id) in [
+            ("çentik", "island_shape"),
+            ("centik", "island_shape"),
+            ("ÇENTİK", "island_shape"),
+            ("parlaklik", "control_center"),
+            ("üst kenar gizle", "auto_hide_edge"),
+            ("yazı kalınlığı", "font_weight"),
+            ("SIFIRLA", "reset"),
+        ] {
+            assert!(
+                search_settings_catalog(q, Lang::Tr).iter().any(|h| h.id == id),
+                "{q} should find {id}"
+            );
         }
 
         // Empty query returns empty
@@ -16568,7 +16574,7 @@ mod tests {
     }
 
     #[test]
-    fn i18n_supports_en_vi_and_drops_chinese() {
+    fn i18n_supports_en_vi_tr_and_drops_chinese() {
         assert_eq!(Lang::from_code("en"), Lang::En);
         assert_eq!(Lang::from_code("vi"), Lang::Vi);
         assert_eq!(Lang::from_code("vi-VN"), Lang::Vi);
@@ -16578,6 +16584,13 @@ mod tests {
         assert_eq!(Lang::from_code("zh-Hans"), Lang::En);
         assert_eq!(i18n::tr(Lang::Vi).shape_notch, "Tai thỏ");
         assert_eq!(i18n::tr(Lang::En).shape_notch, "Notch");
+        assert_eq!(Lang::from_code("tr"), Lang::Tr);
+        assert_eq!(Lang::from_code("tr-TR"), Lang::Tr);
+        assert_eq!(i18n::tr(Lang::Tr).shape_notch, "Çentik");
+        // Config normalization keeps supported languages and resets everything else
+        for (raw, code) in [("tr", "tr"), ("TR-tr", "tr"), ("vi-VN", "vi"), ("en", "en"), ("zh", "en"), ("", "en")] {
+            assert_eq!(Lang::from_code(raw).code(), code);
+        }
     }
 
     #[test]
