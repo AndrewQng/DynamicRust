@@ -354,6 +354,7 @@ pub enum UiEffect {
     #[allow(dead_code)]
     ApplyGhostMode(bool),
     ApplyStartWithWindows(bool),
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     ApplyAdminStartup(bool),
     ActivateNotification {
         target_hwnd: isize,
@@ -387,7 +388,9 @@ pub enum UiEffect {
     RefreshWeather { force: bool },
     RefreshControlCenter,
     RefreshMixer,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     SetMixerLevel(u64, u32),
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     SetMixerMute(u64, bool),
     SetBrightness(u8),
     ToggleWifi,
