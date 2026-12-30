@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_CAP_STYLE_ROUND, D2D1_CREATION_PROPERTIES, D2D1_DEBUG_LEVEL_NONE,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
@@ -52,7 +52,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBA, IWICBitmapSource, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeMedianCut,
     WICDecodeMetadataCacheOnDemand,
 };
@@ -1603,14 +1603,20 @@ impl NativeRenderer {
         unsafe {
             let stream = wic.CreateStream().ok()?;
             stream.InitializeFromMemory(bytes).ok()?;
-            let decoder = wic
-                .CreateDecoderFromStream(
-                    &stream,
-                    std::ptr::null(),
-                    WICDecodeMetadataCacheOnDemand,
-                )
-                .ok()?;
-            let frame = decoder.GetFrame(0).ok()?;
+            let frame: IWICBitmapSource = match wic.CreateDecoderFromStream(
+                &stream,
+                std::ptr::null(),
+                WICDecodeMetadataCacheOnDemand,
+            ) {
+                Ok(decoder) => decoder.GetFrame(0).ok()?.into(),
+                // Windows without the WebP extension cannot read what many players hand out.
+                Err(_) => {
+                    let (w, h, rgba) = decode_webp(bytes)?;
+                    wic.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppRGBA, w * 4, &rgba)
+                        .ok()?
+                        .into()
+                }
+            };
 
             let mut orig_w = 0u32;
             let mut orig_h = 0u32;
@@ -1632,7 +1638,7 @@ impl NativeRenderer {
                     .ok()?;
                 scaler.into()
             } else {
-                frame.into()
+                frame
             };
 
             let converter = wic.CreateFormatConverter().ok()?;
@@ -2261,14 +2267,81 @@ impl NativeRenderer {
         align: TextAlign,
         crisp_shadow: bool,
     ) {
+        self.draw_text_impl(
+            text, x, y, w, h, family, size, weight, color, align, crisp_shadow, false,
+        );
+    }
+
+    /// Text in motion: not snapped to whole pixels, and scaled by `zoom` around the point its
+    /// alignment holds still. Text at rest should use `draw_text`, which is sharper.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_moving(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        crisp_shadow: bool,
+        zoom: f32,
+    ) {
+        let ax = match align {
+            TextAlign::Left => x,
+            TextAlign::Center => x + w * 0.5,
+            TextAlign::Right => x + w,
+        };
+        let (dx, dy) = (ax * (1.0 - zoom), (y + h * 0.5) * (1.0 - zoom));
+        let mut old = Matrix3x2::default();
+        unsafe {
+            self.dc.GetTransform(&mut old);
+            let m = Matrix3x2 {
+                M11: zoom * old.M11,
+                M12: zoom * old.M12,
+                M21: zoom * old.M21,
+                M22: zoom * old.M22,
+                M31: dx * old.M11 + dy * old.M21 + old.M31,
+                M32: dx * old.M12 + dy * old.M22 + old.M32,
+            };
+            self.dc.SetTransform(&m);
+        }
+        self.draw_text_impl(
+            text, x, y, w, h, family, size, weight, color, align, crisp_shadow, true,
+        );
+        unsafe { self.dc.SetTransform(&old) };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_impl(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        crisp_shadow: bool,
+        moving: bool,
+    ) {
         if text.is_empty() || w <= 1.0 || h <= 1.0 || color.a <= 0.001 {
             return;
         }
         let Some(fmt) = self.get_text_format(family, size, weight, align, false) else {
             return;
         };
-        let sx = x.round();
-        let sy = y.round();
+        let (sx, sy, opts) = if moving {
+            (x, y, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP)
+        } else {
+            (x.round(), y.round(), D2D1_DRAW_TEXT_OPTIONS_CLIP)
+        };
         if crisp_shadow {
             let layout_key = {
                 use std::hash::{Hash, Hasher};
@@ -2303,14 +2376,14 @@ impl NativeRenderer {
                         },
                         layout,
                         &self.brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        opts,
                     );
                     self.set_brush(color);
                     self.dc.DrawTextLayout(
                         D2D_POINT_2F { x: sx, y: sy },
                         layout,
                         &self.brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        opts,
                     );
                 }
                 return;
@@ -2329,7 +2402,7 @@ impl NativeRenderer {
                 &fmt,
                 &rect,
                 &self.brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                opts,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         });
@@ -2676,4 +2749,26 @@ fn load_embedded_fonts(
 #[allow(dead_code)]
 pub fn rect_size(r: RECT) -> (u32, u32) {
     ((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32)
+}
+fn decode_webp(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::WebP).ok()?;
+    let rgba = img.into_rgba8();
+    Some((rgba.width(), rgba.height(), rgba.into_raw()))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webp_covers_decode_without_windows_help() {
+        let px = [10, 20, 30, 255, 200, 100, 50, 255];
+        let mut file = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut file)
+            .encode(&px, 2, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        assert_eq!(decode_webp(&file), Some((2, 1, px.to_vec())));
+        assert_eq!(decode_webp(b"not a picture"), None);
+    }
 }

@@ -79,6 +79,8 @@ const WM_APP_SPOTIFY_AUTH: u32 = WM_APP + 12;
 const WM_APP_WEATHER: u32 = WM_APP + 13;
 const WM_APP_SEARCH: u32 = WM_APP + 15;
 const WM_APP_CONTROL_CENTER: u32 = WM_APP + 16;
+const WM_APP_MIXER: u32 = WM_APP + 17;
+const WM_APP_ADMIN_STARTUP: u32 = WM_APP + 18;
 const WM_IME_SETCONTEXT: u32 = 0x0281;
 const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
 const WM_IME_COMPOSITION: u32 = 0x010F;
@@ -379,6 +381,7 @@ struct AppContext {
     search_ctrl: crate::search::MusicSearchController,
     weather_ctrl: crate::widgets::WeatherController,
     cc_ctrl: crate::control_center::ControlCenterController,
+    mixer_ctrl: crate::mixer::MixerController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
     volume_latest: Arc<Mutex<VolumeState>>,
@@ -1033,7 +1036,7 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
     if just_entered
         && !ctx.drag.armed
         && !ctx.drag.active
-        && ctx.ui.active_slider.is_none()
+        && !ctx.ui.dragging()
         && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0
         && unsafe { GetCapture() } != ctx.hwnd
     {
@@ -1302,9 +1305,19 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 apply_ghost_mode(ctx.hwnd, on);
             }
             UiEffect::ApplyStartWithWindows(on) => {
-                let _ = system::set_start_with_windows(on);
-                ctx.ui.config.start_with_windows = system::is_start_with_windows();
+                if ctx.ui.admin_startup {
+                    // Startup comes from the administrator task, so that has to go.
+                    if !on && !ctx.ui.admin_startup_busy {
+                        ctx.ui.admin_startup_busy = true;
+                        change_admin_startup(ctx.hwnd, false, false);
+                    }
+                    ctx.ui.config.start_with_windows = true;
+                } else {
+                    let _ = system::set_start_with_windows(on);
+                    ctx.ui.config.start_with_windows = system::is_start_with_windows();
+                }
             }
+            UiEffect::ApplyAdminStartup(on) => change_admin_startup(ctx.hwnd, on, true),
             UiEffect::ActivateNotification {
                 target_hwnd,
                 app_match_hint,
@@ -1338,6 +1351,9 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 let mut def = AppConfig::default();
                 let _ = system::set_start_with_windows(false);
                 def.start_with_windows = false;
+                if ctx.ui.admin_startup {
+                    change_admin_startup(ctx.hwnd, false, false);
+                }
                 let _ = config::save_config(&def);
                 ctx.ui.config = def;
                 apply_ghost_mode(ctx.hwnd, false);
@@ -1494,11 +1510,13 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.weather_ctrl
                     .request_refresh(&ctx.ui.config.weather_city, force);
             }
+            UiEffect::RefreshMixer => ctx.mixer_ctrl.refresh(),
+            UiEffect::SetMixerLevel(id, level) => ctx.mixer_ctrl.set_level(id, level),
+            UiEffect::SetMixerMute(id, muted) => ctx.mixer_ctrl.set_mute(id, muted),
             UiEffect::RefreshControlCenter => {
                 ctx.cc_ctrl.refresh();
             }
             UiEffect::SetBrightness(pct) => {
-                ctx.last_brightness = Some(pct);
                 ctx.cc_ctrl.set_brightness(pct);
             }
             UiEffect::ToggleWifi => {
@@ -1515,6 +1533,11 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             }
         }
     }
+}
+
+fn change_admin_startup(hwnd: HWND, on: bool, start_normally: bool) {
+    let hwnd_raw = hwnd.0 as isize;
+    crate::admin_startup::change(hwnd_raw, WM_APP_ADMIN_STARTUP, on, start_normally);
 }
 
 fn mouse_xy(lparam: LPARAM, dpi: f32) -> (f32, f32) {
@@ -1673,6 +1696,11 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 let (x, y) = mouse_xy(lparam, ctx.dpi);
+                if wparam.0 & 1 == 0 && ctx.ui.dragging() {
+                    // The button went up while something else had the mouse (Alt+Tab, UAC).
+                    let eff = ctx.ui.on_mouse_up(ctx.ui.mouse_x);
+                    apply_effects(ctx, eff);
+                }
                 let eff = ctx.ui.on_mouse_move(x, y);
                 apply_effects(ctx, eff);
             });
@@ -1866,14 +1894,30 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_ADMIN_STARTUP => {
+            with_ctx(|ctx| {
+                let on = wparam.0 != 0;
+                ctx.ui.admin_startup = on;
+                ctx.ui.admin_startup_busy = false;
+                ctx.ui.config.start_with_windows = on || system::is_start_with_windows();
+                ctx.ui.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_APP_MIXER => {
+            with_ctx(|ctx| {
+                let apps = ctx.mixer_ctrl.latest.lock().map(|g| g.clone());
+                if let Ok(apps) = apps {
+                    ctx.ui.on_mixer_update(apps);
+                }
+            });
+            LRESULT(0)
+        }
         WM_APP_CONTROL_CENTER => {
             with_ctx(|ctx| {
                 if let Ok(cc) = ctx.cc_ctrl.latest.lock() {
                     let data = cc.clone();
                     drop(cc);
-                    if data.brightness_supported {
-                        ctx.last_brightness = Some(data.brightness);
-                    }
                     ctx.ui.on_control_center_update(data);
                 }
             });
@@ -2022,7 +2066,7 @@ unsafe extern "system" fn wnd_proc(
                             let had_prev = ctx.last_brightness.is_some();
                             ctx.last_brightness = Some(b);
                             if had_prev {
-                                ctx.ui.on_system_hud(SystemHudKind::Brightness(b));
+                                ctx.ui.on_brightness_polled(b);
                             }
                         }
                     }
@@ -2441,6 +2485,8 @@ pub fn run() {
         hwnd_raw,
         WM_APP_CONTROL_CENTER,
     );
+    crate::admin_startup::query(hwnd_raw, WM_APP_ADMIN_STARTUP);
+    let mixer_ctrl = crate::mixer::start_mixer_service(hwnd_raw, WM_APP_MIXER);
     let notif_ctrl = notifications::start_notification_service(
         hwnd_raw,
         WM_APP_NOTIFICATION,
@@ -2517,6 +2563,7 @@ pub fn run() {
             search_ctrl,
             weather_ctrl,
             cc_ctrl,
+            mixer_ctrl,
             notif_ctrl,
             sys_ctrl,
             volume_latest,
@@ -2649,6 +2696,7 @@ pub fn run() {
                             device_lost_retry_at = None;
                             ctx.ui.art = None;
                             ctx.ui.art_id = 0;
+                            ctx.media_ctrl.reload_art();
                             ctx.ui.dirty = true;
                         }
                         Err(_) => {

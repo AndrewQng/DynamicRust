@@ -88,6 +88,75 @@ pub(crate) fn parse_gpu_temp_deci_celsius(deci_c: u32) -> Option<i16> {
     }
 }
 
+static GPU_NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Name of the graphics card the GPU load belongs to, once the sampler has looked it up.
+/// `None` when it is unknown or the load may come from more than one card.
+pub fn gpu_name() -> Option<&'static str> {
+    GPU_NAME.get()?.as_deref()
+}
+
+/// Short name of the processor, as the chip itself reports it.
+pub fn cpu_name() -> Option<&'static str> {
+    static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| tidy_cpu_name(&cpu_brand()?)).as_deref()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unused_unsafe)] // `__cpuid` is only unsafe on older compilers
+fn cpu_brand() -> Option<String> {
+    use std::arch::x86_64::__cpuid;
+    unsafe {
+        if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+            return None;
+        }
+        let bytes: Vec<u8> = (0x8000_0002u32..=0x8000_0004)
+            .map(__cpuid)
+            .flat_map(|c| [c.eax, c.ebx, c.ecx, c.edx])
+            .flat_map(u32::to_le_bytes)
+            .take_while(|b| *b != 0)
+            .collect();
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn cpu_brand() -> Option<String> {
+    None
+}
+
+/// "12th Gen Intel(R) Core(TM) i7-12700H CPU @ 2.30GHz" -> "Core i7-12700H".
+fn tidy_cpu_name(raw: &str) -> Option<String> {
+    let s = raw.replace("(R)", " ").replace("(TM)", " ").replace("(tm)", " ");
+    let s = s.split(" @ ").next().unwrap_or_default();
+    let s = s.split(" with ").next().unwrap_or_default();
+    let gen = s.find(" Gen ").map_or(0, |i| i + 5);
+    let words: Vec<&str> = s[gen..]
+        .split_whitespace()
+        .filter(|w| !matches!(*w, "Intel" | "AMD" | "CPU" | "Processor") && !w.ends_with("-Core"))
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// Drops trademark marks and the vendor prefix that the model name already implies.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn tidy_gpu_name(raw: &str) -> Option<String> {
+    let s = raw.replace("(R)", " ").replace("(TM)", " ");
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = s.strip_prefix("NVIDIA ").or_else(|| s.strip_prefix("AMD ")).unwrap_or(&s);
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Picks the single card the load reading describes from `(vendor id, name)` pairs. NVML only
+/// reports NVIDIA cards; the generic counter reports the busiest of all of them.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn pick_gpu_name(cards: &[(u32, String)], from_nvml: bool) -> Option<String> {
+    const NVIDIA: u32 = 0x10DE;
+    let mut it = cards.iter().filter(|(v, _)| !from_nvml || *v == NVIDIA);
+    let first = it.next()?;
+    it.all(|c| c.1 == first.1).then(|| tidy_gpu_name(&first.1)).flatten()
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::{
@@ -343,6 +412,11 @@ mod platform {
                 let (nv_pct, nv_temp) = self.sample_nvml(mask);
                 if (mask & BIT_GPU_PCT) != 0 {
                     out.gpu_percent = nv_pct.or_else(|| self.sample_d3dkmt_usage());
+                    if out.gpu_percent.is_some() {
+                        super::GPU_NAME.get_or_init(|| {
+                            super::pick_gpu_name(&hardware_gpus(), nv_pct.is_some())
+                        });
+                    }
                 }
                 if (mask & BIT_GPU_TEMP) != 0 {
                     out.gpu_temp_c = nv_temp.or_else(|| self.sample_d3dkmt_temp());
@@ -762,6 +836,26 @@ mod platform {
                 }
             }
         }
+    }
+
+    /// `(vendor id, name)` of every hardware display adapter.
+    fn hardware_gpus() -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return out;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(idx) } {
+            idx += 1;
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0 {
+                    let len = desc.Description.iter().position(|&c| c == 0);
+                    let name = &desc.Description[..len.unwrap_or(desc.Description.len())];
+                    out.push((desc.VendorId, String::from_utf16_lossy(name)));
+                }
+            }
+        }
+        out
     }
 
     unsafe fn load_d3dkmt_api() -> Option<D3dkmtApi> {
@@ -1232,6 +1326,33 @@ pub use platform::TelemetrySampler;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_names_are_shortened_to_the_model() {
+        for (raw, want) in [
+            ("Intel(R) Core(TM) i5-6300HQ CPU @ 2.30GHz", "Core i5-6300HQ"),
+            ("12th Gen Intel(R) Core(TM) i7-12700H", "Core i7-12700H"),
+            ("Intel(R) Core(TM) Ultra 7 155H", "Core Ultra 7 155H"),
+            ("Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz", "Xeon E5-2680 v4"),
+            ("AMD Ryzen 7 5800X 8-Core Processor             ", "Ryzen 7 5800X"),
+            ("AMD Ryzen 9 5900HS with Radeon Graphics", "Ryzen 9 5900HS"),
+        ] {
+            assert_eq!(tidy_cpu_name(raw).as_deref(), Some(want));
+        }
+        assert_eq!(tidy_cpu_name("   "), None);
+    }
+
+    #[test]
+    fn gpu_name_is_only_given_for_one_unambiguous_card() {
+        let intel = (0x8086, "Intel(R) UHD Graphics 620".to_string());
+        let nv = (0x10DE, "NVIDIA GeForce RTX 3060".to_string());
+        let one = [intel.clone()];
+        let two = [intel, nv];
+        assert_eq!(pick_gpu_name(&one, false).as_deref(), Some("Intel UHD Graphics 620"));
+        assert_eq!(pick_gpu_name(&two, true).as_deref(), Some("GeForce RTX 3060"));
+        assert_eq!(pick_gpu_name(&two, false), None);
+        assert_eq!(pick_gpu_name(&[], false), None);
+    }
 
     #[test]
     fn thermal_parsers_convert_kelvin_and_reject_bogus_values() {

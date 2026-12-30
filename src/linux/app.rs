@@ -586,6 +586,7 @@ impl CoreRuntime {
                     self.audio_cmd.send(AudioCmd::SetDefaultDevice(id));
                 }
                 UiEffect::ApplyGhostMode(_) => {}
+                UiEffect::ApplyAdminStartup(_) => {}
                 UiEffect::ApplyStartWithWindows(enable) => {
                     self.ui.config.start_with_windows = system::set_start_with_windows(enable);
                     let _ = config::save_config(&self.ui.config);
@@ -707,6 +708,10 @@ impl CoreRuntime {
                     self.weather_ctrl
                         .request_refresh(&self.ui.config.weather_city, force);
                 }
+                // Per-app volume is Windows only; the page shows just the main speaker here.
+                UiEffect::RefreshMixer
+                | UiEffect::SetMixerLevel(..)
+                | UiEffect::SetMixerMute(..) => {}
                 UiEffect::RefreshControlCenter => {
                     self.cc_ctrl.refresh();
                 }

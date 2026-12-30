@@ -810,6 +810,7 @@ impl MacApp {
                     };
                     self.panel.setSharingType(sharing);
                 }
+                UiEffect::ApplyAdminStartup(_) => {}
                 UiEffect::ApplyStartWithWindows(enable) => {
                     if system::set_start_with_windows(enable).is_ok() {
                         self.ui.config.start_with_windows = enable;
@@ -931,6 +932,10 @@ impl MacApp {
                     self.weather_ctrl
                         .request_refresh(&self.ui.config.weather_city, force);
                 }
+                // Per-app volume is Windows only; the page shows just the main speaker here.
+                UiEffect::RefreshMixer
+                | UiEffect::SetMixerLevel(..)
+                | UiEffect::SetMixerMute(..) => {}
                 UiEffect::RefreshControlCenter => {
                     self.cc_ctrl.refresh();
                 }

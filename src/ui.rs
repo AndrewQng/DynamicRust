@@ -15,6 +15,16 @@ pub const CANVAS_H: f32 = 640.0;
 #[cfg(not(target_os = "windows"))]
 pub const CANVAS_H: f32 = 520.0;
 pub const BOTTOM_PAD: f32 = 5.0;
+/// Media header metrics: top padding (scaled), artist row offset from the title, artist row height.
+const MEDIA_PAD_Y: f32 = 14.0;
+const MEDIA_ARTIST_DY: f32 = 20.0;
+const MEDIA_ARTIST_H: f32 = 17.0;
+/// Opacity of the lyric lines before and after the active one.
+const LYRIC_PREV_ALPHA: f32 = 0.56;
+const LYRIC_NEXT_ALPHA: f32 = 0.62;
+/// Load levels at which a performance bar turns amber, then red.
+const LOAD_WARM_PCT: u8 = 70;
+const LOAD_HOT_PCT: u8 = 88;
 
 #[derive(Clone, Copy, Debug)]
 pub struct RectF {
@@ -59,11 +69,91 @@ pub struct NotifEntry {
 pub enum ExpandedPanel {
     Media,
     ControlCenter,
+    Mixer,
     Widgets,
     Focus,
     Shelf,
     Perf,
 }
+
+impl ExpandedPanel {
+    /// Every page, in the default order.
+    pub const ALL: [Self; 7] = [
+        Self::Media,
+        Self::ControlCenter,
+        Self::Mixer,
+        Self::Widgets,
+        Self::Focus,
+        Self::Shelf,
+        Self::Perf,
+    ];
+
+    /// Name used in the config file.
+    fn id(self) -> &'static str {
+        match self {
+            Self::Media => "media",
+            Self::ControlCenter => "control-center",
+            Self::Mixer => "mixer",
+            Self::Widgets => "widgets",
+            Self::Focus => "focus",
+            Self::Shelf => "shelf",
+            Self::Perf => "perf",
+        }
+    }
+}
+
+/// What a press on the page dots has turned into.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DotDragMode {
+    /// Held still so far.
+    Press,
+    /// Moved right away: skim through the pages.
+    Skim,
+    /// Held first: move the page to a new place.
+    Reorder,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DotDrag {
+    mode: DotDragMode,
+    /// Rail position of the pressed dot.
+    from: usize,
+    y0: f32,
+    /// Where the cursor is now.
+    y: f32,
+    at: Instant,
+    /// Where the rail was, so it stays put under the cursor while page heights change.
+    rail_top: f32,
+    order_changed: bool,
+}
+
+/// What the page rail looks like right now, easing towards where it belongs.
+/// Positions count in dots from the top of the rail.
+#[derive(Clone, Copy, Debug)]
+struct RailAnim {
+    /// Each page's dot, by `ExpandedPanel` value.
+    dots: [f32; ExpandedPanel::ALL.len()],
+    /// The bright marker of the current page.
+    marker: f32,
+    /// How far the reorder highlight has faded in.
+    glow: f32,
+    /// Pixels the rail sits off centre; it slides back after a drag.
+    offset: f32,
+}
+
+/// Least height of the calendar and weather cards, enough for a six-week month.
+const WIDGET_CARD_H: f32 = 146.0;
+/// Shared by both cards: side margin, header button height, and the footer under the divider.
+const WIDGET_PAD: f32 = 10.0;
+const WIDGET_BTN_H: f32 = 17.0;
+const WIDGET_FOOT_H: f32 = 24.0;
+/// Distance between page dots.
+const DOT_STEP: f32 = 12.0;
+/// How long a dot has to be held still before it can be moved.
+const DOT_HOLD: std::time::Duration = std::time::Duration::from_millis(350);
+/// Most rows the volume page shows before it scrolls.
+const MIXER_MAX_ROWS: usize = 6;
+const MIXER_ROW_H: f32 = 31.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SearchTab {
@@ -100,6 +190,8 @@ pub enum SliderId {
     Seek,
     Volume,
     Brightness,
+    /// One app in the volume mixer, by id.
+    Mixer(u64),
     AnimSpeed,
     LyricsTransSpeed,
     LyricsExpandedFontScale,
@@ -175,7 +267,10 @@ pub enum WidgetAction {
     ToggleLockPosition,
     SelectExpandedPanel(ExpandedPanel),
     ToggleControlCenterPanel,
-    ToggleControlCenterEnabled,
+    TogglePage(ExpandedPanel),
+    /// A dot on the page rail: click, skim or reorder.
+    PageDot(ExpandedPanel),
+    MixerToggleMute(u64),
     CcToggleWifi,
     CcToggleBluetooth,
     CcTogglePowerSaver,
@@ -226,12 +321,13 @@ pub enum WidgetAction {
     ToggleFullscreenHide,
     ToggleGhostMode,
     ToggleStartWithWindows,
+    ToggleAdminStartup,
     SetLanguage(&'static str),
     SpotifyConnect,
     SpotifyDisconnect,
     CopySpotifyUri,
     ClearSettingsSearch,
-    JumpToSetting(StudioTab, f32),
+    JumpToSetting(StudioTab, f32, &'static str),
     FocusField(FieldId),
     DragSlider {
         id: SliderId,
@@ -258,6 +354,7 @@ pub enum UiEffect {
     #[allow(dead_code)]
     ApplyGhostMode(bool),
     ApplyStartWithWindows(bool),
+    ApplyAdminStartup(bool),
     ActivateNotification {
         target_hwnd: isize,
         app_match_hint: String,
@@ -289,6 +386,9 @@ pub enum UiEffect {
     },
     RefreshWeather { force: bool },
     RefreshControlCenter,
+    RefreshMixer,
+    SetMixerLevel(u64, u32),
+    SetMixerMute(u64, bool),
     SetBrightness(u8),
     ToggleWifi,
     ToggleBluetooth,
@@ -460,7 +560,9 @@ pub struct UiState {
     exp_lyr_sig: u64,
     exp_lyr_prev2: WrappedBlock,
     exp_lyr_prev: WrappedBlock,
+    exp_lyr_prev_big: WrappedBlock,
     exp_lyr_cur: WrappedBlock,
+    exp_lyr_cur_small: WrappedBlock,
     exp_lyr_next: WrappedBlock,
     exp_lyr_intro: WrappedBlock,
 
@@ -472,6 +574,10 @@ pub struct UiState {
     pub focused_field: Option<FieldId>,
     pub edit_buffer: String,
     pub scroll_y: f32,
+    /// Row a settings search jumped to, and where it was drawn once found.
+    jump_row: Option<(&'static str, Option<f32>)>,
+    /// Draw once more after this frame.
+    redraw: bool,
     pub max_scroll: f32,
     pub settings_search_query: String,
     pub spotify_connected: bool,
@@ -496,7 +602,27 @@ pub struct UiState {
     pub weather: crate::widgets::WeatherInfo,
     pub control_center: crate::control_center::ControlCenterState,
     cc_last_refresh: Option<Instant>,
+    pub mixer: Vec<crate::mixer::MixerApp>,
+    mixer_last_refresh: Option<Instant>,
+    weather_asked_at: Option<Instant>,
+    mixer_last_sent: Option<Instant>,
+    /// App the user just changed; its own echo from Windows is ignored until then.
+    mixer_hold: Option<(u64, Instant)>,
+    mixer_scroll: usize,
+    mixer_list_rect: Option<RectF>,
+    dot_drag: Option<DotDrag>,
+    rail: Option<RailAnim>,
+    /// When the wheel last turned a page. Sliders that slide under the cursor ignore that spin.
+    page_wheel_at: Option<Instant>,
+    /// The page is open for a reason (dropped file) even if the user turned it off.
+    page_forced: bool,
+    /// Windows starts us as administrator at sign-in.
+    pub admin_startup: bool,
+    /// Waiting for the user to answer the Windows prompt.
+    pub admin_startup_busy: bool,
     cc_brightness_hold_until: Option<Instant>,
+    /// When the user last moved our own brightness slider.
+    cc_brightness_set_at: Option<Instant>,
     cc_brightness_last_sent: Option<Instant>,
     pub cal_year: i32,
     pub cal_month: u32,
@@ -651,7 +777,9 @@ impl UiState {
             exp_lyr_sig: 0,
             exp_lyr_prev2: WrappedBlock::default(),
             exp_lyr_prev: WrappedBlock::default(),
+            exp_lyr_prev_big: WrappedBlock::default(),
             exp_lyr_cur: WrappedBlock::default(),
+            exp_lyr_cur_small: WrappedBlock::default(),
             exp_lyr_next: WrappedBlock::default(),
             exp_lyr_intro: WrappedBlock::default(),
             mouse_x: -100.0,
@@ -661,6 +789,8 @@ impl UiState {
             focused_field: None,
             edit_buffer: String::new(),
             scroll_y: 0.0,
+            jump_row: None,
+            redraw: false,
             max_scroll: 0.0,
             settings_search_query: String::new(),
             spotify_connected: crate::spotify_auth::is_connected(),
@@ -685,7 +815,21 @@ impl UiState {
             weather: crate::widgets::WeatherInfo::default(),
             control_center: crate::control_center::ControlCenterState::default(),
             cc_last_refresh: None,
+            mixer: Vec::new(),
+            mixer_last_refresh: None,
+            weather_asked_at: None,
+            mixer_last_sent: None,
+            mixer_hold: None,
+            mixer_scroll: 0,
+            mixer_list_rect: None,
+            dot_drag: None,
+            rail: None,
+            page_wheel_at: None,
+            page_forced: false,
+            admin_startup: false,
+            admin_startup_busy: false,
             cc_brightness_hold_until: None,
+            cc_brightness_set_at: None,
             cc_brightness_last_sent: None,
             cal_year: today.year,
             cal_month: today.month,
@@ -950,6 +1094,21 @@ impl UiState {
                 .unwrap_or(false)
     }
 
+    /// The screen's brightness was seen to change. Shows the HUD for outside changes (brightness
+    /// keys, Windows settings) but not for our own: the screen steps through levels and settles
+    /// on the nearest one it supports, so it rarely matches the slider right away.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn on_brightness_polled(&mut self, pct: u8) {
+        let slider_in_view =
+            self.show_now_playing() && self.expanded_panel == ExpandedPanel::ControlCenter;
+        let settling = self
+            .cc_brightness_set_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(2500));
+        if !slider_in_view && !settling {
+            self.on_system_hud(SystemHudKind::Brightness(pct));
+        }
+    }
+
     pub fn on_system_hud(&mut self, kind: SystemHudKind) {
         if !self.config.show_system_huds && !matches!(kind, SystemHudKind::FocusComplete) {
             return;
@@ -983,6 +1142,7 @@ impl UiState {
         self.expanded = true;
         self.audio_picker_open = false;
         self.expanded_panel = ExpandedPanel::Shelf;
+        self.page_forced = true;
         self.dirty = true;
     }
 
@@ -1018,6 +1178,7 @@ impl UiState {
         self.zodiac_page_open = false;
         self.audio_picker_open = false;
         self.expanded_panel = ExpandedPanel::Shelf;
+        self.page_forced = true;
         // If Explorer drag capture prevented hover tracking (or cursor left on drop), schedule a
         // graceful auto-collapse so the File Shelf NEVER gets permanently stuck expanded!
         if !self.hovered {
@@ -1180,45 +1341,6 @@ impl UiState {
         if self.bridge_queue.is_empty() {
             self.queue_scroll_y = 0.0;
             self.queue_max_scroll = 0.0;
-        } else {
-            fn parse_duration_secs(raw: &str) -> u32 {
-                let mut total = 0u32;
-                for part in raw.trim().split(':') {
-                    let Ok(v) = part.trim().parse::<u32>() else {
-                        return 0;
-                    };
-                    total = total.saturating_mul(60).saturating_add(v);
-                }
-                total
-            }
-            let target = match self.bridge_queue_source.as_str() {
-                "ytmusic" => crate::search::SearchTarget::YouTubeMusic,
-                "youtube" => crate::search::SearchTarget::YouTube,
-                _ => crate::search::SearchTarget::Auto,
-            };
-            let mut active_idx = None;
-            let synced: Vec<crate::search::SearchTrack> = self
-                .bridge_queue
-                .iter()
-                .take(100)
-                .enumerate()
-                .map(|(i, item)| {
-                    if item.active && active_idx.is_none() {
-                        active_idx = Some(i);
-                    }
-                    crate::search::SearchTrack {
-                        title: item.title.clone(),
-                        artist: item.artist.clone(),
-                        duration_secs: parse_duration_secs(&item.duration),
-                        source: target,
-                        spotify_id: None,
-                        yt_video_id: item.video_id.clone(),
-                    }
-                })
-                .collect();
-            self.playlist.items = synced;
-            self.playlist.current_idx = active_idx;
-            self.playlist.active = false;
         }
         self.dirty = true;
     }
@@ -1351,26 +1473,261 @@ impl UiState {
         self.dirty = true;
     }
 
-    fn expanded_panels(&self) -> Vec<ExpandedPanel> {
-        if self.config.show_control_center {
-            vec![
-                ExpandedPanel::Media,
-                ExpandedPanel::ControlCenter,
-                ExpandedPanel::Widgets,
-                ExpandedPanel::Focus,
-                ExpandedPanel::Shelf,
-                ExpandedPanel::Perf,
-            ]
-        } else {
-            vec![
-                ExpandedPanel::Media,
-                ExpandedPanel::Widgets,
-                ExpandedPanel::Focus,
-                ExpandedPanel::Shelf,
-                ExpandedPanel::Perf,
-            ]
+    /// All pages in the user's order, hidden ones included.
+    fn page_order(&self) -> Vec<ExpandedPanel> {
+        let mut out: Vec<ExpandedPanel> = Vec::with_capacity(ExpandedPanel::ALL.len());
+        for id in &self.config.page_order {
+            if let Some(p) = ExpandedPanel::ALL.into_iter().find(|p| p.id() == id) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        for (i, p) in ExpandedPanel::ALL.into_iter().enumerate() {
+            if !out.contains(&p) {
+                // A page newer than the saved order goes after its usual neighbour.
+                let after = ExpandedPanel::ALL[..i]
+                    .iter()
+                    .rev()
+                    .find_map(|q| out.iter().position(|o| o == q));
+                out.insert(after.map_or(0, |k| k + 1), p);
+            }
+        }
+        out
+    }
+
+    fn page_enabled(&self, page: ExpandedPanel) -> bool {
+        match page {
+            // The main page: notifications, search and the speaker list open on it.
+            ExpandedPanel::Media => true,
+            ExpandedPanel::ControlCenter => self.config.show_control_center,
+            _ => !self.config.hidden_pages.iter().any(|id| id == page.id()),
         }
     }
+
+    /// The pages on the rail, in order. Never empty, since Music is always there.
+    fn expanded_panels(&self) -> Vec<ExpandedPanel> {
+        let mut pages = self.page_order();
+        pages.retain(|p| self.page_enabled(*p));
+        pages
+    }
+
+    /// Turns a page on or off. Music, the main one, stays on.
+    fn toggle_page(&mut self, page: ExpandedPanel) -> bool {
+        if page == ExpandedPanel::Media {
+            return false;
+        }
+        let on = self.page_enabled(page);
+        if page == ExpandedPanel::ControlCenter {
+            self.config.show_control_center = !on;
+        } else if on {
+            self.config.hidden_pages.push(page.id().to_string());
+        } else {
+            self.config.hidden_pages.retain(|id| id != page.id());
+        }
+        true
+    }
+
+    /// Moves a page to place `to` among the visible ones. Hidden pages keep their places.
+    fn move_page(&mut self, page: ExpandedPanel, to: usize) -> bool {
+        let mut visible = self.expanded_panels();
+        let Some(from) = visible.iter().position(|p| *p == page) else {
+            return false;
+        };
+        let to = to.min(visible.len() - 1);
+        if from == to {
+            return false;
+        }
+        let p = visible.remove(from);
+        visible.insert(to, p);
+        let mut next = visible.into_iter();
+        let mut order = self.page_order();
+        for slot in &mut order {
+            if self.page_enabled(*slot) {
+                if let Some(p) = next.next() {
+                    *slot = p;
+                }
+            }
+        }
+        self.config.page_order = order.iter().map(|p| p.id().to_string()).collect();
+        true
+    }
+
+    /// Shows a page and asks for the data it needs.
+    fn enter_page(&mut self, page: ExpandedPanel, effects: &mut Vec<UiEffect>) {
+        self.expanded_panel = page;
+        self.page_forced = false;
+        match page {
+            ExpandedPanel::Widgets => {
+                self.weather_asked_at = Some(Instant::now());
+                effects.push(UiEffect::RefreshWeather { force: false });
+            }
+            ExpandedPanel::ControlCenter => {
+                self.cc_last_refresh = Some(Instant::now());
+                effects.push(UiEffect::RefreshControlCenter);
+            }
+            ExpandedPanel::Mixer => {
+                self.mixer_scroll = 0;
+                self.mixer_last_refresh = Some(Instant::now());
+                effects.push(UiEffect::RefreshMixer);
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Leaves a page that is turned off, unless it is open for a dropped file.
+    fn leave_hidden_page(&mut self, effects: &mut Vec<UiEffect>) {
+        if !self.expanded {
+            self.page_forced = false;
+        }
+        if self.page_forced {
+            return;
+        }
+        let pages = self.expanded_panels();
+        if !pages.contains(&self.expanded_panel) {
+            self.enter_page(pages[0], effects);
+        }
+    }
+
+    /// Follows a held page dot: skims through pages, or moves the page once it is unlocked.
+    fn drag_page_dot(&mut self, y: f32, effects: &mut Vec<UiEffect>) {
+        let Some(mut d) = self.dot_drag else {
+            return;
+        };
+        d.y = y;
+        let dy = y - d.y0;
+        if d.mode == DotDragMode::Press {
+            if d.at.elapsed() >= DOT_HOLD {
+                d.mode = DotDragMode::Reorder;
+            } else if dy.abs() > 4.0 {
+                d.mode = DotDragMode::Skim;
+            }
+        }
+        let pages = self.expanded_panels();
+        // A little past halfway before switching, so it does not flicker on the boundary.
+        let at = (d.from as f32 + dy / DOT_STEP).clamp(0.0, pages.len() as f32 - 1.0);
+        let cur = pages.iter().position(|p| *p == self.expanded_panel).unwrap_or(d.from);
+        let to = if (at - cur as f32).abs() > 0.6 { at.round() as usize } else { cur };
+        match d.mode {
+            DotDragMode::Press => {}
+            DotDragMode::Skim => {
+                if pages[to] != self.expanded_panel {
+                    self.enter_page(pages[to], effects);
+                }
+            }
+            DotDragMode::Reorder => d.order_changed |= self.move_page(self.expanded_panel, to),
+        }
+        self.dot_drag = Some(d);
+        self.dirty = true;
+    }
+
+    /// Where the page rail should come to rest.
+    fn rail_target(&self) -> RailAnim {
+        let pages = self.expanded_panels();
+        let mut t = RailAnim { dots: [0.0; ExpandedPanel::ALL.len()], marker: 0.0, glow: 0.0, offset: 0.0 };
+        for (i, p) in pages.iter().enumerate() {
+            t.dots[*p as usize] = i as f32;
+        }
+        t.marker = t.dots[self.expanded_panel as usize];
+        if let Some(d) = self.dot_drag {
+            if d.mode != DotDragMode::Press {
+                // Stick to the cursor between dots too.
+                t.marker = (d.from as f32 + (d.y - d.y0) / DOT_STEP)
+                    .clamp(0.0, pages.len() as f32 - 1.0);
+            }
+            t.glow = f32::from(d.mode == DotDragMode::Reorder);
+            // Held in place under the cursor while drawing.
+            t.offset = self.rail.map_or(0.0, |r| r.offset);
+        }
+        t
+    }
+
+    fn rail_moving(&self) -> bool {
+        let Some(r) = self.rail.filter(|_| self.show_now_playing()) else {
+            return false;
+        };
+        let t = self.rail_target();
+        (r.marker - t.marker).abs() > 0.01
+            || (r.glow - t.glow).abs() > 0.01
+            || (r.offset - t.offset).abs() > 0.1
+            || r.dots.iter().zip(t.dots).any(|(a, b)| (a - b).abs() > 0.01)
+    }
+
+    fn step_rail(&mut self, dt: f32) {
+        let t = self.rail_target();
+        let r = match self.rail {
+            Some(r) if self.show_now_playing() && !self.config.reduce_motion => r,
+            _ => {
+                self.rail = Some(t);
+                return;
+            }
+        };
+        let speed = self.config.animation_speed.clamp(0.3, 2.0);
+        let ease = |from: f32, to: f32, rate: f32, snap: f32| {
+            let v = from + (to - from) * (1.0 - (-rate * dt).exp());
+            if (v - to).abs() <= snap { to } else { v }
+        };
+        let dragged = self.dot_drag.is_some_and(|d| d.mode != DotDragMode::Press);
+        // Under the hand it only smooths out the steps between mouse reports.
+        let follow = if dragged { 45.0 } else { 16.0 * speed };
+        let mut next = t;
+        next.marker = ease(r.marker, t.marker, follow, 0.01);
+        next.glow = ease(r.glow, t.glow, 14.0 * speed, 0.01);
+        next.offset = ease(r.offset, t.offset, 12.0 * speed, 0.1);
+        for (n, from) in next.dots.iter_mut().zip(r.dots) {
+            *n = ease(from, *n, 16.0 * speed, 0.01);
+        }
+        self.rail = Some(next);
+    }
+
+    /// New list from the mixer worker. Keeps the user's own value while they are changing it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn on_mixer_update(&mut self, mut apps: Vec<crate::mixer::MixerApp>) {
+        let held = match self.active_slider {
+            Some((SliderId::Mixer(id), ..)) => Some(id),
+            _ => self.mixer_hold.filter(|(_, t)| Instant::now() < *t).map(|(id, _)| id),
+        };
+        if let Some(mine) = held.and_then(|id| self.mixer.iter().find(|a| a.id == id)) {
+            if let Some(a) = apps.iter_mut().find(|a| a.id == mine.id) {
+                a.level = mine.level;
+                a.muted = mine.muted;
+            }
+        }
+        self.mixer = apps;
+        self.mixer_scroll = self.mixer_scroll.min(self.mixer_max_scroll());
+        self.dirty = true;
+    }
+
+    fn mixer_max_scroll(&self) -> usize {
+        (self.mixer.len() + 1).saturating_sub(MIXER_MAX_ROWS)
+    }
+
+    fn set_mixer_level(&mut self, id: u64, level: u32, send: bool, effects: &mut Vec<UiEffect>) {
+        let now = Instant::now();
+        let Some(app) = self.mixer.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        app.level = level.min(100);
+        if level > 0 {
+            app.muted = false;
+        }
+        self.mixer_hold = Some((id, now + std::time::Duration::from_millis(1200)));
+        let due = self
+            .mixer_last_sent
+            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(35));
+        if send || due {
+            self.mixer_last_sent = Some(now);
+            effects.push(UiEffect::SetMixerLevel(id, level.min(100)));
+        }
+        self.dirty = true;
+    }
+
+    /// The user is holding a slider or a page dot.
+    pub fn dragging(&self) -> bool {
+        self.active_slider.is_some() || self.dot_drag.is_some()
+    }
+
     fn lyric_fallback_text(&self) -> String {
         let title = self.media.title.trim();
         format!("\u{266A}  {title}")
@@ -1445,7 +1802,9 @@ impl UiState {
                 if self.config.reduce_motion {
                     self.lyric_anim = 1.0;
                 } else {
-                    let speed = 3.1 * self.config.lyrics_transition_speed.clamp(0.3, 2.5);
+                    // Lines travel further in the expanded panel, so they get a little longer.
+                    let base = if self.expanded { 2.1 } else { 3.1 };
+                    let speed = base * self.config.lyrics_transition_speed.clamp(0.3, 2.5);
                     self.lyric_anim = (self.lyric_anim + dt * speed).min(1.0);
                 }
                 self.dirty = true;
@@ -1467,8 +1826,22 @@ impl UiState {
         (124.0 * scale * (1.0 + (mul - 1.0).max(0.0) * 0.55)).round()
     }
 
+    /// Song title offset from the capsule top: below the toolbar buttons and the source badge.
+    fn media_title_off(scale: f32) -> f32 {
+        let btn_bottom = (11.0 * scale).round() + (25.0 * scale).clamp(22.0, 28.0).round();
+        (btn_bottom + 4.0 * scale).max(MEDIA_PAD_Y * scale + 26.0)
+    }
+
+    /// Lyrics stage offset from the capsule top. The title and artist rows have a fixed pixel
+    /// height, so at small Island scales the stage has to start lower than `82 * scale`.
+    fn lyrics_stage_off(scale: f32) -> f32 {
+        let artist_bottom = Self::media_title_off(scale) + MEDIA_ARTIST_DY + MEDIA_ARTIST_H;
+        (82.0 * scale).max(artist_bottom + 8.0)
+    }
+
     fn expanded_lyrics_extra_h(&self, scale: f32) -> f32 {
-        self.expanded_lyrics_stage_h(scale) + 8.0 * scale
+        let pushed_down = Self::lyrics_stage_off(scale) - 82.0 * scale;
+        self.expanded_lyrics_stage_h(scale) + 8.0 * scale + pushed_down
     }
 
     fn media_base_height(&self, scale: f32) -> f32 {
@@ -1477,8 +1850,14 @@ impl UiState {
         } else {
             0.0
         };
-        // align base height with bottom play button (ctrl_y = 131*s, radius 17)
-        (145.0 * scale + 17.0) + lyrics_extra
+        // align base height with bottom play button (radius 17)
+        Self::media_ctrl_off(scale) + 17.0 + (14.0 * scale).max(14.0) + lyrics_extra
+    }
+
+    /// Centre of the media button row. The buttons keep a fixed pixel size, so small Island
+    /// scales need more room under the seek bar (centred at `86 * scale + 10`).
+    fn media_ctrl_off(scale: f32) -> f32 {
+        (131.0 * scale).max(86.0 * scale + 10.0 + 34.0)
     }
 
     pub fn target_size(&self) -> (f32, f32, f32) {
@@ -1490,7 +1869,16 @@ impl UiState {
             let w = (444.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
                 ExpandedPanel::ControlCenter => 194.0 * scale,
-                ExpandedPanel::Widgets => 218.0 * scale,
+                ExpandedPanel::Mixer => {
+                    let rows = (self.mixer.len() + 1).clamp(2, MIXER_MAX_ROWS) as f32;
+                    // Header, list padding and bottom margin around the rows.
+                    (74.0 + rows * MIXER_ROW_H) * scale
+                }
+                ExpandedPanel::Widgets => {
+                    // Text keeps its size at small scales, so the cards need a minimum.
+                    let around = 33.0 * scale + (25.0 * scale).clamp(22.0, 28.0).round();
+                    (218.0 * scale).max(around + WIDGET_CARD_H)
+                }
                 ExpandedPanel::Focus => 184.0 * scale,
                 ExpandedPanel::Perf => 182.0 * scale,
                 ExpandedPanel::Shelf => {
@@ -1715,6 +2103,7 @@ impl UiState {
                 || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5));
 
         self.is_spring_moving()
+            || self.rail_moving()
             || eq_active
             || karaoke_active
             || wavy_active
@@ -1725,6 +2114,21 @@ impl UiState {
 
     /// Returns the exact microseconds until the earliest one-shot UI deadline expires so the main loop
     /// can sleep completely in kernel (0 GPU frames, 0% CPU) instead of redrawing static frames!
+    /// When a weather page left open should ask again, so its hours do not go stale.
+    fn weather_refresh_at(&self) -> Option<Instant> {
+        (self.show_now_playing() && self.expanded_panel == ExpandedPanel::Widgets)
+            .then_some(self.weather_asked_at?)
+            .map(|t| t + std::time::Duration::from_secs(31 * 60))
+    }
+
+    /// When the open volume page should next look for new apps and outside changes.
+    fn mixer_refresh_at(&self) -> Option<Instant> {
+        (self.show_now_playing() && self.expanded_panel == ExpandedPanel::Mixer).then(|| {
+            self.mixer_last_refresh
+                .map_or_else(Instant::now, |t| t + std::time::Duration::from_secs(1))
+        })
+    }
+
     pub fn next_deadline_us(&self) -> Option<u64> {
         let now = Instant::now();
         let mut soonest: Option<Instant> = None;
@@ -1737,6 +2141,11 @@ impl UiState {
             }
         };
         consider(self.hover_open_at);
+        consider(self.mixer_refresh_at());
+        consider(self.weather_refresh_at());
+        if let Some(d) = self.dot_drag.filter(|d| d.mode == DotDragMode::Press) {
+            consider(Some(d.at + DOT_HOLD));
+        }
         consider(self.collapse_at);
         consider(self.edge_reveal_until);
         consider(self.lyrics_stage_hold_until);
@@ -1818,14 +2227,14 @@ impl UiState {
             full_us.max(8_333) // 120Hz exact 1/2 VSync lock on 240Hz monitors -> zero beat judder, half GPU!
         };
 
-        if self.active_slider.is_some() {
+        if self.dragging() {
             full_us
         } else if !self.expanded
             && self.is_lyric_pill_active()
             && (self.lyric_anim < 0.999 || self.is_spring_moving())
         {
             lyric_trans_us
-        } else if self.is_spring_moving() {
+        } else if self.is_spring_moving() || self.rail_moving() {
             auto_spring_us
         } else if self.show_now_playing() && self.has_expanded_lyrics() && self.lyric_anim < 0.999
         {
@@ -1947,6 +2356,21 @@ impl UiState {
                 }
             }
         }
+        self.leave_hidden_page(&mut effects);
+        if let Some(d) = &mut self.dot_drag {
+            if d.mode == DotDragMode::Press && d.at.elapsed() >= DOT_HOLD {
+                d.mode = DotDragMode::Reorder;
+                self.dirty = true;
+            }
+        }
+        if self.weather_refresh_at().is_some_and(|t| now >= t) {
+            self.weather_asked_at = Some(now);
+            effects.push(UiEffect::RefreshWeather { force: false });
+        }
+        if self.mixer_refresh_at().is_some_and(|t| now >= t) {
+            self.mixer_last_refresh = Some(now);
+            effects.push(UiEffect::RefreshMixer);
+        }
         if self.show_now_playing()
             && self.expanded_panel == ExpandedPanel::ControlCenter
             && !matches!(self.active_slider, Some((SliderId::Brightness, ..)))
@@ -1973,7 +2397,7 @@ impl UiState {
                 self.collapse_at = None;
                 if !self.hovered
                     && !self.config.keep_expanded
-                    && self.active_slider.is_none()
+                    && !self.dragging()
                     && self.focused_field.is_none()
                 {
                     self.expanded = false;
@@ -2110,6 +2534,8 @@ impl UiState {
             self.viz_smooth[i] += (target - self.viz_smooth[i]) * alpha;
         }
 
+        self.step_rail(dt);
+
         // True 2nd-order damped harmonic spring (zero-velocity ease-in + soft organic settle!)
         let (tw, th, tr) = self.target_size();
         let tx = self.target_x(tw);
@@ -2179,7 +2605,7 @@ impl UiState {
         if self.hovered
             || !self.expanded
             || self.config.keep_expanded
-            || self.active_slider.is_some()
+            || self.dragging()
             || self.focused_field.is_some()
         {
             return;
@@ -2216,7 +2642,7 @@ impl UiState {
         self.hover_open_at = None;
         self.pending_shelf_row = None;
 
-        if self.active_slider.is_some() || self.focused_field.is_some() {
+        if self.dragging() || self.focused_field.is_some() {
             return;
         }
 
@@ -2242,7 +2668,11 @@ impl UiState {
         self.dirty = true;
     }
 
-    pub fn on_media_update(&mut self, media: MediaInfo) {
+    pub fn on_media_update(&mut self, mut media: MediaInfo) {
+        // The cover comes along only once. Keep it if nothing was drawn since it arrived.
+        if media.thumbnail_bytes.is_none() && media.thumbnail_id == self.media.thumbnail_id {
+            media.thumbnail_bytes = self.media.thumbnail_bytes.take();
+        }
         let track_changed =
             media.title.trim() != self.media.title.trim()
                 || media.artist.trim() != self.media.artist.trim();
@@ -2390,6 +2820,8 @@ impl UiState {
         if let Some((sid, rect, min, max)) = self.active_slider {
             self.apply_slider_pos(sid, rect, min, max, x, &mut effects, false);
             self.dirty = true;
+        } else if self.dot_drag.is_some() {
+            self.drag_page_dot(y, &mut effects);
         } else if let Some((idx, sx, sy)) = self.pending_shelf_row {
             if (x - sx).hypot(y - sy) >= 5.0 {
                 self.pending_shelf_row = None;
@@ -2459,10 +2891,7 @@ impl UiState {
                         self.lyrics_stage_hold_until =
                             Some(Instant::now() + std::time::Duration::from_millis(2400));
                     }
-                    if self.playlist.active
-                        && self.bridge_queue.is_empty()
-                        && !self.playlist.items.is_empty()
-                    {
+                    if self.playlist.active && !self.playlist.items.is_empty() {
                         if let Some(track) = self.playlist.advance_next() {
                             effects.push(UiEffect::LaunchTrack {
                                 track,
@@ -2598,7 +3027,6 @@ WidgetAction::SelectSearchTab(tab) => {
                                 .iter()
                                 .find(|q| q.video_id.as_deref() == Some(vid))
                         }) {
-                            self.playlist.active = false;
                             effects.push(UiEffect::PlayBridgeQueueItem {
                                 index: q_item.index,
                                 video_id: q_item.video_id.clone(),
@@ -2615,6 +3043,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 }
                 WidgetAction::PlayBridgeQueueItem(idx) => {
                     if let Some(item) = self.bridge_queue.get(idx) {
+                        self.playlist.active = false;
                         effects.push(UiEffect::PlayBridgeQueueItem {
                             index: item.index,
                             video_id: item.video_id.clone(),
@@ -2910,12 +3339,40 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.audio_picker_open = false;
                     self.notif_center_open = false;
                     self.search_open = false;
-                    self.expanded_panel = panel;
-                    if panel == ExpandedPanel::Widgets {
-                        effects.push(UiEffect::RefreshWeather { force: false });
-                    } else if panel == ExpandedPanel::ControlCenter {
-                        self.cc_last_refresh = Some(Instant::now());
-                        effects.push(UiEffect::RefreshControlCenter);
+                    self.enter_page(panel, &mut effects);
+                }
+                WidgetAction::PageDot(panel) => {
+                    self.audio_picker_open = false;
+                    self.notif_center_open = false;
+                    self.search_open = false;
+                    let from = self.expanded_panels().iter().position(|p| *p == panel);
+                    if let Some(from) = from {
+                        self.dot_drag = Some(DotDrag {
+                            mode: DotDragMode::Press,
+                            from,
+                            y0: y,
+                            y,
+                            at: Instant::now(),
+                            rail_top: rect.y + rect.h * 0.5 - from as f32 * DOT_STEP,
+                            order_changed: false,
+                        });
+                    }
+                    if panel != self.expanded_panel {
+                        self.enter_page(panel, &mut effects);
+                    }
+                }
+                WidgetAction::TogglePage(panel) => {
+                    if self.toggle_page(panel) {
+                        self.leave_hidden_page(&mut effects);
+                        effects.push(UiEffect::SaveConfig);
+                    }
+                }
+                WidgetAction::MixerToggleMute(id) => {
+                    if let Some(app) = self.mixer.iter_mut().find(|a| a.id == id) {
+                        app.muted = !app.muted;
+                        effects.push(UiEffect::SetMixerMute(id, app.muted));
+                        self.mixer_hold =
+                            Some((id, Instant::now() + std::time::Duration::from_millis(1200)));
                     }
                 }
                 WidgetAction::ToggleControlCenterPanel => {
@@ -2929,15 +3386,6 @@ WidgetAction::SelectSearchTab(tab) => {
                         self.cc_last_refresh = Some(Instant::now());
                         effects.push(UiEffect::RefreshControlCenter);
                     }
-                }
-                WidgetAction::ToggleControlCenterEnabled => {
-                    self.config.show_control_center = !self.config.show_control_center;
-                    if !self.config.show_control_center
-                        && self.expanded_panel == ExpandedPanel::ControlCenter
-                    {
-                        self.expanded_panel = ExpandedPanel::Media;
-                    }
-                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::CcToggleWifi => {
                     if self.control_center.wifi_available && !self.control_center.wifi_busy {
@@ -3160,6 +3608,12 @@ WidgetAction::SelectSearchTab(tab) => {
                     effects.push(UiEffect::ApplyGhostMode(self.config.ghost_mode));
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::ToggleAdminStartup => {
+                    if !self.admin_startup_busy {
+                        self.admin_startup_busy = true;
+                        effects.push(UiEffect::ApplyAdminStartup(!self.admin_startup));
+                    }
+                }
                 WidgetAction::ToggleStartWithWindows => {
                     self.config.start_with_windows = !self.config.start_with_windows;
                     effects.push(UiEffect::ApplyStartWithWindows(self.config.start_with_windows));
@@ -3189,7 +3643,8 @@ WidgetAction::SelectSearchTab(tab) => {
                     }
                     self.scroll_y = 0.0;
                 }
-                WidgetAction::JumpToSetting(tab, target_scroll) => {
+                WidgetAction::JumpToSetting(tab, target_scroll, title) => {
+                    self.jump_row = Some((title, None));
                     self.studio_tab = tab;
                     self.scroll_y = target_scroll.max(0.0);
                     self.settings_search_query.clear();
@@ -3229,6 +3684,13 @@ WidgetAction::SelectSearchTab(tab) => {
             if let Some(p) = self.config.pinned_files.get(idx).cloned() {
                 effects.push(UiEffect::OpenFilePath(p));
             }
+            self.dirty = true;
+        }
+        if let Some(d) = self.dot_drag.take() {
+            if d.order_changed {
+                effects.push(UiEffect::SaveConfig);
+            }
+            self.maybe_auto_collapse_on_leave(Instant::now());
             self.dirty = true;
         }
         if let Some((sid, rect, min, max)) = self.active_slider.take() {
@@ -3309,7 +3771,49 @@ WidgetAction::SelectSearchTab(tab) => {
                 effects.push(UiEffect::SaveConfig);
                 return effects;
             }
-            let over_volume = self.expanded_panel == ExpandedPanel::Media
+            // Keep turning pages through one long spin instead of catching on a slider.
+            let paging = self
+                .page_wheel_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500));
+            if self.expanded_panel == ExpandedPanel::Mixer && delta != 0 && !paging {
+                let over_app = self.widgets.iter().find_map(|w| match w.action {
+                    WidgetAction::MixerToggleMute(id)
+                    | WidgetAction::DragSlider { id: SliderId::Mixer(id), .. }
+                        if w.rect.contains(self.mouse_x, self.mouse_y) =>
+                    {
+                        Some(id)
+                    }
+                    _ => None,
+                });
+                if let Some(app) = over_app.and_then(|id| self.mixer.iter().find(|a| a.id == id)) {
+                    let step = if delta > 0 { 4 } else { -4 };
+                    let level = (app.level as i32 + step).clamp(0, 100) as u32;
+                    self.set_mixer_level(app.id, level, true, &mut effects);
+                    return effects;
+                }
+                let on_master = self.widgets.iter().any(|w| {
+                    matches!(
+                        w.action,
+                        WidgetAction::ToggleMute
+                            | WidgetAction::DragSlider { id: SliderId::Volume, .. }
+                    ) && w.rect.contains(self.mouse_x, self.mouse_y)
+                });
+                let on_list = self
+                    .mixer_list_rect
+                    .is_some_and(|r| r.contains(self.mouse_x, self.mouse_y));
+                let next = if delta < 0 {
+                    (self.mixer_scroll + 1).min(self.mixer_max_scroll())
+                } else {
+                    self.mixer_scroll.saturating_sub(1)
+                };
+                if on_list && !on_master && next != self.mixer_scroll {
+                    self.mixer_scroll = next;
+                    self.dirty = true;
+                    return effects;
+                }
+            }
+            let over_volume = !paging
+                && matches!(self.expanded_panel, ExpandedPanel::Media | ExpandedPanel::Mixer)
                 && self.widgets.iter().any(|w| {
                     matches!(
                         w.action,
@@ -3322,6 +3826,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 });
             let over_brightness = self.expanded_panel == ExpandedPanel::ControlCenter
                 && self.control_center.brightness_supported
+                && !paging
                 && delta != 0
                 && self.widgets.iter().any(|w| {
                     matches!(
@@ -3338,6 +3843,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 self.control_center.brightness = next;
                 self.cc_brightness_hold_until =
                     Some(Instant::now() + std::time::Duration::from_millis(600));
+                self.cc_brightness_set_at = Some(Instant::now());
                 self.dirty = true;
                 effects.push(UiEffect::SetBrightness(next));
                 return effects;
@@ -3356,14 +3862,8 @@ WidgetAction::SelectSearchTab(tab) => {
                 } else {
                     (idx + panels.len() - 1) % panels.len()
                 };
-                self.expanded_panel = panels[next_idx];
-                if self.expanded_panel == ExpandedPanel::Widgets {
-                    effects.push(UiEffect::RefreshWeather { force: false });
-                } else if self.expanded_panel == ExpandedPanel::ControlCenter {
-                    self.cc_last_refresh = Some(Instant::now());
-                    effects.push(UiEffect::RefreshControlCenter);
-                }
-                self.dirty = true;
+                self.page_wheel_at = Some(Instant::now());
+                self.enter_page(panels[next_idx], &mut effects);
             }
         } else {
             let step = if delta > 0 { 4 } else { -4 };
@@ -3561,12 +4061,16 @@ WidgetAction::SelectSearchTab(tab) => {
                         Some(Instant::now() + std::time::Duration::from_millis(1600));
                 }
             }
+            SliderId::Mixer(id) => {
+                self.set_mixer_level(id, val.round() as u32, is_release, effects);
+            }
             SliderId::Brightness => {
                 if self.control_center.brightness_supported {
                     let pct = val.round().clamp(0.0, 100.0) as u8;
                     let now = Instant::now();
                     self.cc_brightness_hold_until =
                         Some(now + std::time::Duration::from_millis(600));
+                    self.cc_brightness_set_at = Some(now);
                     let changed = self.control_center.brightness != pct;
                     self.control_center.brightness = pct;
                     let due = is_release
@@ -3831,6 +4335,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     if let Some(first) = search_settings_catalog(&raw, lang).first() {
                         self.studio_tab = first.tab;
                         self.scroll_y = first.scroll_y;
+                        self.jump_row = Some((first.title, None));
                         self.settings_search_query.clear();
                     }
                 }
@@ -4068,7 +4573,7 @@ WidgetAction::SelectSearchTab(tab) => {
 
         r.pop_rect_clip();
         r.end_frame_dirty(!self.config.uncap_fps, cx, cy, cw, ch);
-        self.dirty = false;
+        self.dirty = std::mem::take(&mut self.redraw);
     }
 
     /// Resolves `(prev2, prev, cur, next)` non-empty lyric texts around active playback time (0 allocs!).
@@ -5806,7 +6311,7 @@ WidgetAction::SelectSearchTab(tab) => {
         let s = self.config.scale.clamp(0.85, 1.25);
         let pad_x = 16.0 * s;
         let pad_r = pad_x + 10.0 * s; // Extra right gutter for the vertical page-indicator dots
-        let pad_y = 14.0 * s;
+        let pad_y = MEDIA_PAD_Y * s;
         let art_sz = (60.0 * s).round();
         let art_x = cx + pad_x;
         let art_y = cy + pad_y;
@@ -6129,31 +6634,53 @@ WidgetAction::SelectSearchTab(tab) => {
 
         // Vertical page rail on the right edge matching scroll wheel cycling
         let panels = self.expanded_panels();
+        let dot_x = cx + cw - 9.5 * s;
+        let total_h = (panels.len() as f32 - 1.0) * DOT_STEP;
+        let centred = cy + (ch - total_h) * 0.5;
+        let mut rail = self.rail.unwrap_or_else(|| self.rail_target());
+        if let Some(d) = self.dot_drag {
+            // Stay under the cursor, but inside the Island, while its height changes.
+            let lo = (cy + 12.0).min(centred);
+            let hi = (cy + ch - total_h - 12.0).max(centred);
+            rail.offset = d.rail_top.clamp(lo, hi) - centred;
+        }
+        self.rail = Some(rail);
+        let start_y = centred + rail.offset;
+        // While a page is moved, and until it settles, its marker stands in for its dot.
         let draw_page_dots = |r: &mut NativeRenderer,
                               widgets: &mut Vec<HitItem>,
                               active_panel: ExpandedPanel| {
-            let dot_x = cx + cw - 9.5 * s;
-            let spacing = 12.0;
-            let total_h = (panels.len() as f32 - 1.0) * spacing;
-            let start_y = cy + (ch - total_h) * 0.5;
+            let g = rail.glow;
+            if g > 0.0 {
+                let (x, y, w, h) = (dot_x - 6.0, start_y - 11.0, 12.0, total_h + 22.0);
+                r.fill_rounded_rect(x, y, w, h, 6.0, accent.with_alpha(0.22 * g));
+                r.draw_rounded_rect(x, y, w, h, 6.0, 1.0, accent.with_alpha(0.90 * g));
+            }
             for (i, panel) in panels.iter().enumerate() {
-                let dy = start_y + i as f32 * spacing;
-                let is_cur = *panel == active_panel;
-                if is_cur {
-                    r.fill_rounded_rect(dot_x - 1.9, dy - 5.5, 3.8, 11.0, 1.9, accent);
-                } else {
-                    r.fill_circle(dot_x, dy, 2.2, Rgba::new(1.0, 1.0, 1.0, 0.34));
+                let at = rail.dots[*panel as usize];
+                // Dots shrink away under the marker as it passes over them.
+                let clear = (((at - rail.marker).abs() - 0.35) / 0.5).clamp(0.0, 1.0);
+                if clear > 0.0 && !(g > 0.0 && *panel == active_panel) {
+                    let white = Rgba::new(1.0, 1.0, 1.0, (0.34 + 0.26 * g) * clear);
+                    let y = start_y + at * DOT_STEP;
+                    r.fill_circle(dot_x, y, 2.2 * (0.5 + 0.5 * clear), white);
                 }
                 widgets.push(HitItem {
                     rect: RectF {
-                        x: dot_x - 6.5,
-                        y: dy - 6.0,
-                        w: 13.0,
-                        h: 12.0,
+                        x: dot_x - 8.0,
+                        y: start_y + (i as f32 - 0.5) * DOT_STEP,
+                        w: 16.0,
+                        h: DOT_STEP,
                     },
-                    action: WidgetAction::SelectExpandedPanel(*panel),
+                    action: WidgetAction::PageDot(*panel),
                 });
             }
+            let (w, h) = (3.8 + 2.2 * g, 11.0 + g);
+            let y = start_y + rail.marker * DOT_STEP;
+            let on = on_accent(accent);
+            let mix = |a: f32, b: f32| a + (b - a) * g;
+            let col = Rgba::new(mix(accent.r, on.r), mix(accent.g, on.g), mix(accent.b, on.b), 1.0);
+            r.fill_rounded_rect(dot_x - w * 0.5, y - h * 0.5, w, h, w * 0.5, col);
         };
 
         // Alternate expanded pages (scrolled vertically via mouse wheel): ControlCenter, Widgets, Focus, Shelf, Perf!
@@ -6210,93 +6737,77 @@ WidgetAction::SelectSearchTab(tab) => {
                                 active: bool,
                                 enabled: bool,
                                 tint: Rgba,
-                                draw_icon: &dyn Fn(&NativeRenderer, f32, f32, Rgba),
+                                icon: cc_icon::Icon,
                                 action: WidgetAction| {
                 let hov = enabled && rect.contains(self.mouse_x, self.mouse_y);
                 let fill = if active {
-                    tint.with_alpha(if hov { 0.21 } else { 0.16 })
+                    tint.with_alpha(if hov { 0.40 } else { 0.33 })
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.095 } else { 0.055 })
+                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.085 } else { 0.04 })
                 };
                 let stroke = if active {
-                    tint.with_alpha(0.36)
+                    tint.with_alpha(0.62)
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
+                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.08 })
                 };
                 let rad = 11.0 * s;
                 r.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, rad, fill);
                 r.draw_rounded_rect(rect.x, rect.y, rect.w, rect.h, rad, 1.0, stroke);
 
-                let icon_cx = rect.x + 17.0 * s;
+                let icon_cx = rect.x + 19.0 * s;
                 let icon_cy = rect.y + rect.h * 0.5;
                 let badge_col = if active {
                     tint
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, if enabled { 0.10 } else { 0.05 })
                 };
-                r.fill_circle(icon_cx, icon_cy, 10.0 * s, badge_col);
+                r.fill_circle(icon_cx, icon_cy, 12.0 * s, badge_col);
                 let fg = if active {
-                    Rgba::new(0.06, 0.06, 0.08, 0.95)
+                    on_accent(tint)
                 } else if enabled {
-                    Rgba::new(1.0, 1.0, 1.0, 0.88)
+                    Rgba::new(1.0, 1.0, 1.0, 0.72)
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.34)
                 };
-                draw_icon(r, icon_cx, icon_cy, fg);
+                draw_cc_icon(r, icon, icon_cx, icon_cy, 15.0 * s, fg);
 
-                let tx = rect.x + 33.0 * s;
-                let tw = (rect.w - 40.0 * s).max(32.0);
-                let title_col = Rgba::new(1.0, 1.0, 1.0, if enabled { 0.95 } else { 0.42 });
-                if sub.is_empty() {
-                    r.draw_text(
-                        label,
-                        tx,
-                        rect.y + (rect.h - 15.0 * s) * 0.5,
-                        tw,
-                        15.0 * s,
-                        family,
-                        10.6 * fscale,
-                        600,
-                        title_col,
-                        TextAlign::Left,
-                        crisp,
-                    );
-                } else {
-                    let block_h = 24.5 * s;
-                    let text_top = rect.y + (rect.h - block_h) * 0.5;
-                    r.draw_text(
-                        label,
-                        tx,
-                        text_top,
-                        tw,
-                        13.5 * s,
-                        family,
-                        10.6 * fscale,
-                        600,
-                        title_col,
-                        TextAlign::Left,
-                        crisp,
-                    );
-                    r.draw_text(
-                        sub,
-                        tx,
-                        text_top + 13.0 * s,
-                        tw,
-                        11.5 * s,
-                        family,
-                        9.0 * fscale,
-                        500,
-                        if !enabled {
-                            Rgba::new(1.0, 1.0, 1.0, 0.34)
-                        } else if active {
-                            Rgba::new(1.0, 1.0, 1.0, 0.78)
-                        } else {
-                            Rgba::new(1.0, 1.0, 1.0, 0.55)
-                        },
-                        TextAlign::Left,
-                        crisp,
-                    );
-                }
+                let tx = rect.x + 38.0 * s;
+                let tw = (rect.w - 45.0 * s).max(32.0);
+                let title_col = Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else if enabled { 0.82 } else { 0.42 });
+                let block_h = 24.5 * s;
+                let text_top = rect.y + (rect.h - block_h) * 0.5;
+                r.draw_text(
+                    label,
+                    tx,
+                    text_top,
+                    tw,
+                    13.5 * s,
+                    family,
+                    10.6 * fscale,
+                    600,
+                    title_col,
+                    TextAlign::Left,
+                    crisp,
+                );
+                r.draw_text(
+                    sub,
+                    tx,
+                    text_top + 11.0 * s,
+                    tw,
+                    15.5 * s,
+                    family,
+                    9.0 * fscale,
+                    500,
+                    if !enabled {
+                        Rgba::new(1.0, 1.0, 1.0, 0.34)
+                    } else if active {
+                        Rgba::new(1.0, 1.0, 1.0, 0.78)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.55)
+                    },
+                    TextAlign::Left,
+                    crisp,
+                );
                 if enabled {
                     widgets.push(HitItem { rect, action });
                 }
@@ -6309,7 +6820,7 @@ WidgetAction::SelectSearchTab(tab) => {
             } else if cc.wifi_busy {
                 tr.cc_busy
             } else if cc.wifi_on {
-                tr.cc_on
+                cc.wifi_name.as_deref().unwrap_or(tr.cc_on)
             } else {
                 tr.cc_off
             };
@@ -6327,7 +6838,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 cc.wifi_on,
                 cc.wifi_available && !cc.wifi_busy,
                 accent,
-                &draw_wifi_icon,
+                cc_icon::WIFI,
                 WidgetAction::CcToggleWifi,
             );
 
@@ -6338,7 +6849,7 @@ WidgetAction::SelectSearchTab(tab) => {
             } else if cc.bluetooth_busy {
                 tr.cc_busy
             } else if cc.bluetooth_on {
-                tr.cc_on
+                cc.bluetooth_name.as_deref().unwrap_or(tr.cc_on)
             } else {
                 tr.cc_off
             };
@@ -6356,7 +6867,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 cc.bluetooth_on,
                 cc.bluetooth_available && !cc.bluetooth_busy,
                 accent,
-                &draw_bluetooth_icon,
+                cc_icon::BLUETOOTH,
                 WidgetAction::CcToggleBluetooth,
             );
 
@@ -6384,124 +6895,213 @@ WidgetAction::SelectSearchTab(tab) => {
                 cc.power_saver_on,
                 cc.power_mode_supported,
                 pwr_tint,
-                &draw_power_saver_icon,
+                cc_icon::POWER_SAVER,
                 WidgetAction::CcTogglePowerSaver,
             );
 
-            draw_cc_tile(
-                r,
-                &mut self.widgets,
-                RectF {
-                    x: col2_x,
-                    y: row2_y,
-                    w: tile_w,
-                    h: tile_h,
-                },
-                tr.cc_lock_screen,
-                "",
-                false,
-                true,
-                accent,
-                &|r, cx, cy, col| draw_lock_icon(r, cx, cy + 0.5, true, col),
-                WidgetAction::CcLockScreen,
+            // Lock Screen is an action, not a switch: a centred button with no on/off badge.
+            let lock_rect = RectF { x: col2_x, y: row2_y, w: tile_w, h: tile_h };
+            let lock_hov = lock_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                lock_rect.x, lock_rect.y, lock_rect.w, lock_rect.h, 11.0 * s, lock_hov, false, accent,
             );
-
-            // full-width tactile brightness capsule
-            let br_y = row2_y + tile_h + gap;
-            let br_rect = RectF {
-                x: panel_x + inner_pad,
-                y: br_y,
-                w: panel_w - inner_pad * 2.0,
-                h: br_h,
-            };
-            let br_rad = br_rect.h * 0.5;
-            r.fill_rounded_rect(
-                br_rect.x,
-                br_rect.y,
-                br_rect.w,
-                br_rect.h,
-                br_rad,
-                Rgba::new(1.0, 1.0, 1.0, 0.07),
-            );
-            let ratio = if cc.brightness_supported {
-                (cc.brightness as f32 / 100.0).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            if cc.brightness_supported && ratio > 0.005 {
-                let fill_w = (br_rect.w * ratio).max(br_rect.h).min(br_rect.w);
-                r.fill_rounded_rect(
-                    br_rect.x + 1.0,
-                    br_rect.y + 1.0,
-                    (fill_w - 2.0).max(0.0),
-                    (br_rect.h - 2.0).max(0.0),
-                    (br_rect.h - 2.0) * 0.5,
-                    accent.with_alpha(0.30),
-                );
-                let cap_x = br_rect.x + fill_w - 7.5 * s;
-                if cap_x > br_rect.x + 24.0 * s {
-                    r.fill_rounded_rect(
-                        cap_x,
-                        br_rect.y + 5.5 * s,
-                        2.5 * s,
-                        (br_rect.h - 11.0 * s).max(6.0),
-                        1.25 * s,
-                        Rgba::new(1.0, 1.0, 1.0, 0.55),
-                    );
-                }
-            }
-            r.draw_rounded_rect(
-                br_rect.x,
-                br_rect.y,
-                br_rect.w,
-                br_rect.h,
-                br_rad,
-                0.75,
-                Rgba::new(1.0, 1.0, 1.0, 0.14),
-            );
-            let sun_cx = br_rect.x + 15.0 * s;
-            let sun_cy = br_rect.y + br_rect.h * 0.5;
-            let br_fg = if cc.brightness_supported {
-                Rgba::new(1.0, 1.0, 1.0, 0.92)
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.36)
-            };
-            draw_sun_icon(r, sun_cx, sun_cy, br_fg);
-
-            let pct_txt = if cc.brightness_supported {
-                format!("{}%", cc.brightness)
-            } else {
-                "--".to_string()
-            };
+            let (icon_sz, icon_gap, lock_sz) = (15.0 * s, 7.0 * s, 10.6 * fscale);
+            let max_txt = (tile_w - icon_sz - icon_gap - 16.0 * s).max(32.0);
+            let txt_w = (r.measure_text_width(tr.cc_lock_screen, family, lock_sz, 600).ceil() + 2.0)
+                .min(max_txt);
+            let left = lock_rect.x + (tile_w - icon_sz - icon_gap - txt_w) * 0.5;
+            let lock_cy = lock_rect.y + tile_h * 0.5;
+            let lock_fg = Rgba::new(1.0, 1.0, 1.0, 0.95);
+            draw_cc_icon(r, cc_icon::LOCK, left + icon_sz * 0.5, lock_cy, icon_sz, lock_fg);
             r.draw_text(
-                &pct_txt,
-                br_rect.x + br_rect.w - 46.0 * s,
-                br_rect.y,
-                34.0 * s,
-                br_rect.h,
+                tr.cc_lock_screen,
+                left + icon_sz + icon_gap,
+                lock_cy - 7.5 * s,
+                txt_w,
+                15.0 * s,
                 family,
-                10.2 * fscale,
-                700,
-                if cc.brightness_supported {
-                    Rgba::new(1.0, 1.0, 1.0, 0.88)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.38)
-                },
-                TextAlign::Right,
+                lock_sz,
+                600,
+                lock_fg,
+                TextAlign::Left,
                 crisp,
             );
-            if cc.brightness_supported {
+            self.widgets.push(HitItem { rect: lock_rect, action: WidgetAction::CcLockScreen });
+
+            // Brightness: icon, the same rail and knob as the other sliders, and the percentage.
+            let br_y = row2_y + tile_h + gap;
+            let br_x = panel_x + inner_pad;
+            let br_w = panel_w - inner_pad * 2.0;
+            let supported = cc.brightness_supported;
+            let br_fg = Rgba::new(1.0, 1.0, 1.0, if supported { 0.92 } else { 0.36 });
+            // Lines up with the tile icons above.
+            draw_cc_icon(r, cc_icon::SUN, br_x + 19.0 * s, br_y + br_h * 0.5, 17.0 * s, br_fg);
+            let pct_w = 36.0 * s;
+            let rail_x = br_x + 38.0 * s;
+            let rail = RectF {
+                x: rail_x,
+                y: br_y,
+                w: (br_x + br_w - pct_w - 10.0 * s - rail_x).max(40.0),
+                h: br_h,
+            };
+            if supported {
+                draw_slider(r, rail, cc.brightness as f32 / 100.0, accent);
                 self.widgets.push(HitItem {
-                    rect: br_rect,
+                    rect: rail,
                     action: WidgetAction::DragSlider {
                         id: SliderId::Brightness,
                         min: 0.0,
                         max: 100.0,
                     },
                 });
+            } else {
+                let y = br_y + br_h * 0.5 - 2.5;
+                r.fill_rounded_rect(rail.x, y, rail.w, 5.0, 2.5, Rgba::new(1.0, 1.0, 1.0, 0.10));
             }
+            let pct_txt = if supported {
+                format!("{}%", cc.brightness)
+            } else {
+                "--".to_string()
+            };
+            r.draw_text(
+                &pct_txt,
+                br_x + br_w - pct_w - 2.0 * s,
+                br_y,
+                pct_w,
+                br_h,
+                family,
+                10.6 * fscale,
+                700,
+                br_fg,
+                TextAlign::Right,
+                crisp,
+            );
 
             draw_page_dots(r, &mut self.widgets, ExpandedPanel::ControlCenter);
+            return;
+        }
+
+        if self.expanded_panel == ExpandedPanel::Mixer {
+            let hdr_txt = tr.mixer_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(80.0, 200.0);
+            r.draw_glass_pill_btn(art_x, hdr_y, hdr_w, hdr_h, hdr_h * 0.5, false, false, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                hdr_y,
+                hdr_w,
+                hdr_h,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+            let panel = RectF {
+                x: cx + pad_x,
+                y: header_panel_y,
+                w: (cw - pad_x - pad_r).max(120.0),
+                h: (ch - (header_panel_y - cy) - pad_bottom).max(60.0),
+            };
+            r.draw_liquid_glass_panel(
+                panel.x,
+                panel.y,
+                panel.w,
+                panel.h,
+                16.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+            self.mixer_list_rect = Some(panel);
+
+            // Main speaker first, then system sounds and the apps.
+            let master = (None, tr.mixer_speaker, self.volume.level, self.volume.muted);
+            let rows = std::iter::once(master).chain(self.mixer.iter().map(|a| {
+                let name = if a.id == crate::mixer::SYSTEM_SOUNDS_ID {
+                    tr.mixer_system
+                } else {
+                    a.name.as_str()
+                };
+                (Some(a.id), name, a.level, a.muted)
+            }));
+            let row_h = MIXER_ROW_H * s;
+            let max_scroll = self.mixer_max_scroll();
+            let icon_r = 11.0 * s;
+            let name_x = panel.x + 40.0 * s;
+            let name_w = 126.0 * s;
+            let pct_w = 34.0 * s;
+            let rail_x = name_x + name_w + 12.0 * s;
+            let rail_w = (panel.x + panel.w - 14.0 * s - pct_w - 8.0 * s - rail_x).max(40.0);
+            let top = panel.y + (panel.h - row_h * (self.mixer.len() + 1).min(MIXER_MAX_ROWS) as f32) * 0.5;
+            for (i, (id, name, level, muted)) in
+                rows.skip(self.mixer_scroll).take(MIXER_MAX_ROWS).enumerate()
+            {
+                let mid = top + (i as f32 + 0.5) * row_h;
+                let btn = RectF {
+                    x: panel.x + 11.0 * s,
+                    y: mid - icon_r,
+                    w: icon_r * 2.0,
+                    h: icon_r * 2.0,
+                };
+                let hov = btn.contains(self.mouse_x, self.mouse_y);
+                r.draw_glass_circle_btn(btn.x + icon_r, mid, icon_r, hov, false, false, accent);
+                let dim = if muted { 0.50 } else { 0.95 };
+                let fg = Rgba::new(1.0, 1.0, 1.0, dim);
+                draw_volume_icon(r, btn.x + icon_r - 0.5, mid, muted, fg);
+                self.widgets.push(HitItem {
+                    rect: btn,
+                    action: id.map_or(WidgetAction::ToggleMute, WidgetAction::MixerToggleMute),
+                });
+                r.draw_text(
+                    name,
+                    name_x,
+                    mid - 9.0 * s,
+                    name_w,
+                    18.0 * s,
+                    family,
+                    11.0 * fscale,
+                    if id.is_none() { 700 } else { 600 },
+                    fg,
+                    TextAlign::Left,
+                    crisp,
+                );
+                let rail = RectF { x: rail_x, y: mid - 10.0 * s, w: rail_w, h: 20.0 * s };
+                let col = if muted { Rgba::new(1.0, 1.0, 1.0, 0.30) } else { accent };
+                draw_slider(r, rail, level as f32 / 100.0, col);
+                self.widgets.push(HitItem {
+                    rect: rail,
+                    action: WidgetAction::DragSlider {
+                        id: id.map_or(SliderId::Volume, SliderId::Mixer),
+                        min: 0.0,
+                        max: 100.0,
+                    },
+                });
+                r.draw_text(
+                    &format!("{level}%"),
+                    panel.x + panel.w - 14.0 * s - pct_w,
+                    mid - 9.0 * s,
+                    pct_w,
+                    18.0 * s,
+                    family,
+                    10.6 * fscale,
+                    700,
+                    fg,
+                    TextAlign::Right,
+                    crisp,
+                );
+            }
+            if max_scroll > 0 {
+                let track = panel.h - 24.0 * s;
+                let total = (self.mixer.len() + 1) as f32;
+                let h = track * MIXER_MAX_ROWS as f32 / total;
+                let y = panel.y + 12.0 * s + track * self.mixer_scroll as f32 / total;
+                let x = panel.x + panel.w - 6.0 * s;
+                r.fill_rounded_rect(x, y, 2.5, h, 1.25, Rgba::new(1.0, 1.0, 1.0, 0.35));
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Mixer);
             return;
         }
 
@@ -6575,7 +7175,7 @@ WidgetAction::SelectSearchTab(tab) => {
             let panel_w = (cw - pad_x - pad_r).max(160.0);
             let panel_h = (ch - (panel_y - cy) - pad_bottom).max(60.0);
             let col_gap = 8.0 * s;
-            let cal_w = ((panel_w - col_gap) * 0.56).floor();
+            let cal_w = ((panel_w - col_gap) * 0.50).floor();
             let wx_x = panel_x + cal_w + col_gap;
             let wx_w = (panel_w - cal_w - col_gap).max(96.0);
 
@@ -6589,26 +7189,21 @@ WidgetAction::SelectSearchTab(tab) => {
                 neutral_glass,
                 self.config.specular_intensity,
             );
-            let cal_pad = 8.0;
-            let nav_y = panel_y + 6.0;
-            let prev_rect = RectF {
-                x: panel_x + cal_pad,
-                y: nav_y,
-                w: 18.0,
-                h: 18.0,
-            };
+            let foot_y = panel_y + panel_h - WIDGET_FOOT_H;
+            let nav_y = panel_y + 7.0;
             let next_rect = RectF {
-                x: panel_x + cal_w - cal_pad - 18.0,
+                x: panel_x + cal_w - WIDGET_PAD - 18.0,
                 y: nav_y,
                 w: 18.0,
-                h: 18.0,
+                h: WIDGET_BTN_H,
             };
+            let prev_rect = RectF { x: next_rect.x - 22.0, ..next_rect };
             for (rect, sym, act) in [
                 (prev_rect, "\u{2039}", WidgetAction::CalendarPrevMonth),
                 (next_rect, "\u{203A}", WidgetAction::CalendarNextMonth),
             ] {
                 let hov = rect.contains(self.mouse_x, self.mouse_y);
-                r.draw_glass_pill_btn(rect.x, rect.y, rect.w, rect.h, 9.0, hov, false, accent);
+                r.draw_glass_pill_btn(rect.x, rect.y, rect.w, rect.h, 8.5, hov, false, accent);
                 r.draw_text(
                     sym,
                     rect.x,
@@ -6637,15 +7232,15 @@ WidgetAction::SelectSearchTab(tab) => {
             };
             r.draw_text(
                 &month_lbl,
-                prev_rect.x + 20.0,
+                panel_x + WIDGET_PAD,
                 nav_y,
-                (next_rect.x - prev_rect.x - 22.0).max(40.0),
-                18.0,
+                (prev_rect.x - panel_x - WIDGET_PAD - 4.0).max(40.0),
+                WIDGET_BTN_H,
                 family,
-                10.5 * fscale,
+                9.8 * fscale,
                 700,
-                Rgba::new(1.0, 1.0, 1.0, 0.96),
-                TextAlign::Center,
+                Rgba::new(1.0, 1.0, 1.0, 0.82),
+                TextAlign::Left,
                 crisp,
             );
 
@@ -6653,10 +7248,11 @@ WidgetAction::SelectSearchTab(tab) => {
                 Lang::Vi => ["T2", "T3", "T4", "T5", "T6", "T7", "CN"],
                 Lang::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
             };
-            let grid_x = panel_x + cal_pad;
-            let grid_w = (cal_w - cal_pad * 2.0).max(84.0);
+            // Day numbers are centred in their cells, so a narrower margin lines them up.
+            let grid_x = panel_x + 4.0;
+            let grid_w = (cal_w - 8.0).max(84.0);
             let cell_w = grid_w / 7.0;
-            let wd_y = nav_y + 20.0;
+            let wd_y = nav_y + 21.0;
             for (i, wd) in wdays.iter().enumerate() {
                 r.draw_text(
                     wd,
@@ -6677,9 +7273,8 @@ WidgetAction::SelectSearchTab(tab) => {
             let total_days = crate::widgets::days_in_month(self.cal_year, self.cal_month);
             let rows_needed = (first_wd + total_days).div_ceil(7).max(5);
             let grid_top = wd_y + 13.0;
-            let lunar_bar_h = 22.0;
-            let grid_h = (panel_y + panel_h - lunar_bar_h - 4.0 - grid_top).max(60.0);
-            let cell_h = (grid_h / rows_needed as f32).min(17.5);
+            let grid_h = (foot_y - 3.0 - grid_top).max(60.0);
+            let cell_h = (grid_h / rows_needed as f32).min(24.0);
             let sel_day = self
                 .cal_selected
                 .filter(|&(sy, sm, _)| sy == self.cal_year && sm == self.cal_month)
@@ -6699,24 +7294,15 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.cal_year == today.year && self.cal_month == today.month && d == today.day;
                 let is_sel = sel_day == Some(d);
                 let hov = cell_rect.contains(self.mouse_x, self.mouse_y);
-                if is_today {
-                    r.fill_rounded_rect(
-                        cell_rect.x + 2.0,
-                        cell_rect.y + 0.5,
-                        (cell_rect.w - 4.0).max(8.0),
-                        (cell_rect.h - 1.0).max(10.0),
-                        6.0,
-                        Rgba::new(accent.r, accent.g, accent.b, 0.85),
-                    );
-                } else if is_sel || hov {
-                    r.fill_rounded_rect(
-                        cell_rect.x + 2.0,
-                        cell_rect.y + 0.5,
-                        (cell_rect.w - 4.0).max(8.0),
-                        (cell_rect.h - 1.0).max(10.0),
-                        6.0,
-                        Rgba::new(1.0, 1.0, 1.0, if is_sel { 0.22 } else { 0.12 }),
-                    );
+                if is_today || is_sel || hov {
+                    let (mw, mh) = ((cell_w - 2.0).min(22.0), (cell_h - 1.0).min(18.0));
+                    let col = if is_today {
+                        accent
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, if is_sel { 0.22 } else { 0.12 })
+                    };
+                    let (mx, my) = (cell_rect.x + cell_w * 0.5, cell_rect.y + cell_h * 0.5);
+                    r.fill_rounded_rect(mx - mw * 0.5, my - mh * 0.5, mw, mh, mh * 0.5, col);
                 }
                 let day_txt = d.to_string();
                 r.draw_text(
@@ -6729,7 +7315,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     9.2 * fscale,
                     if is_today || is_sel { 700 } else { 500 },
                     if is_today {
-                        Rgba::new(0.06, 0.08, 0.12, 0.98)
+                        on_accent(accent)
                     } else if col == 6 {
                         Rgba::u8(252, 165, 165, 0.92)
                     } else {
@@ -6758,26 +7344,22 @@ WidgetAction::SelectSearchTab(tab) => {
                 "{}: {}/{}{} · {}",
                 tr.lunar_label, lunar.day, lunar.month, leap_tag, can_chi
             );
-            let lunar_y = panel_y + panel_h - lunar_bar_h;
-            r.fill_rounded_rect(
-                panel_x + cal_pad,
-                lunar_y,
-                (cal_w - cal_pad * 2.0).max(40.0),
-                1.0,
-                0.5,
-                Rgba::new(1.0, 1.0, 1.0, 0.12),
-            );
+            let foot_x = panel_x + WIDGET_PAD;
+            let foot_w = cal_w - WIDGET_PAD * 2.0;
+            r.fill_rounded_rect(foot_x, foot_y, foot_w, 1.0, 0.5, Rgba::new(1.0, 1.0, 1.0, 0.12));
+            let foot_mid = foot_y + WIDGET_FOOT_H * 0.5;
+            draw_cc_icon(r, wx_icon::MOON, foot_x + 6.0, foot_mid, 11.0, Rgba::u8(255, 200, 60, 1.0));
             r.draw_text(
                 &lunar_txt,
-                panel_x + cal_pad,
-                lunar_y + 2.0,
-                (cal_w - cal_pad * 2.0).max(40.0),
-                lunar_bar_h - 3.0,
+                foot_x + 16.0,
+                foot_mid - 8.5,
+                foot_w - 16.0,
+                17.0,
                 family,
-                9.2 * fscale,
+                9.8 * fscale,
                 600,
-                Rgba::new(accent.r, accent.g, accent.b, 0.95),
-                TextAlign::Center,
+                Rgba::new(1.0, 1.0, 1.0, 0.85),
+                TextAlign::Left,
                 crisp,
             );
 
@@ -6791,7 +7373,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 neutral_glass,
                 self.config.specular_intensity,
             );
-            let wx_pad = 10.0;
+            let wx_pad = WIDGET_PAD;
             let unit_rect = RectF {
                 x: wx_x + wx_w - wx_pad - 24.0,
                 y: panel_y + 7.0,
@@ -6888,86 +7470,78 @@ WidgetAction::SelectSearchTab(tab) => {
                     crisp,
                 );
 
-                let icon_cx = wx_x + wx_pad + 18.0;
-                let icon_cy = panel_y + 52.0;
-                draw_weather_icon(
-                    r,
-                    icon_cx,
-                    icon_cy,
-                    crate::widgets::weather_icon_for_wmo(self.weather.wmo_code),
-                    self.weather.is_day,
-                    accent,
-                );
+                let wx = &self.weather;
+                let left = wx_x + wx_pad;
+                let inner = wx_w - wx_pad * 2.0;
+                let white = |a: f32| Rgba::new(1.0, 1.0, 1.0, a);
+                let body = panel_h - WIDGET_FOOT_H - 26.0;
+                let text = |r: &mut NativeRenderer, t: &str, x: f32, mid: f32, w: f32, size: f32,
+                            weight: u16, alpha: f32, align: TextAlign| {
+                    let h = size * 1.7;
+                    r.draw_text(
+                        t, x, mid - h * 0.5, w, h, family, size * fscale, weight, white(alpha),
+                        align, crisp,
+                    );
+                };
 
-                let temp_txt = format!("{}\u{00B0}", fmt_t(self.weather.temp_c));
-                r.draw_text(
-                    &temp_txt,
-                    wx_x + wx_pad + 40.0,
-                    panel_y + 34.0,
-                    (wx_w - wx_pad * 2.0 - 40.0).max(40.0),
-                    34.0,
-                    family,
-                    26.0 * fscale,
-                    700,
-                    Rgba::new(1.0, 1.0, 1.0, 0.98),
-                    TextAlign::Left,
-                    crisp,
-                );
+                // Now: icon, temperature, then what it is and how it feels.
+                let mid = panel_y + 26.0 + body * 0.36;
+                draw_weather_icon(r, left + 14.0, mid, 28.0, wx.wmo_code, wx.is_day);
+                let temp = format!("{}\u{00B0}", fmt_t(wx.temp_c));
+                let temp_x = left + 34.0;
+                let temp_w = r.measure_text_width(&temp, family, 26.0 * fscale, 700).ceil() + 2.0;
+                text(r, &temp, temp_x, mid, temp_w, 26.0, 700, 0.98, TextAlign::Left);
+                let side_x = temp_x + temp_w + 5.0;
+                let side_w = (left + inner - side_x).max(30.0);
+                let feels = format!("{} {}\u{00B0}", tr.weather_feels, fmt_t(wx.feels_like_c));
+                let cond = crate::widgets::weather_label_for_wmo(wx.wmo_code, lang);
+                for (t, dy, size, weight, alpha) in
+                    [(cond, -7.0, 10.5, 700, 0.95), (feels.as_str(), 7.5, 9.4, 500, 0.72)]
+                {
+                    // Long names shrink rather than lose their end.
+                    let need = r.measure_text_width(t, family, size * fscale, weight) + 1.0;
+                    let size = size * (side_w / need).clamp(0.78, 1.0);
+                    text(r, t, side_x, mid + dy, side_w, size, weight, alpha, TextAlign::Left);
+                }
 
-                let cond = crate::widgets::weather_label_for_wmo(self.weather.wmo_code, lang);
-                r.draw_text(
-                    cond,
-                    wx_x + wx_pad,
-                    panel_y + 76.0,
-                    (wx_w - wx_pad * 2.0).max(60.0),
-                    16.0,
-                    family,
-                    10.5 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.90),
-                    TextAlign::Left,
-                    crisp,
-                );
+                // Today's range, cold to warm, with a mark at the current temperature.
+                let mid = panel_y + 26.0 + body * 0.79;
+                let lo = format!("{}\u{00B0}", fmt_t(wx.temp_min_c));
+                let hi = format!("{}\u{00B0}", fmt_t(wx.temp_max_c));
+                text(r, &lo, left, mid, 24.0, 9.8, 600, 0.78, TextAlign::Left);
+                text(r, &hi, left + inner - 24.0, mid, 24.0, 9.8, 600, 0.95, TextAlign::Right);
+                let (bar_x, bar_w) = (left + 25.0, inner - 50.0);
+                let (cold, warm) = (Rgba::u8(96, 165, 250, 1.0), Rgba::u8(251, 176, 64, 1.0));
+                let steps = 16;
+                for i in 0..steps {
+                    let f = i as f32 / steps as f32;
+                    let mix = |a: f32, b: f32| a + (b - a) * f;
+                    let col = Rgba::new(
+                        mix(cold.r, warm.r), mix(cold.g, warm.g), mix(cold.b, warm.b), 1.0,
+                    );
+                    // Each one runs to the end and the next covers it, so no seams show.
+                    let from = bar_w * f;
+                    r.fill_rounded_rect(bar_x + from, mid - 2.0, bar_w - from, 4.0, 2.0, col);
+                }
+                let span = (wx.temp_max_c - wx.temp_min_c).max(0.1);
+                let f = ((wx.temp_c - wx.temp_min_c) / span).clamp(0.0, 1.0);
+                let dot_x = bar_x + 3.0 + (bar_w - 6.0) * f;
+                r.fill_circle(dot_x, mid, 5.0, Rgba::new(0.10, 0.08, 0.10, 0.85));
+                r.fill_circle(dot_x, mid, 3.4, white(1.0));
 
-                let hl = format!(
-                    "H: {}\u{00B0}  L: {}\u{00B0}",
-                    fmt_t(self.weather.temp_max_c),
-                    fmt_t(self.weather.temp_min_c)
-                );
-                r.draw_text(
-                    &hl,
-                    wx_x + wx_pad,
-                    panel_y + 96.0,
-                    (wx_w - wx_pad * 2.0).max(60.0),
-                    15.0,
-                    family,
-                    9.5 * fscale,
-                    500,
-                    Rgba::new(1.0, 1.0, 1.0, 0.68),
-                    TextAlign::Left,
-                    crisp,
-                );
+                // Humidity and wind.
+                r.fill_rounded_rect(left, foot_y, inner, 1.0, 0.5, white(0.12));
+                let mid = foot_y + WIDGET_FOOT_H * 0.5;
+                let rain_col = Rgba::u8(125, 190, 255, 1.0);
+                draw_cc_icon(r, wx_icon::DROP, left + 6.0, mid, 12.0, rain_col);
+                let humidity = format!("{}%", wx.humidity);
+                text(r, &humidity, left + 16.0, mid, 34.0, 9.8, 600, 0.85, TextAlign::Left);
+                let wind_x = left + inner * 0.42;
+                draw_cc_icon(r, wx_icon::WIND, wind_x + 6.0, mid, 12.0, white(0.80));
+                let wind = format!("{:.0} km/h", wx.wind_kmh);
+                let wind_w = left + inner - wind_x - 17.0;
+                text(r, &wind, wind_x + 17.0, mid, wind_w, 9.8, 600, 0.85, TextAlign::Left);
 
-                let detail = format!(
-                    "{} {}\u{00B0} · {}% · {:.0} km/h",
-                    tr.weather_feels,
-                    fmt_t(self.weather.feels_like_c),
-                    self.weather.humidity,
-                    self.weather.wind_kmh
-                );
-                r.draw_text(
-                    &detail,
-                    wx_x + wx_pad,
-                    panel_y + 114.0,
-                    (wx_w - wx_pad * 2.0).max(60.0),
-                    15.0,
-                    family,
-                    8.8 * fscale,
-                    500,
-                    Rgba::new(1.0, 1.0, 1.0, 0.56),
-                    TextAlign::Left,
-                    crisp,
-                );
             } else {
                 let status_txt = if self.weather.failed {
                     tr.weather_retry
@@ -7065,7 +7639,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     11.0 * fscale,
                     700,
                     if active {
-                        accent
+                        accent_label(accent)
                     } else {
                         Rgba::new(1.0, 1.0, 1.0, 0.90)
                     },
@@ -7473,8 +8047,10 @@ WidgetAction::SelectSearchTab(tab) => {
             let pad_y_in = 10.0 * s;
             let bar_x = panel_x + pad_x_in;
             let bar_w = (panel_w - pad_x_in * 2.0).max(80.0);
-            let row_step = (panel_h - pad_y_in * 2.0) / 3.0;
-            let bar_h = (4.0 * s).max(3.0);
+            // Each bar sits right under its own label; the free height goes between the rows.
+            let bar_h = (5.0 * s).round().max(4.0);
+            let bar_dy = 18.0 * s;
+            let row_step = (panel_h - pad_y_in * 2.0 - bar_dy - bar_h) * 0.5;
 
             let mut draw_perf_row = |idx: usize,
                                  tag: &str,
@@ -7502,7 +8078,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 );
 
                 let right_end = bar_x + bar_w;
-                let load_col = if bar_pct >= 88 {
+                let load_col = if bar_pct >= LOAD_HOT_PCT {
                     Rgba::u8(248, 113, 113, 0.96)
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.95)
@@ -7513,9 +8089,9 @@ WidgetAction::SelectSearchTab(tab) => {
                     (Some(p), Some(t)) => {
                         let temp_str = format!("{t}\u{00B0}C");
                         let temp_w =
-                            r.measure_text_width(&temp_str, family, 11.0 * fscale, 700).ceil() + 2.0;
+                            r.measure_text_width(&temp_str, family, 10.0 * fscale, 500).ceil() + 2.0;
                         let temp_col = if t < 65 {
-                            Rgba::new(1.0, 1.0, 1.0, 0.78)
+                            Rgba::new(1.0, 1.0, 1.0, 0.60)
                         } else {
                             thermal_color(thermal_tone(t), 0.98)
                         };
@@ -7526,8 +8102,8 @@ WidgetAction::SelectSearchTab(tab) => {
                             temp_w,
                             16.0 * s,
                             family,
-                            11.0 * fscale,
-                            700,
+                            10.0 * fscale,
+                            500,
                             temp_col,
                             TextAlign::Right,
                             crisp,
@@ -7646,7 +8222,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     }
                 }
 
-                let by = ry + (row_step - 9.0 * s).max(16.0 * s);
+                let by = ry + bar_dy;
                 r.fill_rounded_rect(
                     bar_x,
                     by,
@@ -7667,17 +8243,16 @@ WidgetAction::SelectSearchTab(tab) => {
                         fill_w,
                         bar_h,
                         bar_h * 0.5,
-                        if bar_pct >= 88 {
-                            Rgba::u8(248, 113, 113, 0.95)
-                        } else {
-                            accent
-                        },
+                        load_bar_color(bar_pct, accent),
                     );
                 }
             };
 
             let cpu = self.stats.cpu_percent.min(100);
-            let cpu_spec = format!("{} {}", self.hardware.cpu_cores, tr.perf_cores);
+            let cpu_spec = match crate::telemetry::cpu_name() {
+                Some(name) => name.to_string(),
+                None => format!("{} {}", self.hardware.cpu_cores, tr.perf_cores),
+            };
             draw_perf_row(0, "CPU", Some(&cpu_spec), Some(cpu), self.stats.cpu_temp_c, cpu);
 
             let ram = self.stats.ram_percent.min(100);
@@ -7693,7 +8268,7 @@ WidgetAction::SelectSearchTab(tab) => {
             draw_perf_row(
                 2,
                 "GPU",
-                None,
+                crate::telemetry::gpu_name(),
                 gpu_pct,
                 self.stats.gpu_temp_c,
                 gpu_pct.unwrap_or(0),
@@ -7910,8 +8485,8 @@ WidgetAction::SelectSearchTab(tab) => {
 
         // Ping-pong horizontal marquee for long song titles & artists so NOTHING EVER gets truncated with "..."!
         // Place title cleanly below the top-right toolbar buttons so it can span the full metadata width.
-        let title_y = (btn_y + btn_sz + 4.0 * s).max(art_y + 26.0);
-        let artist_y = title_y + 20.0;
+        let title_y = cy + Self::media_title_off(s);
+        let artist_y = title_y + MEDIA_ARTIST_DY;
         let title_avail_w = meta_w;
         let title_sz = 14.2 * fscale;
         let title_sig = hash_measure_sig(title, family, title_sz, 700);
@@ -8011,7 +8586,7 @@ WidgetAction::SelectSearchTab(tab) => {
         };
         if show_lyr {
             let stage_x = cx + pad_x;
-            let stage_y = cy + 82.0 * s;
+            let stage_y = cy + Self::lyrics_stage_off(s);
             let stage_w = (cw - pad_x - pad_r).max(80.0);
             let stage_h = self.expanded_lyrics_stage_h(s);
             let panel_tint = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
@@ -8062,7 +8637,9 @@ WidgetAction::SelectSearchTab(tab) => {
                         wrap_lyric_to_block(r, &intro_title, tw, family, cur_sz, 700, lyr_align);
                     self.exp_lyr_prev2 = WrappedBlock::default();
                     self.exp_lyr_prev = WrappedBlock::default();
+                    self.exp_lyr_prev_big = WrappedBlock::default();
                     self.exp_lyr_cur = WrappedBlock::default();
+                    self.exp_lyr_cur_small = WrappedBlock::default();
                     self.exp_lyr_next = WrappedBlock::default();
                 } else {
                     self.exp_lyr_intro = WrappedBlock::default();
@@ -8072,45 +8649,45 @@ WidgetAction::SelectSearchTab(tab) => {
                     self.exp_lyr_prev = wrap_lyric_to_block_with_layout(
                         r, &prev_s, tw, family, cur_sz, 700, sub_sz, 500, lyr_align,
                     );
+                    self.exp_lyr_prev_big =
+                        wrap_lyric_to_block(r, &prev_s, tw, family, cur_sz, 700, lyr_align);
                     self.exp_lyr_cur =
                         wrap_lyric_to_block(r, &cur_s, tw, family, cur_sz, 700, lyr_align);
+                    self.exp_lyr_cur_small = wrap_lyric_to_block_with_layout(
+                        r, &cur_s, tw, family, cur_sz, 700, sub_sz, 500, lyr_align,
+                    );
                     self.exp_lyr_next = wrap_lyric_to_block_with_layout(
                         r, &next_s, tw, family, cur_sz, 700, sub_sz, 500, lyr_align,
                     );
                 }
             }
 
-            let prev2_wraps = self.exp_lyr_prev2.lines.len() > 1;
-            let prev_wraps = self.exp_lyr_prev.lines.len() > 1;
-            let cur_wraps = self.exp_lyr_cur.lines.len() > 1;
-            let next_wraps = self.exp_lyr_next.lines.len() > 1;
-
             let row_h = (16.5 * s * lyr_mul).max(16.5 * s);
             let sub_lh = (sub_sz * 1.26).max(13.5 * s);
             let cur_lh = (cur_sz * 1.26).max(15.0 * s);
-            let prev2_h = if prev2_wraps { sub_lh * 2.0 } else { row_h };
-            let prev_h = if prev_wraps { sub_lh * 2.0 } else { row_h };
-            let active_h = if cur_wraps {
-                cur_lh * 2.0
-            } else {
-                (19.5 * s * lyr_mul).max(19.5 * s)
+            let small_h = |b: &WrappedBlock| if b.lines.len() > 1 { sub_lh * 2.0 } else { row_h };
+            let big_h = |b: &WrappedBlock| {
+                if b.lines.len() > 1 {
+                    cur_lh * 2.0
+                } else {
+                    (19.5 * s * lyr_mul).max(19.5 * s)
+                }
             };
-            let next_h = if next_wraps { sub_lh * 2.0 } else { row_h };
-            let max_gap = ((stage_h - 14.0 * s - (prev_h + active_h + next_h)) * 0.5).max(8.5 * s);
-            let exp_gap = (if prev_wraps || cur_wraps || next_wraps {
-                11.5 * s
-            } else {
-                12.5 * s
-            })
-            .min(max_gap);
-            let total_h = prev_h + active_h + next_h + exp_gap * 2.0;
-            let top_y = stage_y + (stage_h - total_h) * 0.5;
-            let prev_y = top_y;
-            let active_y = prev_y + prev_h + exp_gap;
-            let next_y = active_y + active_h + exp_gap;
+            // Where the rows rested for the previous line, and where they rest for this one.
+            let old_h = [
+                small_h(&self.exp_lyr_prev2),
+                big_h(&self.exp_lyr_prev_big),
+                small_h(&self.exp_lyr_cur_small),
+            ];
+            let new_h = [
+                small_h(&self.exp_lyr_prev),
+                big_h(&self.exp_lyr_cur),
+                small_h(&self.exp_lyr_next),
+            ];
+            let old_c = lyric_row_centers(old_h, stage_y, stage_h, row_h, s);
+            let new_c = lyric_row_centers(new_h, stage_y, stage_h, row_h, s);
             let t = self.lyric_anim.clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - t).powi(3);
-            let shift = row_h * (1.0 - ease);
+            let ease = t * t * (3.0 - 2.0 * t);
 
             r.push_rect_clip(tx, stage_y + 2.0 * s, tw, (stage_h - 4.0 * s).max(1.0));
             if !self.lyric_is_real {
@@ -8128,71 +8705,43 @@ WidgetAction::SelectSearchTab(tab) => {
                     crisp,
                 );
             } else {
-                if t < 0.999 && !self.exp_lyr_prev2.lines.is_empty() {
-                    let a = 0.36 * (1.0 - ease);
-                    if a > 0.02 {
-                        draw_wrapped_block(
-                            r,
-                            &self.exp_lyr_prev2,
-                            tx,
-                            prev_y - prev2_h - exp_gap + shift,
-                            tw,
-                            prev2_h,
-                            family,
-                            500,
-                            Rgba::new(1.0, 1.0, 1.0, a),
-                            lyr_align,
-                            crisp,
-                        );
-                    }
-                }
-                if !self.exp_lyr_prev.lines.is_empty() {
-                    let a = 0.38 + (0.96 - 0.38) * (1.0 - ease);
-                    draw_wrapped_block(
+                let st = LyricRowStyle { x: tx, w: tw, family, align: lyr_align, crisp };
+                let (faint_p, faint_n, full) = (LYRIC_PREV_ALPHA, LYRIC_NEXT_ALPHA, 0.98);
+                let lerp = |a: f32, b: f32| a + (b - a) * ease;
+                if t < 0.999 {
+                    // Every row travels from its old resting place to its new one.
+                    let (p2, n) = (&self.exp_lyr_prev2, &self.exp_lyr_next);
+                    let p2_c = lerp(old_c[0], old_c[0] + new_c[0] - old_c[1]);
+                    draw_lyric_row(r, &st, p2, 500, p2_c, old_h[0], faint_p * (1.0 - ease));
+                    let n_c = lerp(new_c[2] + old_c[2] - new_c[1], new_c[2]);
+                    draw_lyric_row(r, &st, n, 500, n_c, new_h[2], faint_n * ease);
+                    draw_lyric_morph(
                         r,
-                        &self.exp_lyr_prev,
-                        tx,
-                        prev_y + shift,
-                        tw,
-                        prev_h,
-                        family,
-                        500,
-                        Rgba::new(1.0, 1.0, 1.0, a),
-                        lyr_align,
-                        crisp,
+                        &st,
+                        LyricPose { block: &self.exp_lyr_prev_big, weight: 700, cy: old_c[1], h: old_h[1] },
+                        LyricPose { block: &self.exp_lyr_prev, weight: 500, cy: new_c[0], h: new_h[0] },
+                        ease,
+                        lerp(full, faint_p),
                     );
-                }
-                if !self.exp_lyr_cur.lines.is_empty() {
-                    let a = 0.44 + (0.98 - 0.44) * ease;
-                    draw_wrapped_block(
+                    draw_lyric_morph(
                         r,
-                        &self.exp_lyr_cur,
-                        tx,
-                        active_y + shift,
-                        tw,
-                        active_h,
-                        family,
-                        700,
-                        Rgba::new(1.0, 1.0, 1.0, a),
-                        lyr_align,
-                        crisp,
+                        &st,
+                        LyricPose { block: &self.exp_lyr_cur_small, weight: 500, cy: old_c[2], h: old_h[2] },
+                        LyricPose { block: &self.exp_lyr_cur, weight: 700, cy: new_c[1], h: new_h[1] },
+                        ease,
+                        lerp(faint_n, full),
                     );
-                }
-                if !self.exp_lyr_next.lines.is_empty() {
-                    let a = 0.44 * ease;
-                    if a > 0.02 {
+                } else {
+                    let rows = [
+                        (&self.exp_lyr_prev, 500, faint_p),
+                        (&self.exp_lyr_cur, 700, full),
+                        (&self.exp_lyr_next, 500, faint_n),
+                    ];
+                    for (k, (block, weight, a)) in rows.into_iter().enumerate() {
+                        let (y, h) = (new_c[k] - new_h[k] * 0.5, new_h[k]);
+                        let col = Rgba::new(1.0, 1.0, 1.0, a);
                         draw_wrapped_block(
-                            r,
-                            &self.exp_lyr_next,
-                            tx,
-                            next_y + shift,
-                            tw,
-                            next_h,
-                            family,
-                            500,
-                            Rgba::new(1.0, 1.0, 1.0, a),
-                            lyr_align,
-                            crisp,
+                            r, block, tx, y, tw, h, family, weight, col, lyr_align, crisp,
                         );
                     }
                 }
@@ -8287,7 +8836,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     9.5 * fscale,
                     700,
                     if song_off.abs() >= 0.05 {
-                        accent
+                        accent_label(accent)
                     } else {
                         Rgba::new(1.0, 1.0, 1.0, 0.82)
                     },
@@ -8432,7 +8981,7 @@ WidgetAction::SelectSearchTab(tab) => {
         );
 
         // Bottom controls row: Prev, Play/Pause, Next, Shuffle, Repeat, (Spotify Like), EQ, and inline volume
-        let ctrl_y = cy + 131.0 * s + lyrics_extra_h;
+        let ctrl_y = cy + Self::media_ctrl_off(s) + lyrics_extra_h;
         let prev_rect = RectF {
             x: cx + pad_x,
             y: ctrl_y - 15.0,
@@ -8642,32 +9191,18 @@ WidgetAction::SelectSearchTab(tab) => {
                 accent,
             );
         }
-        // Zodiac glass: the sign's glyph + constellation as a small emblem in the stretch the
-        // media controls leave before the volume button. The constellation is the main figure,
-        // so the glyph goes first when room is short (all of shuffle / repeat / like showing).
+        // Zodiac glass: only the sign's small glyph, centred in the stretch the media controls
+        // leave before the volume button. The constellation itself lives in the Studio tiles.
         if let Some((_, z)) = self.config.sign() {
             let gap_l = if viz_shown { viz_x + 16.0 + 8.0 } else { next_btn_x + 4.0 };
-            let gap_r = vol_btn.x - 8.0;
-            let room = gap_r - gap_l;
-            let fade = if self.ctrl_passthrough { 0.42 } else { 1.0 };
+            let room = vol_btn.x - 8.0 - gap_l;
             let gsz = 18.0;
-            let glyph = crate::zodiac::sign(z.id);
-            let (gr, gg, gb) = z.glow;
-            let glow = Rgba::new(gr, gg, gb, 0.92 * fade);
-            if room >= 34.0 {
-                let max_h = 30.0;
-                let with_glyph = room >= gsz + 8.0 + 44.0;
-                let left = if with_glyph { gap_l + gsz + 8.0 } else { gap_l };
-                let con_w = (gap_r - left).min(max_h / z.constellation.aspect);
-                let con_mid = (left + gap_r) * 0.5;
-                draw_constellation(r, z, con_mid, ctrl_y, con_w, max_h, fade);
-                if let (true, Some(sg)) = (with_glyph, glyph) {
-                    // Midway between the visualizer and the constellation's left edge.
-                    let gx = (gap_l - 8.0 + con_mid - con_w * 0.5) * 0.5 - gsz * 0.5;
-                    r.stroke_glyph(sg.id, sg.glyph, gx, ctrl_y - gsz * 0.5, gsz, 1.6, glow);
-                }
-            } else if let (true, Some(sg)) = (room >= gsz, glyph) {
-                r.stroke_glyph(sg.id, sg.glyph, gap_l + (room - gsz) * 0.5, ctrl_y - gsz * 0.5, gsz, 1.6, glow);
+            if let (true, Some(sg)) = (room >= gsz, crate::zodiac::sign(z.id)) {
+                let fade = if self.ctrl_passthrough { 0.42 } else { 1.0 };
+                let (gr, gg, gb) = z.glow;
+                let glow = Rgba::new(gr, gg, gb, 0.92 * fade);
+                let gx = gap_l + (room - gsz) * 0.5;
+                r.stroke_glyph(sg.id, sg.glyph, gx, ctrl_y - gsz * 0.5, gsz, 1.6, glow);
             }
         }
 
@@ -8796,7 +9331,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 crisp,
                 ease,
             );
-            if reveal >= 0.6 {
+            if reveal >= 0.6 && self.page_enabled(ExpandedPanel::Perf) {
                 self.widgets.push(HitItem {
                     rect: RectF {
                         x: cx + pad_x,
@@ -9641,7 +10176,7 @@ WidgetAction::SelectSearchTab(tab) => {
                                 8.8 * fscale,
                                 700,
                                 if item.active {
-                                    accent
+                                    accent_label(accent)
                                 } else {
                                     Rgba::new(1.0, 1.0, 1.0, 0.50)
                                 },
@@ -9921,7 +10456,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 10.5 * fscale,
                 if active { 700 } else { 600 },
                 if active {
-                    accent
+                    accent_label(accent)
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.78)
                 },
@@ -10235,7 +10770,7 @@ WidgetAction::SelectSearchTab(tab) => {
                     if card.y + card.h > view_y && card.y < view_y + view_h {
                         self.widgets.push(HitItem {
                             rect: card,
-                            action: WidgetAction::JumpToSetting(hit.tab, hit.scroll_y),
+                            action: WidgetAction::JumpToSetting(hit.tab, hit.scroll_y, hit.title),
                         });
                     }
                     y += rh + 6.0;
@@ -10527,7 +11062,7 @@ WidgetAction::SelectSearchTab(tab) => {
                         12.0 * fscale,
                         if active { 700 } else { 600 },
                         if active {
-                            accent
+                            accent_label(accent)
                         } else {
                             Rgba::new(1.0, 1.0, 1.0, 0.90)
                         },
@@ -10803,7 +11338,10 @@ WidgetAction::SelectSearchTab(tab) => {
             }
 
             StudioTab::Island => {
-                // Spotify Login (OAuth PKCE) — pinned at the very top of Island Behavior
+                y = self.draw_pages_card(
+                    r, inner_x, y, row_w, view_y, view_h, accent, family, fscale, base_w, crisp,
+                );
+                // Spotify Login (OAuth PKCE) — pinned near the top of Island Behavior
                 {
                     let card_h = 122.0;
                     if y + card_h > view_y && y < view_y + view_h {
@@ -10926,7 +11464,7 @@ WidgetAction::SelectSearchTab(tab) => {
                             11.0 * fscale,
                             600,
                             if copied_active {
-                                accent
+                                accent_label(accent)
                             } else {
                                 Rgba::new(1.0, 1.0, 1.0, 0.92)
                             },
@@ -11003,7 +11541,7 @@ WidgetAction::SelectSearchTab(tab) => {
                             11.0 * fscale,
                             600,
                             if self.spotify_connected {
-                                accent
+                                accent_label(accent)
                             } else {
                                 Rgba::new(1.0, 1.0, 1.0, 0.94)
                             },
@@ -11790,25 +12328,6 @@ WidgetAction::SelectSearchTab(tab) => {
                     crisp,
                 );
 
-                let cc_en = self.config.show_control_center;
-                y = self.draw_toggle_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.control_center_toggle_title,
-                    tr.control_center_toggle_sub,
-                    cc_en,
-                    WidgetAction::ToggleControlCenterEnabled,
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
                 let tb_bell = self.config.toolbar_show_bell;
                 let tb_pin = self.config.toolbar_show_pin;
                 let tb_lock = self.config.toolbar_show_lock;
@@ -12021,6 +12540,30 @@ WidgetAction::SelectSearchTab(tab) => {
                     base_w,
                     crisp,
                 );
+                if cfg!(target_os = "windows") {
+                    let sub = if self.admin_startup_busy {
+                        tr.admin_startup_busy
+                    } else {
+                        tr.admin_startup_sub
+                    };
+                    y = self.draw_toggle_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.admin_startup_title,
+                        sub,
+                        self.admin_startup,
+                        WidgetAction::ToggleAdminStartup,
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
 
                 // Reset row
                 let rrow_h = 46.0;
@@ -12095,8 +12638,22 @@ WidgetAction::SelectSearchTab(tab) => {
         if self.scroll_y > self.max_scroll {
             self.scroll_y = self.max_scroll;
         }
+        // The catalog position is only a guess, since some rows come and go with other settings.
+        if let Some((_, Some(row_y))) = self.jump_row.take() {
+            self.scroll_y = (row_y - start_y).clamp(0.0, self.max_scroll);
+            self.redraw = true;
+        }
 
         r.pop_rect_clip();
+    }
+
+    /// Remembers where the row a search jumped to is.
+    fn note_row(&mut self, title: &str, y: f32) {
+        if let Some((want, at @ None)) = &mut self.jump_row {
+            if *want == title {
+                *at = Some(y);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12121,6 +12678,7 @@ WidgetAction::SelectSearchTab(tab) => {
         base_w: u16,
         crisp: bool,
     ) -> f32 {
+        self.note_row(title, y);
         let h = 48.0;
         if y + h <= view_y || y >= view_y + view_h {
             return y + h + 8.0;
@@ -12195,7 +12753,7 @@ WidgetAction::SelectSearchTab(tab) => {
             11.0 * fscale,
             if is_auto { 700 } else { 600 },
             if is_auto {
-                accent
+                accent_label(accent)
             } else {
                 Rgba::new(1.0, 1.0, 1.0, 0.80)
             },
@@ -12248,6 +12806,7 @@ WidgetAction::SelectSearchTab(tab) => {
         crisp: bool,
     ) -> f32 {
         let tr = i18n::tr(lang);
+        self.note_row(i18n::tr(Lang::from_code(&self.config.language)).zodiac_title, y);
         let h = 48.0;
         let row = RectF { x, y, w, h };
         let hov = row.contains(self.mouse_x, self.mouse_y);
@@ -12551,6 +13110,7 @@ WidgetAction::SelectSearchTab(tab) => {
         base_w: u16,
         crisp: bool,
     ) -> f32 {
+        self.note_row(title, y);
         let h = 48.0;
         if y + h <= view_y || y >= view_y + view_h {
             return y + h + 8.0;
@@ -12638,7 +13198,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 11.0 * fscale,
                 if *active { 700 } else { 600 },
                 if *active {
-                    accent
+                    accent_label(accent)
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.82)
                 },
@@ -12765,7 +13325,7 @@ WidgetAction::SelectSearchTab(tab) => {
                 11.5 * fscale,
                 if active { 700 } else { 600 },
                 if active {
-                    accent
+                    accent_label(accent)
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.86)
                 },
@@ -12807,6 +13367,7 @@ WidgetAction::SelectSearchTab(tab) => {
         base_w: u16,
         crisp: bool,
     ) -> f32 {
+        self.note_row(title, y);
         let h = 48.0;
         if y + h <= view_y || y >= view_y + view_h {
             return y + h + 8.0;
@@ -12879,6 +13440,84 @@ WidgetAction::SelectSearchTab(tab) => {
         y + h + 8.0
     }
 
+    /// Settings card with one switch per expanded page.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pages_card(
+        &mut self,
+        r: &mut NativeRenderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        view_y: f32,
+        view_h: f32,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        base_w: u16,
+        crisp: bool,
+    ) -> f32 {
+        let tr = i18n::tr(Lang::from_code(&self.config.language));
+        self.note_row(tr.pages_title, y);
+        const ROW: f32 = 34.0;
+        let h = 44.0 + 4.0 * ROW + 6.0;
+        if y + h <= view_y || y >= view_y + view_h {
+            return y + h + 8.0;
+        }
+        let white = |a: f32| Rgba::new(1.0, 1.0, 1.0, a);
+        r.fill_rounded_rect(x, y, w, h, 14.0, white(0.08));
+        for (t, dy, size, weight, a) in
+            [(tr.pages_title, 7.0, 12.0, 600, 0.96), (tr.pages_sub, 24.0, 11.0, base_w, 0.65)]
+        {
+            r.draw_text(
+                t, x + 12.0, y + dy, w - 24.0, 17.0, family, size * fscale, weight, white(a),
+                TextAlign::Left, crisp,
+            );
+        }
+        let half = (w - 20.0 - 6.0) * 0.5;
+        // The main page gets a row of its own, the others go in pairs.
+        let cells = [
+            (tr.page_media, ExpandedPanel::Media, 0, 0),
+            (tr.page_cc, ExpandedPanel::ControlCenter, 1, 0),
+            (tr.page_mixer, ExpandedPanel::Mixer, 1, 1),
+            (tr.page_widgets, ExpandedPanel::Widgets, 2, 0),
+            (tr.page_focus, ExpandedPanel::Focus, 2, 1),
+            (tr.page_shelf, ExpandedPanel::Shelf, 3, 0),
+            (tr.page_perf, ExpandedPanel::Perf, 3, 1),
+        ];
+        for (label, page, row, col) in cells {
+            let main = page == ExpandedPanel::Media;
+            let cell = RectF {
+                x: x + 10.0 + col as f32 * (half + 6.0),
+                y: y + 44.0 + row as f32 * ROW,
+                w: if main { w - 20.0 } else { half },
+                h: ROW - 5.0,
+            };
+            let on = self.page_enabled(page);
+            let hov = !main && cell.contains(self.mouse_x, self.mouse_y);
+            r.fill_rounded_rect(cell.x, cell.y, cell.w, cell.h, 9.0, white(if hov { 0.13 } else { 0.06 }));
+            r.draw_text(
+                label, cell.x + 10.0, cell.y, cell.w - 60.0, cell.h, family, 11.5 * fscale, 600,
+                white(if on { 0.96 } else { 0.58 }), TextAlign::Left, crisp,
+            );
+            if main {
+                r.draw_text(
+                    tr.page_always_on, cell.x + cell.w - 130.0, cell.y, 120.0, cell.h, family,
+                    11.0 * fscale, 600, white(0.58), TextAlign::Right, crisp,
+                );
+                continue;
+            }
+            let (sw, sh) = (32.0, 18.0);
+            let (sx, sy) = (cell.x + cell.w - sw - 9.0, cell.y + (cell.h - sh) * 0.5);
+            r.fill_rounded_rect(sx, sy, sw, sh, sh * 0.5, if on { accent } else { white(0.22) });
+            let knob = if on { sx + sw - sh * 0.5 } else { sx + sh * 0.5 };
+            r.fill_circle(knob, sy + sh * 0.5, 6.8, white(0.98));
+            if cell.y + cell.h > view_y && cell.y < view_y + view_h {
+                self.widgets.push(HitItem { rect: cell, action: WidgetAction::TogglePage(page) });
+            }
+        }
+        y + h + 8.0
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_toggle_row(
         &mut self,
@@ -12898,6 +13537,7 @@ WidgetAction::SelectSearchTab(tab) => {
         base_w: u16,
         crisp: bool,
     ) -> f32 {
+        self.note_row(title, y);
         let h = 48.0;
         if y + h <= view_y || y >= view_y + view_h {
             return y + h + 8.0;
@@ -13430,76 +14070,29 @@ fn draw_weather_icon(
     r: &NativeRenderer,
     cx: f32,
     cy: f32,
-    icon: crate::widgets::WeatherIcon,
+    size: f32,
+    wmo_code: u16,
     is_day: bool,
-    accent: Rgba,
 ) {
-    use crate::widgets::WeatherIcon;
-    let sun = Rgba::u8(251, 191, 36, 0.96);
-    let moon = Rgba::u8(203, 213, 225, 0.92);
-    let cloud = Rgba::new(0.95, 0.97, 1.0, 0.90);
-    let drop_c = Rgba::new(accent.r, accent.g, accent.b, 0.95);
-    match icon {
-        WeatherIcon::Clear => {
-            if is_day {
-                r.fill_circle(cx, cy, 6.5, sun);
-                for i in 0..8 {
-                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                    r.draw_line(
-                        cx + a.cos() * 8.5,
-                        cy + a.sin() * 8.5,
-                        cx + a.cos() * 11.5,
-                        cy + a.sin() * 11.5,
-                        1.5,
-                        sun,
-                    );
-                }
-            } else {
-                r.fill_circle(cx, cy, 7.2, moon);
-                r.fill_circle(cx + 3.2, cy - 2.2, 5.6, Rgba::new(0.08, 0.10, 0.15, 0.95));
-            }
-        }
-        WeatherIcon::PartlyCloudy => {
-            r.fill_circle(cx - 4.0, cy - 4.0, 5.2, if is_day { sun } else { moon });
-            r.fill_circle(cx + 1.5, cy + 1.0, 5.2, cloud);
-            r.fill_circle(cx - 4.0, cy + 2.5, 4.0, cloud);
-            r.fill_rounded_rect(cx - 8.0, cy + 1.0, 15.0, 5.5, 2.75, cloud);
-        }
-        WeatherIcon::Cloudy | WeatherIcon::Fog => {
-            r.fill_circle(cx - 2.0, cy - 1.5, 5.5, cloud);
-            r.fill_circle(cx + 4.0, cy + 0.5, 4.5, cloud);
-            r.fill_rounded_rect(cx - 8.5, cy - 0.5, 17.5, 6.2, 3.1, cloud);
-            if matches!(icon, WeatherIcon::Fog) {
-                r.draw_line(cx - 7.5, cy + 8.5, cx + 7.5, cy + 8.5, 1.4, cloud.with_alpha(0.65));
-            }
-        }
-        WeatherIcon::Drizzle | WeatherIcon::Rain => {
-            r.fill_circle(cx - 2.0, cy - 3.5, 5.0, cloud);
-            r.fill_circle(cx + 3.5, cy - 1.5, 4.2, cloud);
-            r.fill_rounded_rect(cx - 8.0, cy - 2.5, 16.5, 5.5, 2.75, cloud);
-            let n = if matches!(icon, WeatherIcon::Rain) { 3 } else { 2 };
-            for i in 0..n {
-                let dx = cx - 4.5 + i as f32 * 4.5;
-                r.draw_line(dx, cy + 5.0, dx - 1.5, cy + 10.0, 1.6, drop_c);
-            }
-        }
-        WeatherIcon::Snow => {
-            r.fill_circle(cx - 2.0, cy - 3.5, 5.0, cloud);
-            r.fill_circle(cx + 3.5, cy - 1.5, 4.2, cloud);
-            r.fill_rounded_rect(cx - 8.0, cy - 2.5, 16.5, 5.5, 2.75, cloud);
-            for i in 0..3 {
-                let dx = cx - 5.0 + i as f32 * 5.0;
-                r.fill_circle(dx, cy + 7.5 + (i % 2) as f32 * 2.0, 1.5, Rgba::new(1.0, 1.0, 1.0, 0.92));
-            }
-        }
-        WeatherIcon::Storm => {
-            r.fill_circle(cx - 2.0, cy - 3.5, 5.0, cloud);
-            r.fill_circle(cx + 3.5, cy - 1.5, 4.2, cloud);
-            r.fill_rounded_rect(cx - 8.0, cy - 2.5, 16.5, 5.5, 2.75, cloud);
-            r.draw_line(cx + 1.0, cy + 3.5, cx - 2.0, cy + 7.5, 1.8, sun);
-            r.draw_line(cx - 2.0, cy + 7.5, cx + 1.5, cy + 7.5, 1.8, sun);
-            r.draw_line(cx + 1.5, cy + 7.5, cx - 1.0, cy + 11.5, 1.8, sun);
-        }
+    use crate::widgets::WeatherIcon as W;
+    let sun = Rgba::u8(255, 200, 60, 1.0);
+    let moon = Rgba::u8(214, 224, 255, 1.0);
+    let cloud = Rgba::new(1.0, 1.0, 1.0, 0.94);
+    let rain = Rgba::u8(125, 190, 255, 1.0);
+    let layers: &[(cc_icon::Icon, Rgba)] = match crate::widgets::weather_icon_for_wmo(wmo_code) {
+        W::Clear if is_day => &[(wx_icon::SUN, sun)],
+        W::Clear => &[(wx_icon::MOON, moon)],
+        W::PartlyCloudy if is_day => &[(wx_icon::SUN_BEHIND, sun), (wx_icon::CLOUD_SMALL, cloud)],
+        W::PartlyCloudy => &[(wx_icon::MOON_BEHIND, moon), (wx_icon::CLOUD_SMALL, cloud)],
+        W::Cloudy => &[(wx_icon::CLOUD, cloud)],
+        W::Fog => &[(wx_icon::CLOUD_OPEN, cloud), (wx_icon::FOG, cloud.with_alpha(0.62))],
+        W::Drizzle => &[(wx_icon::CLOUD_OPEN, cloud), (wx_icon::DRIZZLE, rain)],
+        W::Rain => &[(wx_icon::CLOUD_OPEN, cloud), (wx_icon::RAIN, rain)],
+        W::Snow => &[(wx_icon::CLOUD_OPEN, cloud), (wx_icon::SNOW, moon)],
+        W::Storm => &[(wx_icon::CLOUD_OPEN, cloud), (wx_icon::BOLT, sun)],
+    };
+    for (icon, col) in layers {
+        draw_cc_icon(r, *icon, cx, cy, size, *col);
     }
 }
 
@@ -13569,40 +14162,186 @@ fn draw_control_center_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.fill_circle(cx + 2.0, cy + 2.8, 2.0, color);
 }
 
-fn draw_wifi_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
-    r.fill_circle(cx, cy + 4.2, 1.4, color);
-    r.draw_line(cx - 2.8, cy + 1.5, cx, cy - 0.5, 1.4, color);
-    r.draw_line(cx, cy - 0.5, cx + 2.8, cy + 1.5, 1.4, color);
-    r.draw_line(cx - 5.2, cy - 1.2, cx, cy - 4.2, 1.4, color);
-    r.draw_line(cx, cy - 4.2, cx + 5.2, cy - 1.2, 1.4, color);
+/// Control Center icons: one set on the same 24 x 24 grid, drawn as outlines of one thickness.
+mod cc_icon {
+    use crate::zodiac::G::{self, C, L, M, O};
+
+    pub type Icon = (&'static str, &'static [G]);
+
+    pub const WIFI: Icon = (
+        "cc-wifi",
+        &[
+            M(2.1, 9.1),
+            C(7.57, 3.63, 16.43, 3.63, 21.9, 9.1),
+            M(5.42, 12.42),
+            C(9.05, 8.79, 14.95, 8.79, 18.58, 12.42),
+            M(8.75, 15.75),
+            C(10.55, 13.95, 13.45, 13.95, 15.25, 15.75),
+            O(12.0, 19.0, 0.5),
+        ],
+    );
+    pub const BLUETOOTH: Icon = (
+        "cc-bluetooth",
+        &[M(7.0, 7.0), L(17.0, 17.0), L(12.0, 21.5), L(12.0, 2.5), L(17.0, 7.0), L(7.0, 17.0)],
+    );
+    /// A nearly empty battery.
+    pub const POWER_SAVER: Icon = (
+        "cc-power-saver",
+        &[
+            M(4.5, 7.0),
+            L(16.5, 7.0),
+            C(17.88, 7.0, 19.0, 8.12, 19.0, 9.5),
+            L(19.0, 14.5),
+            C(19.0, 15.88, 17.88, 17.0, 16.5, 17.0),
+            L(4.5, 17.0),
+            C(3.12, 17.0, 2.0, 15.88, 2.0, 14.5),
+            L(2.0, 9.5),
+            C(2.0, 8.12, 3.12, 7.0, 4.5, 7.0),
+            M(22.3, 10.6),
+            L(22.3, 13.4),
+            M(6.2, 10.6),
+            L(6.2, 13.4),
+        ],
+    );
+    pub const LOCK: Icon = (
+        "cc-lock",
+        &[
+            M(7.0, 11.0),
+            L(17.0, 11.0),
+            C(18.38, 11.0, 19.5, 12.12, 19.5, 13.5),
+            L(19.5, 18.5),
+            C(19.5, 19.88, 18.38, 21.0, 17.0, 21.0),
+            L(7.0, 21.0),
+            C(5.62, 21.0, 4.5, 19.88, 4.5, 18.5),
+            L(4.5, 13.5),
+            C(4.5, 12.12, 5.62, 11.0, 7.0, 11.0),
+            M(8.0, 11.0),
+            L(8.0, 7.0),
+            C(8.0, 4.79, 9.79, 3.0, 12.0, 3.0),
+            C(14.21, 3.0, 16.0, 4.79, 16.0, 7.0),
+            L(16.0, 11.0),
+        ],
+    );
+    pub const SUN: Icon = (
+        "cc-sun",
+        &[
+            O(12.0, 12.0, 4.0),
+            M(12.0, 2.5),
+            L(12.0, 4.5),
+            M(12.0, 19.5),
+            L(12.0, 21.5),
+            M(2.5, 12.0),
+            L(4.5, 12.0),
+            M(19.5, 12.0),
+            L(21.5, 12.0),
+            M(5.3, 5.3),
+            L(6.7, 6.7),
+            M(17.3, 17.3),
+            L(18.7, 18.7),
+            M(5.3, 18.7),
+            L(6.7, 17.3),
+            M(17.3, 6.7),
+            L(18.7, 5.3),
+        ],
+    );
 }
 
-fn draw_bluetooth_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
-    r.draw_line(cx, cy - 5.5, cx, cy + 5.5, 1.45, color);
-    r.draw_line(cx, cy - 5.5, cx + 3.4, cy - 2.5, 1.45, color);
-    r.draw_line(cx + 3.4, cy - 2.5, cx - 3.2, cy + 2.6, 1.45, color);
-    r.draw_line(cx, cy + 5.5, cx + 3.4, cy + 2.5, 1.45, color);
-    r.draw_line(cx + 3.4, cy + 2.5, cx - 3.2, cy - 2.6, 1.45, color);
+/// Weather icons on the same 24-unit grid as `cc_icon`, in layers so each can have its colour.
+/// Shapes after Lucide (https://lucide.dev), ISC License, (c) Lucide Contributors.
+#[rustfmt::skip]
+mod wx_icon {
+    use super::cc_icon::Icon;
+    use crate::zodiac::G::{C, L, M, O};
+
+    pub const SUN: Icon = ("wx-sun", &[
+        O(12.0, 12.0, 4.0),
+        M(12.0, 2.0), L(12.0, 4.0), M(12.0, 20.0), L(12.0, 22.0),
+        M(2.0, 12.0), L(4.0, 12.0), M(20.0, 12.0), L(22.0, 12.0),
+        M(4.93, 4.93), L(6.34, 6.34), M(17.66, 17.66), L(19.07, 19.07),
+        M(4.93, 19.07), L(6.34, 17.66), M(17.66, 6.34), L(19.07, 4.93),
+    ]);
+    pub const MOON: Icon = ("wx-moon", &[
+        M(12.0, 3.0), C(9.515, 5.485, 9.515, 9.515, 12.0, 12.0),
+        C(14.485, 14.485, 18.515, 14.485, 21.0, 12.0),
+        C(21.0, 16.971, 16.971, 21.0, 12.0, 21.0),
+        C(7.029, 21.0, 3.0, 16.971, 3.0, 12.0), C(3.0, 7.029, 7.029, 3.0, 12.0, 3.0),
+    ]);
+    pub const SUN_BEHIND: Icon = ("wx-sun-behind", &[
+        M(12.0, 2.0), L(12.0, 4.0), M(4.93, 4.93), L(6.34, 6.34),
+        M(20.0, 12.0), L(22.0, 12.0), M(19.07, 4.93), L(17.66, 6.34),
+        M(15.947, 12.65), C(16.198, 11.129, 15.554, 9.601, 14.289, 8.719),
+        C(13.024, 7.837, 11.363, 7.76, 10.022, 8.522),
+    ]);
+    pub const MOON_BEHIND: Icon = ("wx-moon-behind", &[
+        M(10.1, 9.0), C(10.593, 6.119, 13.077, 4.0, 16.0, 4.0),
+        C(14.343, 5.657, 14.343, 8.343, 16.0, 10.0),
+        C(17.657, 11.657, 20.343, 11.657, 22.0, 10.0),
+        C(22.0, 12.144, 20.857, 14.125, 19.0, 15.197),
+    ]);
+    pub const CLOUD_SMALL: Icon = ("wx-cloud-small", &[
+        M(7.0, 22.0), C(4.239, 22.0, 2.0, 19.761, 2.0, 17.0),
+        C(2.0, 14.239, 4.239, 12.0, 7.0, 12.0), C(9.374, 12.0, 11.425, 13.674, 11.9, 16.0),
+        L(13.0, 16.0), C(14.657, 16.0, 16.0, 17.343, 16.0, 19.0),
+        C(16.0, 20.657, 14.657, 22.0, 13.0, 22.0), L(7.0, 22.0),
+    ]);
+    pub const CLOUD: Icon = ("wx-cloud", &[
+        M(9.0, 19.0), C(5.134, 19.0, 2.0, 15.866, 2.0, 12.0),
+        C(2.0, 8.134, 5.134, 5.0, 9.0, 5.0), C(12.096, 5.0, 14.823, 7.034, 15.71, 10.0),
+        L(17.5, 10.0), C(19.985, 10.0, 22.0, 12.015, 22.0, 14.5),
+        C(22.0, 16.985, 19.985, 19.0, 17.5, 19.0), L(9.0, 19.0),
+    ]);
+    /// Open at the bottom, for whatever falls out of it.
+    pub const CLOUD_OPEN: Icon = ("wx-cloud-open", &[
+        M(4.0, 14.899), C(2.719, 13.591, 2.0, 11.831, 2.0, 10.0),
+        C(2.0, 6.134, 5.134, 3.0, 9.0, 3.0), C(12.096, 3.0, 14.823, 5.034, 15.71, 8.0),
+        L(17.5, 8.0), C(19.985, 8.0, 22.0, 10.015, 22.0, 12.5),
+        C(22.0, 14.002, 21.248, 15.407, 20.0, 16.242),
+    ]);
+    pub const RAIN: Icon = ("wx-rain", &[
+        M(8.0, 14.0), L(8.0, 20.0), M(12.0, 16.0), L(12.0, 22.0), M(16.0, 14.0), L(16.0, 20.0),
+    ]);
+    pub const DRIZZLE: Icon = ("wx-drizzle", &[
+        M(8.0, 14.0), L(8.0, 15.0), M(8.0, 19.0), L(8.0, 20.0),
+        M(12.0, 16.0), L(12.0, 17.0), M(12.0, 21.0), L(12.0, 22.0),
+        M(16.0, 14.0), L(16.0, 15.0), M(16.0, 19.0), L(16.0, 20.0),
+    ]);
+    pub const SNOW: Icon = ("wx-snow", &[
+        O(8.0, 15.0, 0.4), O(8.0, 19.5, 0.4), O(12.0, 17.0, 0.4),
+        O(12.0, 21.5, 0.4), O(16.0, 15.0, 0.4), O(16.0, 19.5, 0.4),
+    ]);
+    pub const BOLT: Icon =
+        ("wx-bolt", &[M(13.0, 12.0), L(10.0, 17.0), L(14.0, 17.0), L(11.0, 22.0)]);
+    pub const FOG: Icon = ("wx-fog", &[M(7.0, 17.0), L(16.0, 17.0), M(9.0, 21.0), L(17.0, 21.0)]);
+    pub const DROP: Icon = ("wx-drop", &[
+        M(12.0, 22.0), C(15.866, 22.0, 19.0, 18.866, 19.0, 15.0),
+        C(19.0, 13.0, 18.0, 11.1, 16.0, 9.5), C(14.0, 7.9, 12.5, 5.5, 12.0, 3.0),
+        C(11.5, 5.5, 10.0, 7.9, 8.0, 9.5), C(6.0, 11.1, 5.0, 13.0, 5.0, 15.0),
+        C(5.0, 18.866, 8.134, 22.0, 12.0, 22.0),
+    ]);
+    pub const WIND: Icon = ("wx-wind", &[
+        M(17.732, 7.732), C(18.169, 7.231, 18.837, 7.0, 19.5, 7.0),
+        C(20.881, 7.0, 22.0, 8.119, 22.0, 9.5), C(22.0, 10.881, 20.881, 12.0, 19.5, 12.0),
+        L(2.0, 12.0),
+        M(9.586, 4.586), C(9.961, 4.211, 10.47, 4.0, 11.0, 4.0),
+        C(12.105, 4.0, 13.0, 4.895, 13.0, 6.0), C(13.0, 7.105, 12.105, 8.0, 11.0, 8.0),
+        L(2.0, 8.0),
+        M(12.586, 19.414), C(12.961, 19.789, 13.47, 20.0, 14.0, 20.0),
+        C(15.105, 20.0, 16.0, 19.105, 16.0, 18.0), C(16.0, 16.895, 15.105, 16.0, 14.0, 16.0),
+        L(2.0, 16.0),
+    ]);
 }
 
-fn draw_power_saver_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
-    r.draw_line(cx + 1.2, cy - 5.5, cx - 2.6, cy + 0.5, 1.6, color);
-    r.draw_line(cx - 2.6, cy + 0.5, cx + 1.8, cy + 0.5, 1.6, color);
-    r.draw_line(cx + 1.8, cy + 0.5, cx - 1.2, cy + 5.5, 1.6, color);
+fn draw_cc_icon(r: &NativeRenderer, icon: cc_icon::Icon, cx: f32, cy: f32, size: f32, col: Rgba) {
+    let (key, glyph) = icon;
+    r.stroke_glyph(key, glyph, cx - size * 0.5, cy - size * 0.5, size, size * 0.105, col);
 }
 
-fn draw_sun_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
-    r.fill_circle(cx, cy, 3.2, color);
-    for i in 0..8 {
-        let a = i as f32 * std::f32::consts::FRAC_PI_4;
-        r.draw_line(
-            cx + a.cos() * 4.7,
-            cy + a.sin() * 4.7,
-            cx + a.cos() * 6.4,
-            cy + a.sin() * 6.4,
-            1.35,
-            color,
-        );
+/// White, or near-black when the accent itself is too light to carry white.
+fn on_accent(accent: Rgba) -> Rgba {
+    if 0.299 * accent.r + 0.587 * accent.g + 0.114 * accent.b > 0.68 {
+        Rgba::new(0.06, 0.06, 0.08, 0.95)
+    } else {
+        Rgba::new(1.0, 1.0, 1.0, 0.98)
     }
 }
 
@@ -13613,6 +14352,17 @@ pub(crate) fn thermal_tone(temp_c: i16) -> TelemetryTone {
         TelemetryTone::Warm
     } else {
         TelemetryTone::Normal
+    }
+}
+
+/// Performance bar colour: accent, then amber, then red as the load climbs.
+fn load_bar_color(pct: u8, accent: Rgba) -> Rgba {
+    if pct >= LOAD_HOT_PCT {
+        Rgba::u8(248, 113, 113, 0.95)
+    } else if pct >= LOAD_WARM_PCT {
+        Rgba::u8(251, 191, 36, 0.95)
+    } else {
+        accent
     }
 }
 
@@ -14103,6 +14853,33 @@ fn split_balanced_two_lines(text: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// Accent tint for labels on an active glass pill, mixed toward white just enough to stay readable
+/// (about 4.5:1) on the mid-gray pill fill, where dark accents such as purple reach only 2:1.
+fn accent_label(accent: Rgba) -> Rgba {
+    const MIN_LUMINANCE: f32 = 0.71;
+    let lin = |c: f32| {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let mut c = accent;
+    for step in 0..=20 {
+        let t = step as f32 / 20.0;
+        c = Rgba::new(
+            accent.r + (1.0 - accent.r) * t,
+            accent.g + (1.0 - accent.g) * t,
+            accent.b + (1.0 - accent.b) * t,
+            accent.a,
+        );
+        if 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b) >= MIN_LUMINANCE {
+            break;
+        }
+    }
+    c
+}
+
 /// Zero-allocation Spotify-style balanced 3-line split at natural word/comma/parenthesis boundaries
 /// for extra-long sentences (e.g. > 2 lines at column width) so pill width stays sleek without wide side gaps!
 fn split_balanced_three_lines(text: &str) -> Option<(&str, &str, &str)> {
@@ -14465,6 +15242,132 @@ fn score_wrap_lyric_dp_with_space(
         lines,
         widths,
         fit_sz,
+    }
+}
+
+/// Vertical centres of the previous / active / next lyric rows, centred as a group in the stage.
+fn lyric_row_centers(h: [f32; 3], stage_y: f32, stage_h: f32, row_h: f32, s: f32) -> [f32; 3] {
+    let sum = h[0] + h[1] + h[2];
+    let max_gap = ((stage_h - 14.0 * s - sum) * 0.5).max(8.5 * s);
+    // One-line rows are exactly `row_h` / 1.18 * `row_h` tall; anything taller has wrapped.
+    let wraps = h[0] > row_h + 0.1 || h[2] > row_h + 0.1 || h[1] > row_h * 1.25;
+    let gap = (if wraps { 11.5 * s } else { 12.5 * s }).min(max_gap);
+    let top = stage_y + (stage_h - sum - gap * 2.0) * 0.5;
+    [
+        top + h[0] * 0.5,
+        top + h[0] + gap + h[1] * 0.5,
+        top + h[0] + h[1] + gap * 2.0 + h[2] * 0.5,
+    ]
+}
+
+struct LyricRowStyle<'a> {
+    x: f32,
+    w: f32,
+    family: &'a str,
+    align: TextAlign,
+    crisp: bool,
+}
+
+/// One end of a lyric row's transition: how it is set and where it rests.
+struct LyricPose<'a> {
+    block: &'a WrappedBlock,
+    weight: u16,
+    cy: f32,
+    h: f32,
+}
+
+/// `(centre, box height)` of line `i`, on the same whole-pixel row `draw_wrapped_block` rests on,
+/// so a transition ends exactly where the still text is drawn.
+fn lyric_line_box(block: &WrappedBlock, i: usize, cy: f32, h: f32) -> (f32, f32) {
+    let n = block.lines.len();
+    let (top, box_h) = if n == 1 {
+        (cy - h * 0.5, h)
+    } else {
+        let line_h = (block.fit_sz * 1.26).max(13.5);
+        let first = cy - line_h * n as f32 * 0.5;
+        (first + line_h * i as f32 - 2.0, line_h + 4.0)
+    };
+    (top.round() + box_h * 0.5, box_h)
+}
+
+/// Draws a lyric row in motion at a fixed size, centred on `cy`.
+fn draw_lyric_row(
+    r: &mut NativeRenderer,
+    st: &LyricRowStyle,
+    block: &WrappedBlock,
+    weight: u16,
+    cy: f32,
+    h: f32,
+    alpha: f32,
+) {
+    let line_h = (block.fit_sz * 1.26).max(13.5);
+    let n = block.lines.len();
+    for (i, &lw) in block.widths.iter().enumerate() {
+        let c = cy + line_h * (i as f32 - (n as f32 - 1.0) * 0.5);
+        let box_h = if n == 1 { h } else { line_h + 4.0 };
+        draw_lyric_line(r, st, block, i, weight, c, box_h, alpha, lw);
+    }
+}
+
+/// Draws line `i` of a block centred on `cy`, scaled so that it is `width` wide.
+#[allow(clippy::too_many_arguments)]
+fn draw_lyric_line(
+    r: &mut NativeRenderer,
+    st: &LyricRowStyle,
+    block: &WrappedBlock,
+    i: usize,
+    weight: u16,
+    cy: f32,
+    box_h: f32,
+    alpha: f32,
+    width: f32,
+) {
+    if alpha <= 0.01 {
+        return;
+    }
+    let lw = block.widths[i].max(1.0);
+    let box_w = st.w.max(lw + 16.0);
+    let x = match st.align {
+        TextAlign::Left => st.x,
+        TextAlign::Right => st.x + st.w - box_w,
+        TextAlign::Center => st.x - (box_w - st.w) * 0.5,
+    };
+    r.draw_text_moving(
+        &block.lines[i],
+        x.round(),
+        cy - box_h * 0.5,
+        box_w,
+        box_h,
+        st.family,
+        block.fit_sz,
+        weight,
+        Rgba::new(1.0, 1.0, 1.0, alpha),
+        st.align,
+        st.crisp,
+        width / lw,
+    );
+}
+
+/// Moves a lyric row between two poses, blending position, size, weight and opacity together.
+fn draw_lyric_morph(
+    r: &mut NativeRenderer,
+    st: &LyricRowStyle,
+    from: LyricPose,
+    to: LyricPose,
+    ease: f32,
+    alpha: f32,
+) {
+    // Fading both layers linearly would dim the text midway; this keeps their sum at `alpha`.
+    let a_to = alpha * ease;
+    let a_from = (alpha - a_to) / (1.0 - a_to).max(0.01);
+    for i in 0..to.block.lines.len().min(from.block.lines.len()) {
+        let (c0, h0) = lyric_line_box(from.block, i, from.cy, from.h);
+        let (c1, h1) = lyric_line_box(to.block, i, to.cy, to.h);
+        let c = c0 + (c1 - c0) * ease;
+        let (w0, w1) = (from.block.widths[i], to.block.widths[i]);
+        let width = w0 + (w1 - w0) * ease;
+        draw_lyric_line(r, st, from.block, i, from.weight, c, h0, a_from, width);
+        draw_lyric_line(r, st, to.block, i, to.weight, c, h1, a_to, width);
     }
 }
 
@@ -14953,7 +15856,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "dock_position",
         tab: StudioTab::Island,
-        scroll_y: 0.0,
+        scroll_y: 194.0,
         title: |t| t.align_title,
         subtitle: |t| t.align_sub,
         keywords: "position dock align taskbar top left right center vi tri",
@@ -14961,7 +15864,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "hover_open",
         tab: StudioTab::Island,
-        scroll_y: 56.0,
+        scroll_y: 250.0,
         title: |t| t.hover_open_title,
         subtitle: |t| t.hover_open_sub,
         keywords: "hover open expand re chuot tu mo",
@@ -14969,7 +15872,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "instant_collapse",
         tab: StudioTab::Island,
-        scroll_y: 164.0,
+        scroll_y: 358.0,
         title: |t| t.instant_collapse_title,
         subtitle: |t| t.instant_collapse_sub,
         keywords: "collapse thu gon ngay instant auto",
@@ -14977,7 +15880,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "island_scale",
         tab: StudioTab::Island,
-        scroll_y: 268.0,
+        scroll_y: 462.0,
         title: |t| t.scale_title,
         subtitle: |t| t.tab_island,
         keywords: "scale zoom size kich thuoc dao",
@@ -14985,7 +15888,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "lyrics",
         tab: StudioTab::Island,
-        scroll_y: 324.0,
+        scroll_y: 518.0,
         title: |t| t.lyrics_title,
         subtitle: |t| t.lyrics_sub,
         keywords: "lyrics loi bai hat karaoke sync offset bluetooth font",
@@ -14993,7 +15896,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "spotify_auth",
         tab: StudioTab::Island,
-        scroll_y: 780.0,
+        scroll_y: 974.0,
         title: |t| t.spotify_auth_title,
         subtitle: |t| t.spotify_connect,
         keywords: "spotify login auth client id premium dang nhap",
@@ -15001,7 +15904,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "web_browse",
         tab: StudioTab::Island,
-        scroll_y: 910.0,
+        scroll_y: 1104.0,
         title: |t| t.web_browse_title,
         subtitle: |t| t.web_browse_sub,
         keywords: "web browse tiktok facebook threads shorts luot web",
@@ -15009,7 +15912,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "clock",
         tab: StudioTab::Island,
-        scroll_y: 964.0,
+        scroll_y: 1158.0,
         title: |t| t.clock_title,
         subtitle: |t| t.clock_sub,
         keywords: "clock time 24h dong ho gio",
@@ -15017,23 +15920,23 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "telemetry",
         tab: StudioTab::Island,
-        scroll_y: 1018.0,
+        scroll_y: 1212.0,
         title: |t| t.sys_stats_title,
         subtitle: |t| t.sys_stats_sub,
         keywords: "telemetry cpu ram gpu temp temperature thong so hieu nang nhiet do",
     },
     SettingsCatalogItem {
-        id: "control_center",
+        id: "pages",
         tab: StudioTab::Island,
-        scroll_y: 1180.0,
-        title: |t| t.control_center_toggle_title,
-        subtitle: |t| t.control_center_toggle_sub,
-        keywords: "control center brightness wifi bluetooth power saver trung tam dieu khien do sang",
+        scroll_y: 0.0,
+        title: |t| t.pages_title,
+        subtitle: |t| t.pages_sub,
+        keywords: "pages tabs panel pannel bat tat show hide music volume mixer timer files trang an hien nhac am luong tien ich hen gio khay hieu nang control center brightness wifi bluetooth power saver trung tam dieu khien do sang",
     },
     SettingsCatalogItem {
         id: "toolbar_buttons",
         tab: StudioTab::Island,
-        scroll_y: 1236.0,
+        scroll_y: 1374.0,
         title: |t| t.toolbar_btns_title,
         subtitle: |t| t.toolbar_btns_sub,
         keywords: "toolbar buttons bell pin lock audio search nut cong cu",
@@ -15041,7 +15944,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "battery",
         tab: StudioTab::Island,
-        scroll_y: 1344.0,
+        scroll_y: 1482.0,
         title: |t| t.battery_title,
         subtitle: |t| t.battery_sub,
         keywords: "battery pin laptop sac",
@@ -15049,7 +15952,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "privacy_dots",
         tab: StudioTab::Island,
-        scroll_y: 1398.0,
+        scroll_y: 1536.0,
         title: |t| t.privacy_dots_title,
         subtitle: |t| t.privacy_dots_sub,
         keywords: "privacy dot camera mic orange green cham cam xanh rieng tu",
@@ -15057,7 +15960,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "notifications",
         tab: StudioTab::Island,
-        scroll_y: 1452.0,
+        scroll_y: 1590.0,
         title: |t| t.notif_title,
         subtitle: |t| t.notif_sub,
         keywords: "notification popup banner thong bao messenger facebook",
@@ -15065,7 +15968,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "fullscreen_hide",
         tab: StudioTab::Island,
-        scroll_y: 1560.0,
+        scroll_y: 1698.0,
         title: |t| t.fullscreen_hide_title,
         subtitle: |t| t.fullscreen_hide_sub,
         keywords: "fullscreen game video toan man hinh tu an",
@@ -15073,7 +15976,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "ctrl_pass",
         tab: StudioTab::Island,
-        scroll_y: 1614.0,
+        scroll_y: 1752.0,
         title: |t| t.ctrl_pass_title,
         subtitle: |t| t.ctrl_pass_sub,
         keywords: "ctrl click through passthrough bam xuyen",
@@ -15081,7 +15984,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "auto_hide_edge",
         tab: StudioTab::Island,
-        scroll_y: 1668.0,
+        scroll_y: 1806.0,
         title: |t| t.auto_hide_edge_title,
         subtitle: |t| t.auto_hide_edge_sub,
         keywords: "auto hide edge tuck tab strip dodge an mep sat vien ne tab",
@@ -15089,7 +15992,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "keep_expanded",
         tab: StudioTab::Island,
-        scroll_y: 1776.0,
+        scroll_y: 1914.0,
         title: |t| t.keep_expanded_title,
         subtitle: |t| t.keep_expanded_sub,
         keywords: "keep expanded pin giu mo rong ghim",
@@ -15097,7 +16000,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "magnetic_snap",
         tab: StudioTab::Island,
-        scroll_y: 1830.0,
+        scroll_y: 1968.0,
         title: |t| t.magnetic_snap_title,
         subtitle: |t| t.magnetic_snap_sub,
         keywords: "magnetic snap drag hut canh giua keo tha",
@@ -15105,7 +16008,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "sys_huds",
         tab: StudioTab::Island,
-        scroll_y: 1884.0,
+        scroll_y: 2022.0,
         title: |t| t.sys_huds_title,
         subtitle: |t| t.sys_huds_sub,
         keywords: "system hud caps lock brightness bluetooth usb he thong",
@@ -15113,7 +16016,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "weather",
         tab: StudioTab::Island,
-        scroll_y: 1938.0,
+        scroll_y: 2076.0,
         title: |t| t.weather_city_title,
         subtitle: |t| t.weather_city_sub,
         keywords: "weather city fahrenheit celsius thoi tiet thanh pho nhiet do",
@@ -15121,7 +16024,7 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "ghost_mode",
         tab: StudioTab::Island,
-        scroll_y: 2046.0,
+        scroll_y: 2184.0,
         title: |t| t.ghost_mode_title,
         subtitle: |t| t.ghost_mode_sub,
         keywords: "ghost mode capture obs discord screen share an danh",
@@ -15129,15 +16032,24 @@ const SETTINGS_CATALOG: &[SettingsCatalogItem] = &[
     SettingsCatalogItem {
         id: "startup",
         tab: StudioTab::Island,
-        scroll_y: 2100.0,
+        scroll_y: 2238.0,
         title: |t| t.startup_title,
         subtitle: |t| t.startup_sub,
         keywords: "startup boot windows khoi dong cung",
     },
+    #[cfg(target_os = "windows")]
+    SettingsCatalogItem {
+        id: "admin_startup",
+        tab: StudioTab::Island,
+        scroll_y: 2292.0,
+        title: |t| t.admin_startup_title,
+        subtitle: |t| t.admin_startup_sub,
+        keywords: "admin administrator quyen quan tri startup boot khoi dong uac",
+    },
     SettingsCatalogItem {
         id: "reset",
         tab: StudioTab::Island,
-        scroll_y: 2154.0,
+        scroll_y: 2348.0,
         title: |t| t.reset_title,
         subtitle: |t| t.reset_sub,
         keywords: "reset default restore khoi phuc mac dinh dat lai",
@@ -15209,6 +16121,36 @@ pub fn search_settings_catalog(query: &str, lang: Lang) -> Vec<SettingsSearchHit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cover_survives_an_update_that_comes_before_it_is_drawn() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 144,
+            effective_fps_target: 144,
+            effective_hit_test_hz: 60,
+            cpu_cores: 8,
+            total_ram_gb: 16.0,
+            app_ram_mb: 12.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        let song = MediaInfo {
+            title: "Song".to_string(),
+            thumbnail_id: 3,
+            ..MediaInfo::default()
+        };
+        ui.on_media_update(MediaInfo {
+            thumbnail_bytes: Some(std::sync::Arc::new(vec![1])),
+            ..song.clone()
+        });
+        ui.on_media_update(song.clone());
+        assert!(ui.media.thumbnail_bytes.is_some());
+        ui.on_media_update(MediaInfo {
+            title: "Next".to_string(),
+            thumbnail_id: 0,
+            ..song
+        });
+        assert!(ui.media.thumbnail_bytes.is_none());
+    }
 
     #[test]
     fn show_fps_overlay_does_not_force_continuous_idle_animation() {
@@ -15390,6 +16332,9 @@ mod tests {
         let fx_cc = ui.on_wheel(-120);
         assert!(matches!(fx_cc.first(), Some(UiEffect::RefreshControlCenter)));
         assert_eq!(ui.expanded_panel, ExpandedPanel::ControlCenter);
+        let fx_mix = ui.on_wheel(-120);
+        assert!(matches!(fx_mix.first(), Some(UiEffect::RefreshMixer)));
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Mixer);
         let fx_wx = ui.on_wheel(-120);
         assert!(matches!(fx_wx.first(), Some(UiEffect::RefreshWeather { force: false })));
         assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
@@ -15410,6 +16355,8 @@ mod tests {
         // Disabling Control Center skips it in page cycling
         ui.config.show_control_center = false;
         ui.expanded_panel = ExpandedPanel::Media;
+        ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Mixer);
         let fx_wx2 = ui.on_wheel(-120);
         assert!(matches!(fx_wx2.first(), Some(UiEffect::RefreshWeather { force: false })));
         assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
@@ -15533,6 +16480,8 @@ mod tests {
             bluetooth_available: true,
             bluetooth_on: false,
             bluetooth_busy: false,
+            wifi_name: None,
+            bluetooth_name: None,
             power_saver_on: false,
             power_mode_supported: true,
             loaded: true,
@@ -15712,6 +16661,56 @@ mod tests {
         assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 4.0));
         assert!(revealed_hit.contains(ui.capsule_rect.x + 105.0, 30.0));
         assert!(!revealed_hit.contains(ui.capsule_rect.x + 105.0, 56.0));
+    }
+
+    #[test]
+    fn media_buttons_clear_the_seek_bar_at_every_scale() {
+        for pct in 85..=125 {
+            let s = pct as f32 / 100.0;
+            // Seek row is 20px tall from 86*s; the play button has a 17px radius.
+            let gap = UiState::media_ctrl_off(s) - 17.0 - (86.0 * s + 10.0);
+            assert!(gap >= 16.5, "scale {s}: gap {gap}");
+        }
+    }
+
+    #[test]
+    fn lyric_rows_start_a_transition_where_they_rested() {
+        // Advancing one line: the old active/next rows become the new previous/active rows.
+        let (small, tall, big) = (16.5, 28.0, 19.5);
+        let rest_before = lyric_row_centers([small, big, tall], 80.0, 124.0, small, 1.0);
+        let rest_after = lyric_row_centers([small, big, small], 80.0, 124.0, small, 1.0);
+        for c in [rest_before, rest_after] {
+            assert!(c[0] < c[1] && c[1] < c[2]);
+            assert!(c[0] - small * 0.5 >= 80.0 && c[2] + tall * 0.5 <= 80.0 + 124.0);
+        }
+        let step = rest_before[1] - rest_after[0];
+        assert!(step > small + 5.0, "rows travel a full row, not a fixed nudge: {step}");
+        // The end of a transition lands on the pixel row the still text uses.
+        let one = WrappedBlock { lines: vec!["a".into()], widths: vec![8.0], fit_sz: 11.0 };
+        let (c, h) = lyric_line_box(&one, 0, rest_after[0], small);
+        assert!(((c - h * 0.5).fract()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn lyrics_stage_never_covers_artist_row() {
+        for pct in 85..=125 {
+            let s = pct as f32 / 100.0;
+            let artist_bottom = UiState::media_title_off(s) + MEDIA_ARTIST_DY + MEDIA_ARTIST_H;
+            assert!(UiState::lyrics_stage_off(s) >= artist_bottom + 4.0, "scale {s}");
+        }
+    }
+
+    #[test]
+    fn accent_label_is_readable_on_active_pill() {
+        let lum = |c: Rgba| {
+            let lin = |v: f32| ((v + 0.055) / 1.055).powf(2.4);
+            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+        };
+        let pill = lum(Rgba::u8(106, 93, 99, 1.0));
+        for hex in ["#9d6bff", "#38bdf8", "#f472b6", "#ff5a3c", "#ffffff"] {
+            let label = lum(accent_label(Rgba::from_hex(hex, 1.0)));
+            assert!((label + 0.05) / (pill + 0.05) >= 4.5, "{hex}");
+        }
     }
 
     #[test]
@@ -16291,6 +17290,16 @@ mod tests {
         };
         let mut ui = UiState::new(AppConfig::default(), hw);
         ui.expanded = true;
+        for title in ["Saved One", "Saved Two"] {
+            ui.playlist.add_unique(crate::search::SearchTrack {
+                title: title.into(),
+                artist: "Me".into(),
+                duration_secs: 0,
+                source: crate::search::SearchTarget::Auto,
+                spotify_id: None,
+                yt_video_id: None,
+            });
+        }
 
         ui.on_bridge_queue_update(
             "ytmusic".into(),
@@ -16323,13 +17332,11 @@ mod tests {
         assert!(ui.search_open);
         assert_eq!(ui.search_tab, SearchTab::UpNext);
 
-        // Playlist is automatically synced to match the live Up Next queue
+        // The live Up Next queue never replaces the user's saved playlist
+        assert_eq!(ui.bridge_queue.len(), 2);
         assert_eq!(ui.playlist.items.len(), 2);
-        assert_eq!(ui.playlist.items[0].title, "Current Song");
-        assert_eq!(ui.playlist.items[0].duration_secs, 200);
-        assert_eq!(ui.playlist.items[1].title, "Next Song");
-        assert_eq!(ui.playlist.items[1].yt_video_id.as_deref(), Some("9bZkp7q19f0"));
-        assert_eq!(ui.playlist.current_idx, Some(0));
+        assert_eq!(ui.playlist.items[0].title, "Saved One");
+        assert_eq!(ui.playlist.items[1].title, "Saved Two");
         assert!(!ui.playlist.active);
 
         // Moving a playlist track up while live bridge queue is active keeps MediaNext working
@@ -16338,7 +17345,7 @@ mod tests {
             action: WidgetAction::MovePlaylistTrack(1, -1),
         });
         let _ = ui.on_mouse_down(12.0, 92.0);
-        assert_eq!(ui.playlist.items[0].title, "Next Song");
+        assert_eq!(ui.playlist.items[0].title, "Saved Two");
 
         ui.widgets.push(HitItem {
             rect: RectF { x: 0.0, y: 110.0, w: 32.0, h: 32.0 },
@@ -16517,7 +17524,7 @@ mod tests {
         let cc_hits = search_settings_catalog("do sang", Lang::Vi);
         assert!(cc_hits
             .iter()
-            .any(|h| h.id == "control_center" && h.tab == StudioTab::Island));
+            .any(|h| h.id == "pages" && h.tab == StudioTab::Island));
 
         // Zodiac row is findable by English, Vietnamese (diacritic-free) and sign names
         for (q, lang) in [("zodiac", Lang::En), ("cung hoang dao", Lang::Vi), ("Bọ Cạp", Lang::Vi), ("scorpio", Lang::En)] {
@@ -16605,6 +17612,7 @@ mod tests {
             ExpandedPanel::Widgets,
             ExpandedPanel::Perf,
             ExpandedPanel::ControlCenter,
+            ExpandedPanel::Mixer,
         ] {
             let _ = click_action(&mut ui, WidgetAction::SelectExpandedPanel(panel));
             assert_eq!(ui.expanded_panel, panel);
@@ -16644,6 +17652,153 @@ mod tests {
         let _ = click_action(&mut ui, WidgetAction::ToggleKeepExpanded);
         ui.on_hover_leave();
         assert!(!ui.expanded);
+    }
+
+    #[test]
+    fn pages_can_be_hidden_except_music() {
+        // An older config may have Music turned off; it comes back.
+        let mut ui = make_test_ui(AppConfig {
+            hidden_pages: vec!["media".into()],
+            ..Default::default()
+        });
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Perf;
+        assert_eq!(ui.expanded_panels().len(), ExpandedPanel::ALL.len());
+        for page in ExpandedPanel::ALL {
+            let fx = click_action(&mut ui, WidgetAction::TogglePage(page));
+            assert_eq!(fx.is_empty(), page == ExpandedPanel::Media);
+        }
+        assert_eq!(ui.expanded_panels(), [ExpandedPanel::Media]);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+        let _ = click_action(&mut ui, WidgetAction::TogglePage(ExpandedPanel::Mixer));
+        assert_eq!(ui.expanded_panels(), [ExpandedPanel::Media, ExpandedPanel::Mixer]);
+    }
+
+    #[test]
+    fn page_order_survives_unknown_new_and_hidden_pages() {
+        let mut ui = make_test_ui(AppConfig {
+            page_order: vec!["perf".into(), "bogus".into(), "perf".into(), "media".into()],
+            hidden_pages: vec!["focus".into()],
+            ..Default::default()
+        });
+        let order = ui.page_order();
+        assert_eq!(order.len(), ExpandedPanel::ALL.len());
+        assert_eq!(order[0], ExpandedPanel::Perf);
+        let focus_at = order.iter().position(|p| *p == ExpandedPanel::Focus);
+        assert!(ui.move_page(ExpandedPanel::Perf, 99));
+        assert_eq!(ui.expanded_panels().last(), Some(&ExpandedPanel::Perf));
+        assert_eq!(ui.page_order().iter().position(|p| *p == ExpandedPanel::Focus), focus_at);
+    }
+
+    #[test]
+    fn page_dots_click_skim_and_reorder() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.expanded = true;
+        ui.hovered = true;
+        let dot = |ui: &mut UiState, p: ExpandedPanel| {
+            ui.widgets.clear();
+            ui.widgets.push(HitItem {
+                rect: RectF { x: 0.0, y: 94.0, w: 16.0, h: 12.0 },
+                action: WidgetAction::PageDot(p),
+            });
+            let _ = ui.on_mouse_down(8.0, 100.0);
+        };
+        // Click jumps there and saves nothing.
+        dot(&mut ui, ExpandedPanel::Widgets);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Widgets);
+        assert!(ui.on_mouse_up(8.0).is_empty());
+
+        // Moving at once skims two pages down, order untouched.
+        dot(&mut ui, ExpandedPanel::Media);
+        let _ = ui.on_mouse_move(8.0, 100.0 + 2.0 * DOT_STEP);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Mixer);
+        assert!(ui.on_mouse_up(8.0).is_empty());
+        assert!(ui.config.page_order.is_empty());
+
+        // Holding first moves the page and saves the order.
+        dot(&mut ui, ExpandedPanel::Media);
+        ui.dot_drag.as_mut().unwrap().at -= DOT_HOLD;
+        let _ = ui.tick(0.016);
+        ui.on_hover_leave();
+        assert!(ui.expanded);
+        let _ = ui.on_mouse_move(8.0, 100.0 + DOT_STEP);
+        let fx = ui.on_mouse_up(8.0);
+        assert!(matches!(fx.as_slice(), [UiEffect::SaveConfig]));
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+        assert_eq!(
+            ui.expanded_panels()[..2],
+            [ExpandedPanel::ControlCenter, ExpandedPanel::Media]
+        );
+    }
+
+    #[test]
+    fn page_marker_glides_with_the_cursor_and_settles() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.expanded = true;
+        ui.hovered = true;
+        let _ = ui.tick(0.008);
+        ui.widgets.push(HitItem {
+            rect: RectF { x: 0.0, y: 94.0, w: 16.0, h: 12.0 },
+            action: WidgetAction::PageDot(ExpandedPanel::Media),
+        });
+        let _ = ui.on_mouse_down(8.0, 100.0);
+        ui.dot_drag.as_mut().unwrap().at -= DOT_HOLD;
+        // Slow drag down two dots: the marker never jumps and never falls far behind.
+        let mut last = 0.0;
+        for i in 1..=60 {
+            let at = i as f32 / 30.0;
+            let _ = ui.on_mouse_move(8.0, 100.0 + at * DOT_STEP);
+            let _ = ui.tick(1.0 / 120.0);
+            let m = ui.rail.unwrap().marker;
+            assert!(m >= last && m - last < 0.06, "step {last} -> {m}");
+            assert!((at - m).abs() < 0.15, "cursor {at}, marker {m}");
+            last = m;
+        }
+        let _ = ui.on_mouse_up(8.0);
+        assert_eq!(ui.expanded_panels()[2], ExpandedPanel::Media);
+        for _ in 0..240 {
+            let _ = ui.tick(1.0 / 120.0);
+        }
+        assert!(!ui.rail_moving());
+        assert_eq!(ui.rail.unwrap().marker, 2.0);
+    }
+
+    #[test]
+    fn mixer_changes_one_app_and_ignores_its_stale_echo() {
+        let app = |id, level| crate::mixer::MixerApp {
+            id,
+            name: format!("App {id}"),
+            level,
+            muted: true,
+        };
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.on_mixer_update(vec![app(5, 80), app(6, 70)]);
+        let rect = RectF { x: 0.0, y: 0.0, w: 100.0, h: 20.0 };
+        let mut fx = Vec::new();
+        ui.apply_slider_pos(SliderId::Mixer(5), rect, 0.0, 100.0, 30.0, &mut fx, true);
+        assert!(matches!(fx.as_slice(), [UiEffect::SetMixerLevel(5, 30)]));
+        ui.on_mixer_update(vec![app(5, 80), app(6, 65)]);
+        assert_eq!((ui.mixer[0].level, ui.mixer[0].muted), (30, false));
+        assert_eq!(ui.mixer[1].level, 65);
+        let fx = click_action(&mut ui, WidgetAction::MixerToggleMute(6));
+        assert!(matches!(fx.as_slice(), [UiEffect::SetMixerMute(6, false)]));
+    }
+
+    #[test]
+    fn own_brightness_change_does_not_pop_the_hud() {
+        let mut ui = make_test_ui(AppConfig::default());
+        ui.control_center.brightness_supported = true;
+        let rect = RectF { x: 0.0, y: 0.0, w: 100.0, h: 20.0 };
+        let mut fx = Vec::new();
+        ui.apply_slider_pos(SliderId::Brightness, rect, 0.0, 100.0, 100.0, &mut fx, true);
+        // Panel already collapsed; the screen is still stepping up to 100.
+        ui.on_brightness_polled(92);
+        assert!(ui.system_hud.is_none());
+
+        // Brightness keys, long after our own change, still show it.
+        ui.cc_brightness_set_at = None;
+        ui.on_brightness_polled(60);
+        assert!(matches!(ui.system_hud, Some((SystemHudKind::Brightness(60), _))));
     }
 
     #[test]

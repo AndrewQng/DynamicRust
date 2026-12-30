@@ -11,6 +11,9 @@ pub struct ControlCenterState {
     pub bluetooth_available: bool,
     pub bluetooth_on: bool,
     pub bluetooth_busy: bool,
+    /// Connected Wi-Fi network and Bluetooth device, when Windows tells us.
+    pub wifi_name: Option<String>,
+    pub bluetooth_name: Option<String>,
     pub power_saver_on: bool,
     pub power_mode_supported: bool,
     pub loaded: bool,
@@ -27,6 +30,8 @@ impl Default for ControlCenterState {
             bluetooth_available: false,
             bluetooth_on: false,
             bluetooth_busy: false,
+            wifi_name: None,
+            bluetooth_name: None,
             power_saver_on: false,
             power_mode_supported: false,
             loaded: false,
@@ -256,12 +261,16 @@ mod platform {
     use windows::core::{w, BSTR, GUID, PCSTR, PCWSTR, VARIANT};
     use windows::Devices::Radios::{Radio, RadioKind, RadioState};
     use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, IAsyncOperation};
+    use windows::Networking::Connectivity::{NetworkConnectivityLevel, NetworkInformation};
+    use windows::Win32::Devices::Bluetooth::{
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+    };
     use windows::Win32::Devices::Display::{
         DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
         GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, SetMonitorBrightness,
         SetVCPFeature, PHYSICAL_MONITOR,
     };
-    use windows::Win32::Foundation::{BOOL, HLOCAL, HWND, LPARAM, LocalFree, POINT, RECT};
+    use windows::Win32::Foundation::{BOOL, HLOCAL, HWND, LPARAM, HANDLE, LocalFree, POINT, RECT};
     use windows::Win32::Graphics::Gdi::{
         CreateDCW, DeleteDC, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint,
         MonitorFromWindow, HDC, HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
@@ -272,7 +281,9 @@ mod platform {
         COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
         SAFEARRAY,
     };
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
     use windows::Win32::System::Ole::{
         SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound,
         SafeArrayUnaccessData,
@@ -389,6 +400,8 @@ mod platform {
                 bluetooth_available,
                 bluetooth_on,
                 bluetooth_busy: false,
+                wifi_name: if wifi_on { connected_wifi_name() } else { None },
+                bluetooth_name: if bluetooth_on { connected_bluetooth_name() } else { None },
                 power_saver_on,
                 power_mode_supported,
                 loaded: true,
@@ -1060,6 +1073,72 @@ mod platform {
         } else {
             None
         }
+    }
+
+    /// Name of the connected Wi-Fi profile. Unlike the WLAN API, this needs no location access.
+    fn connected_wifi_name() -> Option<String> {
+        let profiles = NetworkInformation::GetConnectionProfiles().ok()?;
+        (0..profiles.Size().ok()?)
+            .filter_map(|i| profiles.GetAt(i).ok())
+            .filter(|p| p.IsWlanConnectionProfile().unwrap_or(false))
+            .filter(|p| {
+                p.GetNetworkConnectivityLevel()
+                    .is_ok_and(|l| l != NetworkConnectivityLevel::None)
+            })
+            .filter_map(|p| p.ProfileName().ok())
+            .map(|n| n.to_string_lossy().trim().to_string())
+            .find(|n| !n.is_empty())
+    }
+
+    type FnBtFindFirst = unsafe extern "system" fn(
+        *const BLUETOOTH_DEVICE_SEARCH_PARAMS,
+        *mut BLUETOOTH_DEVICE_INFO,
+    ) -> HANDLE;
+    type FnBtFindNext = unsafe extern "system" fn(HANDLE, *mut BLUETOOTH_DEVICE_INFO) -> BOOL;
+    type FnBtFindClose = unsafe extern "system" fn(HANDLE) -> BOOL;
+
+    /// Name of a connected Bluetooth device, audio devices first. Asks Windows for the devices it
+    /// already knows, so no scan is started. Loaded on demand: some editions lack the library.
+    fn connected_bluetooth_name() -> Option<String> {
+        const MAJOR_CLASS_AUDIO: u32 = 0x04;
+        let mut found: Vec<(u32, String)> = Vec::new();
+        unsafe {
+            let hmod =
+                LoadLibraryExW(w!("bluetoothapis.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let first = GetProcAddress(hmod, PCSTR(c"BluetoothFindFirstDevice".as_ptr().cast()))?;
+            let next = GetProcAddress(hmod, PCSTR(c"BluetoothFindNextDevice".as_ptr().cast()))?;
+            let close = GetProcAddress(hmod, PCSTR(c"BluetoothFindDeviceClose".as_ptr().cast()))?;
+            let first = std::mem::transmute::<RawFarProc, FnBtFindFirst>(first);
+            let next = std::mem::transmute::<RawFarProc, FnBtFindNext>(next);
+            let close = std::mem::transmute::<RawFarProc, FnBtFindClose>(close);
+
+            let params = BLUETOOTH_DEVICE_SEARCH_PARAMS {
+                dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32,
+                fReturnConnected: true.into(),
+                ..Default::default()
+            };
+            let mut info = BLUETOOTH_DEVICE_INFO {
+                dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+                ..Default::default()
+            };
+            let h = first(&params, &mut info);
+            if h.is_invalid() {
+                return None;
+            }
+            loop {
+                let len = info.szName.iter().position(|&ch| ch == 0).unwrap_or(info.szName.len());
+                let name = String::from_utf16_lossy(&info.szName[..len]).trim().to_string();
+                if info.fConnected.as_bool() && !name.is_empty() {
+                    found.push(((info.ulClassofDevice >> 8) & 0x1F, name));
+                }
+                if !next(h, &mut info).as_bool() {
+                    break;
+                }
+            }
+            let _ = close(h);
+        }
+        let pick = found.iter().position(|(class, _)| *class == MAJOR_CLASS_AUDIO).unwrap_or(0);
+        (pick < found.len()).then(|| found.swap_remove(pick).1)
     }
 
     unsafe fn load_overlay_fns() -> (Option<FnGetOverlay>, Option<FnSetOverlay>) {
