@@ -7,6 +7,8 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(target_os = "windows")]
+mod admin_startup;
 #[cfg_attr(target_os = "linux", path = "linux/audio.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/audio.rs")]
 mod audio;
@@ -20,6 +22,7 @@ mod lyrics;
 #[cfg_attr(target_os = "linux", path = "linux/media.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/media.rs")]
 mod media;
+mod mixer;
 #[cfg_attr(target_os = "linux", path = "linux/notifications.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/notifications.rs")]
 mod notifications;
@@ -54,6 +57,9 @@ mod macos_app;
 
 #[cfg(target_os = "windows")]
 fn main() {
+    if let Some(code) = admin_startup::run_helper() {
+        std::process::exit(code);
+    }
     win_app::run();
 }
 

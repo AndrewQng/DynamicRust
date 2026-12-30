@@ -2006,6 +2006,27 @@ impl NativeRenderer {
         self.glyph_cache.insert(key, val);
     }
 
+    /// Text in motion. Glyphs here come from a bitmap cache, so they keep their size (`_zoom` is
+    /// ignored) and whole-pixel rows; the caller's cross-fade covers the size change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_moving(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        family: &str,
+        size: f32,
+        weight: u16,
+        color: Rgba,
+        align: TextAlign,
+        crisp_shadow: bool,
+        _zoom: f32,
+    ) {
+        self.draw_text(text, x, y, w, h, family, size, weight, color, align, crisp_shadow);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &mut self,

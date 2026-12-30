@@ -52,6 +52,10 @@ pub struct AppConfig {
     pub telemetry_show_prefix: bool,
     pub telemetry_temp_hot_only: bool,
     pub show_control_center: bool,
+    /// Expanded pages the user turned off, by id (Music cannot be; Control Center uses `show_control_center`).
+    pub hidden_pages: Vec<String>,
+    /// Page order chosen on the dot rail, by id; pages not listed follow in the default order.
+    pub page_order: Vec<String>,
     pub toolbar_show_bell: bool,
     pub toolbar_show_pin: bool,
     pub toolbar_show_lock: bool,
@@ -158,6 +162,8 @@ impl Default for AppConfig {
             telemetry_show_prefix: false,
             telemetry_temp_hot_only: false,
             show_control_center: true,
+            hidden_pages: Vec::new(),
+            page_order: Vec::new(),
             toolbar_show_bell: true,
             toolbar_show_pin: true,
             toolbar_show_lock: true,
@@ -324,9 +330,20 @@ pub fn load_config() -> AppConfig {
             }
         }
     }
+    // Unreadable or malformed: keep a copy so the user's settings can still be recovered
+    backup_invalid_config(path);
     let default = AppConfig::default();
     let _ = save_config(&default);
     default
+}
+
+/// Copies an existing config that could not be loaded to `config.json.bak`.
+fn backup_invalid_config(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let bak = path.with_extension("json.bak");
+    fs::copy(path, &bak).ok().map(|_| bak)
 }
 
 pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
@@ -386,6 +403,23 @@ impl AppConfig {
                 self.accent_color = prev;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::backup_invalid_config;
+
+    #[test]
+    fn invalid_config_is_copied_before_defaults_replace_it() {
+        let dir = std::env::temp_dir().join(format!("rustamic-cfg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        assert!(backup_invalid_config(&path).is_none());
+        std::fs::write(&path, "{ broken").unwrap();
+        let bak = backup_invalid_config(&path).expect("backup written");
+        assert_eq!(std::fs::read_to_string(bak).unwrap(), "{ broken");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -207,8 +207,9 @@ impl PlaylistState {
             self.active = false;
             self.current_idx = None;
         } else if let Some(cur) = self.current_idx {
-            if cur >= self.items.len() {
-                self.current_idx = Some(self.items.len() - 1);
+            // Removing the current track steps back too, so Next plays the one that took its place
+            if idx <= cur {
+                self.current_idx = cur.checked_sub(1);
             }
         }
     }
@@ -261,7 +262,10 @@ impl PlaylistState {
             return self.items.first().cloned();
         }
         let len = self.items.len();
-        let cur = self.current_idx.unwrap_or(0);
+        let Some(cur) = self.current_idx else {
+            self.current_idx = Some(0);
+            return self.items.first().cloned();
+        };
         let next = if self.shuffle && len > 1 {
             let seed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -644,6 +648,31 @@ mod tests {
         assert_eq!(second.title, "Track 2");
         assert!(pl.advance_next().is_none());
         assert!(!pl.active);
+    }
+
+    #[test]
+    fn removing_tracks_keeps_next_in_order() {
+        let playlist = || PlaylistState {
+            items: ["A", "B", "C", "D"]
+                .into_iter()
+                .map(|t| SearchTrack {
+                    title: t.into(),
+                    artist: String::new(),
+                    duration_secs: 0,
+                    source: SearchTarget::Auto,
+                    spotify_id: None,
+                    yt_video_id: None,
+                })
+                .collect(),
+            ..PlaylistState::default()
+        };
+        // (playing, removed, expected next)
+        for (playing, removed, next) in [(2, 0, "D"), (1, 3, "C"), (1, 1, "C"), (0, 0, "B")] {
+            let mut pl = playlist();
+            pl.select(playing);
+            pl.remove(removed);
+            assert_eq!(pl.advance_next().expect("next track").title, next);
+        }
     }
 
     #[test]

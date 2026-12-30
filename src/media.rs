@@ -110,6 +110,7 @@ pub enum MediaCommand {
 enum MediaMsg {
     Cmd(MediaCommand),
     PropsChanged,
+    ReloadArt,
     SmcEvent,
     TriggerSpotifySync,
     SpotifyLikedResult {
@@ -136,6 +137,11 @@ impl MediaController {
         if prev != enabled {
             let _ = self.tx.send(MediaMsg::PropsChanged);
         }
+    }
+
+    /// Reads the cover again, for when the decoded copy was lost with the graphics device.
+    pub fn reload_art(&self) {
+        let _ = self.tx.send(MediaMsg::ReloadArt);
     }
 
     pub fn set_spotify_client_id(&self, id: &str) {
@@ -196,7 +202,7 @@ fn is_generic_app_segment(s: &str) -> bool {
     )
 }
 
-fn prettify_app_id(raw: &str) -> String {
+pub(crate) fn prettify_app_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "Media".to_string();
@@ -602,7 +608,8 @@ fn read_thumbnail_from_props(
     let reader = DataReader::CreateDataReader(&stream).ok()?;
     let load_op = reader.LoadAsync(size as u32).ok()?;
     let loaded = await_load_op(&load_op, Duration::from_millis(1200))?;
-    if loaded == 0 {
+    // A cover cut short would not decode; the retry reads it whole.
+    if loaded == 0 || u64::from(loaded) < size {
         return None;
     }
     let mut buf = vec![0u8; loaded as usize];
@@ -612,6 +619,9 @@ fn read_thumbnail_from_props(
 
 const THUMB_STALE_REJECT_WINDOW: Duration = Duration::from_millis(2200);
 const THUMB_RETRY_WINDOW: Duration = Duration::from_millis(4500);
+/// Some players publish the cover long after the title and announce nothing, so without one
+/// keep looking on the ordinary ticks for this long.
+const THUMB_SLOW_RETRY_WINDOW: Duration = Duration::from_secs(30);
 
 /// Handles Chromium's two-stage async SMTC metadata/artwork pipeline where Event 1 delivers the
 /// new track's Title/Artist while `Thumbnail` is still `null` or still holds the PREVIOUS track's
@@ -628,6 +638,7 @@ struct ThumbnailTracker {
     /// onto an unrelated Track B or thumbnail-less social tab.
     stale_allow_after: Option<Instant>,
     retry_until: Option<Instant>,
+    slow_retry_until: Option<Instant>,
 }
 
 impl ThumbnailTracker {
@@ -646,6 +657,13 @@ impl ThumbnailTracker {
         self.current_id = 0;
         self.current_hash = 0;
         self.retry_until = Some(now + THUMB_RETRY_WINDOW);
+        self.slow_retry_until = Some(now + THUMB_SLOW_RETRY_WINDOW);
+    }
+
+    /// Hands out the cover again even though it did not change.
+    fn forget_current(&mut self, now: Instant) {
+        self.current_hash = 0;
+        self.retry_until = Some(now + THUMB_RETRY_WINDOW);
     }
 
     fn reset(&mut self) {
@@ -654,14 +672,18 @@ impl ThumbnailTracker {
         self.stale_prev_hash = 0;
         self.stale_allow_after = None;
         self.retry_until = None;
+        self.slow_retry_until = None;
     }
 
     fn is_retrying(&self, now: Instant) -> bool {
         self.retry_until.is_some_and(|u| now < u)
     }
 
-    fn should_read(&self, track_changed: bool, props_changed: bool) -> bool {
-        track_changed || props_changed || self.retry_until.is_some()
+    fn should_read(&self, track_changed: bool, props_changed: bool, now: Instant) -> bool {
+        track_changed
+            || props_changed
+            || self.retry_until.is_some()
+            || (self.current_id == 0 && self.slow_retry_until.is_some_and(|u| now < u))
     }
 
     fn apply_bytes(&mut self, bytes: Option<Arc<Vec<u8>>>, now: Instant) -> Option<Arc<Vec<u8>>> {
@@ -1513,6 +1535,16 @@ fn spawn_media_thread(
                 let tx_bridge = tx_events.clone();
                 crate::browser_bridge::start(Arc::new(move || {
                     let _ = tx_bridge.send(MediaMsg::SmcEvent);
+                    // The media loop only notifies the UI when track metadata changes, so a queue-only
+                    // update (e.g. while paused) has to be announced here
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            msg_id,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }));
             }
 
@@ -1557,6 +1589,7 @@ fn spawn_media_thread(
                 let mut had_command = false;
                 let mut props_changed = false;
                 let mut had_smtc_event = false;
+                let mut reload_art = false;
                 let mut handle_msg = |msg: MediaMsg,
                                       mgr: &Option<GlobalSystemMediaTransportControlsSessionManager>,
                                       pinned: &mut Option<String>,
@@ -1636,6 +1669,9 @@ fn spawn_media_thread(
                         props_changed = true;
                         had_smtc_event = true;
                     }
+                    MediaMsg::ReloadArt => {
+                        reload_art = true;
+                    }
                     MediaMsg::SmcEvent => {
                         had_smtc_event = true;
                     }
@@ -1677,6 +1713,9 @@ fn spawn_media_thread(
                         &mut cached_spotify_track_id,
                         &mut spotify_checked_key,
                     );
+                }
+                if reload_art {
+                    thumb_tracker.forget_current(Instant::now());
                 }
                 if had_command {
                     std::thread::sleep(Duration::from_millis(45));
@@ -1953,7 +1992,10 @@ fn spawn_media_thread(
                                                 &cached_album,
                                                 &next_info.artist,
                                                 &next_info.album,
-                                            );
+                                            )
+                                                // Only browsers leave the last tab's cover behind;
+                                                // in a music app the same picture is the real one.
+                                                || !is_browser_app_id(&next_info.raw_app_id);
                                             prev_track_tl_sig =
                                                 last_raw_tl.map(|(p, e, _)| (p, e));
                                             last_raw_tl = None;
@@ -2171,7 +2213,7 @@ fn spawn_media_thread(
                                         // (Chromium Event 2 sends updated art under the SAME title/artist!), and
                                         // during the 4.5s post-track-change retry window.
                                         let mut fresh_thumb: Option<Arc<Vec<u8>>> = None;
-                                        if thumb_tracker.should_read(track_changed, props_changed) {
+                                        if thumb_tracker.should_read(track_changed, props_changed, now_inst) {
                                             let bytes = media_props
                                                 .as_ref()
                                                 .and_then(read_thumbnail_from_props);
@@ -2532,6 +2574,39 @@ mod tests {
             select_best_session_idx(&sessions, None, Some("Spotify.exe")),
             Some(1)
         );
+    }
+
+    #[test]
+    fn a_late_or_lost_cover_is_still_picked_up() {
+        let mut tracker = ThumbnailTracker::default();
+        let t0 = Instant::now();
+        let art = Arc::new(vec![1u8; 64]);
+        tracker.on_track_changed(t0, false);
+        let late = t0 + Duration::from_secs(9);
+        assert!(tracker.apply_bytes(None, late).is_none());
+        assert!(tracker.should_read(false, false, late));
+        assert!(tracker.apply_bytes(Some(art.clone()), late).is_some());
+        assert!(!tracker.should_read(false, false, late));
+
+        let id = tracker.current_id;
+        tracker.forget_current(late);
+        assert!(tracker.should_read(false, false, late));
+        assert!(tracker.apply_bytes(Some(art), late).is_some());
+        assert_ne!(tracker.current_id, id);
+    }
+
+    /// `cargo test -- --ignored`: reads the cover of whatever is playing right now.
+    #[test]
+    #[ignore = "needs a player with a cover"]
+    fn reads_the_cover_that_is_playing() {
+        let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().unwrap();
+        let mgr = await_op(&op, Duration::from_secs(2)).unwrap();
+        for s in collect_real_sessions(&mgr).unwrap() {
+            let op = s.TryGetMediaPropertiesAsync().unwrap();
+            let props = await_op(&op, Duration::from_secs(2)).unwrap();
+            let bytes = read_thumbnail_from_props(&props).expect("no cover");
+            println!("{} bytes, starts {:02X?}", bytes.len(), &bytes[..12]);
+        }
     }
 
     #[test]

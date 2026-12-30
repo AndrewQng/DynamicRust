@@ -850,7 +850,10 @@ pub fn parse_lrc_with_duration(lrc: &str, song_secs: Option<f64>) -> Vec<LyricLi
         }
         for line in split_inline_lrc_segments(trimmed_raw) {
             // Check [offset:±ms] (case-insensitive)
-            if line.len() > 8 && line[..8].eq_ignore_ascii_case("[offset:") {
+            if line
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("[offset:"))
+            {
                 let rest = &line[8..];
                 if let Some(end) = rest.find(']') {
                     if let Ok(ms) = rest[..end].trim().parse::<f64>() {
@@ -3805,6 +3808,14 @@ mod tests {
         assert_eq!(lines[3].text, "");
         assert!((lines[4].time_secs - 62.0).abs() < 0.01);
         assert_eq!(lines[4].text, "Điệp khúc lặp lại");
+    }
+
+    #[test]
+    fn test_parse_lrc_untimed_multibyte_lines_do_not_panic() {
+        // Byte 8 falls inside a multi-byte character on each of these untimed lines
+        let lrc = "君の名は。\nEm là ánh sao\n사랑해요\n[OFFSET:+500]\n[00:12.00]Xin chào";
+        let lines = parse_lrc(lrc);
+        assert!(lines.iter().any(|l| l.text == "Xin chào"));
     }
 
     #[test]
