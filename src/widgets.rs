@@ -308,20 +308,28 @@ pub fn weather_label_for_wmo(code: u16, lang: Lang) -> &'static str {
     match (weather_icon_for_wmo(code), lang) {
         (WeatherIcon::Clear, Lang::En) => "Clear",
         (WeatherIcon::Clear, Lang::Vi) => "Quang đãng",
+        (WeatherIcon::Clear, Lang::Tr) => "Açık",
         (WeatherIcon::PartlyCloudy, Lang::En) => "Partly Cloudy",
         (WeatherIcon::PartlyCloudy, Lang::Vi) => "Ít mây",
+        (WeatherIcon::PartlyCloudy, Lang::Tr) => "Parçalı Bulutlu",
         (WeatherIcon::Cloudy, Lang::En) => "Cloudy",
         (WeatherIcon::Cloudy, Lang::Vi) => "Nhiều mây",
+        (WeatherIcon::Cloudy, Lang::Tr) => "Bulutlu",
         (WeatherIcon::Fog, Lang::En) => "Foggy",
         (WeatherIcon::Fog, Lang::Vi) => "Sương mù",
+        (WeatherIcon::Fog, Lang::Tr) => "Sisli",
         (WeatherIcon::Drizzle, Lang::En) => "Drizzle",
         (WeatherIcon::Drizzle, Lang::Vi) => "Mưa phùn",
+        (WeatherIcon::Drizzle, Lang::Tr) => "Çisenti",
         (WeatherIcon::Rain, Lang::En) => "Rain",
         (WeatherIcon::Rain, Lang::Vi) => "Có mưa",
+        (WeatherIcon::Rain, Lang::Tr) => "Yağmurlu",
         (WeatherIcon::Snow, Lang::En) => "Snow",
         (WeatherIcon::Snow, Lang::Vi) => "Có tuyết",
+        (WeatherIcon::Snow, Lang::Tr) => "Karlı",
         (WeatherIcon::Storm, Lang::En) => "Thunderstorm",
         (WeatherIcon::Storm, Lang::Vi) => "Dông bão",
+        (WeatherIcon::Storm, Lang::Tr) => "Gök Gürültülü",
     }
 }
 

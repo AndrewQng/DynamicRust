@@ -20,7 +20,7 @@ All automated tests run via `cargo test` (pure Rust, fast, deterministic, zero n
 | **S-02** | **Settings Search** | English query `"notch"` and `"auto-hide"` match respective settings across tabs | Auto | `ui::tests::settings_search_matches_multilingual_and_diacritics` |
 | **S-03** | **Settings Search** | Multi-token query `"an mep"` / `"do sang"` matches `auto_hide_edge` / `control_center` | Auto | `ui::tests::settings_search_matches_multilingual_and_diacritics` |
 | **S-04** | **Settings Search** | `Ctrl+F` focuses search; typing filters; `Enter` jumps to tab & clears query; `Esc` clears | Auto | `ui::tests::settings_search_keyboard_flow_ctrl_f_enter_esc` |
-| **L-01** | **Multilingual (i18n)** | `Lang::from_code` maps `vi`/`vi-VN` to `Vi`, `en` and legacy `zh`/`zh-CN` to `En` | Auto | `ui::tests::i18n_supports_en_vi_and_drops_chinese` |
+| **L-01** | **Multilingual (i18n)** | `Lang::from_code` maps `vi`/`vi-VN` to `Vi`, `tr`/`tr-TR` to `Tr`, `en` and legacy `zh`/`zh-CN` to `En` | Auto | `ui::tests::i18n_supports_en_vi_tr_and_drops_chinese` |
 | **L-02** | **Config** | `AppConfig` serde round-trip preserves all fields & defaults | Auto | `ui::tests::config_roundtrip_and_defaults` |
 | **P-01** | **Expanded Panels** | Switching across `Media`, `Shelf`, `Focus`, `Widgets`, `Perf`, `ControlCenter` updates state cleanly | Auto | `ui::tests::expanded_panels_and_toolbar_toggles_work` |
 | **P-02** | **Keep Expanded** | `keep_expanded = true` prevents auto-collapse on mouse leave | Auto | `ui::tests::keep_expanded_and_settings_collapse_behavior` |

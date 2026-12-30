@@ -113,4 +113,4 @@ _Avoid_: Preferences window, config modal
 
 - **"Auto-Hide at Top Edge" (`auto_hide_edge`)** previously conflated **Edge-Tuck** and **Tab-Strip Dodge** under one toggle defaulting to **Tab-Strip Dodge** — **resolved**: default mode is **Edge-Tuck** (`always`), with **Tab-Strip Dodge** (`tab-strip`) explicitly labeled as an alternate sub-mode.
 - **"Notch" vs "Tai thỏ"** — **resolved**: canonical English/domain term is **Notch**; Vietnamese UI surfaces **"Tai thỏ"** and Settings Search indexes both `"notch"` and `"tai tho"`.
-- **Supported Languages** — **resolved**: Rustamic supports **English (`en`)** and **Vietnamese (`vi`)**; Chinese (`zh`) is removed and legacy `"zh"` configs fall back cleanly to `"en"`.
+- **Supported Languages** — **resolved**: Rustamic supports **English (`en`)**, **Vietnamese (`vi`)** and **Turkish (`tr`)**; Chinese (`zh`) is removed and legacy `"zh"` configs fall back cleanly to `"en"`.

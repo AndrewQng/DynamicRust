@@ -113,7 +113,7 @@ pub struct AppConfig {
     pub show_notifications: bool,   // show Dynamic Island popups for IG/FB/Messenger/Windows toasts
     pub notif_duration_ms: u32,     // 2000..15000ms auto-dismiss delay for notifications
     pub start_with_windows: bool,   // launch automatically on Windows login
-    pub language: String,           // "en" | "vi"
+    pub language: String,           // "en" | "vi" | "tr"
     pub spotify_client_id: String,  // optional Spotify Developer Client ID for OAuth PKCE Like sync
     pub focus_default_mins: u32,   // 1..=180 custom Pomodoro focus duration (minutes)
     pub weather_city: String,      // optional city name for Weather widget (empty = Auto by IP)
@@ -313,11 +313,8 @@ pub fn load_config() -> AppConfig {
         if meta.len() <= 262_144 {
             if let Ok(content) = fs::read_to_string(path) {
                 if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&content) {
-                    if !parsed.language.eq_ignore_ascii_case("vi")
-                        && !parsed.language.eq_ignore_ascii_case("vi-vn")
-                    {
-                        parsed.language = "en".to_string();
-                    }
+                    parsed.language =
+                        crate::i18n::Lang::from_code(&parsed.language).code().to_string();
                     parsed.migrate();
                     return parsed;
                 }

@@ -91,9 +91,9 @@ Controlled by `auto_hide_edge` (bool) and `auto_hide_edge_mode`:
 
 ## 7. Settings Studio & Multilingual Rules
 
-- **Supported Languages**: English (`en`) and Vietnamese (`vi`). Legacy `"zh"` configs automatically normalize to `"en"` on load.
+- **Supported Languages**: English (`en`), Vietnamese (`vi`) and Turkish (`tr`). Legacy `"zh"` configs automatically normalize to `"en"` on load.
 - **Tabs**: `Engine` (FPS, RAM mode, animation, VSync, fonts), `Glass` (Island Shape Pill/Notch, glass presets, opacity, specular, shadow, ambient glow, marquee, app badge, accent, visualizer, progress style), and `Island` (position, hover/collapse, scale, lyrics, Spotify auth, web filter, clock, telemetry, Control Center, toolbar buttons, battery, privacy dots, notifications, fullscreen hide, Ctrl pass-through, Edge-Tuck/Tab-Dodge, keep expanded, magnetic snap, system HUDs, weather, ghost mode, startup, reset).
 - **Multilingual Settings Search**:
   - Fixed search bar at top of Settings Studio (click or `Ctrl+F` to focus, `Esc` to clear).
-  - Full Vietnamese diacritic folding (`đ -> d`, all toned vowels -> ASCII) + case-insensitive multi-token matching across English titles, Vietnamese titles, subtitles, and bilingual aliases (e.g. `"tai tho"` finds **Notch**, `"an mep"` finds **Auto-Hide at Top Edge**).
+  - Full Vietnamese and Turkish diacritic folding (`đ -> d`, `ı/İ -> i`, `ş -> s`, all toned vowels -> ASCII) + case-insensitive multi-token matching across English, Vietnamese and Turkish titles, subtitles, and aliases (e.g. `"centik"` or `"tai tho"` finds **Notch**, `"an mep"` finds **Auto-Hide at Top Edge**).
   - Clicking a result (or pressing `Enter`) switches to the owning tab, scrolls directly to the setting, and clears search.
